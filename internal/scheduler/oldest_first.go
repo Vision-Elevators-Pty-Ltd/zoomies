@@ -162,6 +162,10 @@ func (t *tick) reserveOldest(pools []*store.Pool, byID map[string]*PoolPlan, run
 	reserved := map[string]bool{}
 	for _, c := range line {
 		applied := t.applyHolds(c.p, c.job)
+		// A cgroup shortage cannot erase the machine hold origin/main would
+		// give the oldest job, nor reserve a different agent for that shortage.
+		enforcing := t.hosts.accountMode
+		t.hosts.accountMode = "off"
 		var hold *Hold
 		if h := t.hosts.pick(c.p, nil); h != nil {
 			hold = t.newHold(c.p, c.job, h, true, runners[c.p.ID], demand[c.p.ID])
@@ -171,6 +175,7 @@ func (t *tick) reserveOldest(pools []*store.Pool, byID map[string]*PoolPlan, run
 				t.hosts.markReserved(c.p, reserved)
 			}
 		}
+		t.hosts.accountMode = enforcing
 		t.releaseHolds(applied)
 		if hold != nil {
 			t.holds = append(t.holds, hold)

@@ -81,8 +81,9 @@ func doctorView(r *hosttune.Report) *DoctorView {
 
 // HostView is one agent host and the room it has left.
 type HostView struct {
-	RecoveryState string `json:"recovery_state,omitempty"`
-	Retired       bool   `json:"retired"`
+	AccountMemory *AccountMemoryView `json:"account_memory,omitempty"`
+	RecoveryState string             `json:"recovery_state,omitempty"`
+	Retired       bool               `json:"retired"`
 	// HealthCheck is the last "Check now" asked of this host's agent, in memory
 	// only and omitted when there is nothing to say: no request, or one old
 	// enough that the page has no use for it.
@@ -318,7 +319,9 @@ type HostView struct {
 // backends it never reported on.
 func (c *Controller) HostView(h *store.Host) HostView {
 	priority := scheduler.HostPriority(h)
+	account := c.accountMemoryView(h.ID, c.Now())
 	out := HostView{
+		AccountMemory: account,
 		RecoveryState: h.RecoveryState(c.Now()),
 		Retired:       h.Retired,
 		// Judged, not raw: the page, the problems and the metrics must read one
@@ -383,8 +386,11 @@ func (c *Controller) HostView(h *store.Host) HostView {
 	out.MachineID = rented.MachineID
 	out.UpgradeCommand, out.UpgradeVersion, out.UpgradeNote = hostUpgrade(h, version.Version, rented)
 	out.Update = c.hostUpdateView(h)
-	if !h.Usage.SampledAt.IsZero() {
+	if !h.Usage.SampledAt.IsZero() || account != nil {
 		usage := h.Usage
+		if account != nil {
+			usage.AccountMemory = account.Latest
+		}
 		out.Usage = &usage
 	}
 	if h.Throttle.Active() {

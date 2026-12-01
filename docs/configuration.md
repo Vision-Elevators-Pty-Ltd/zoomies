@@ -726,6 +726,7 @@ the validator says so with `limits.loopback`.
 | `scheduler.memory_booking` | `ZOOMIES_MEMORY_BOOKING` | at once | Memory booking: What a runner is booked for where memory is overcommitted. History books it at what its job is known to use (the ninetieth percentile of the job's recent peaks plus the booking headroom, or before its job is known the larger of its pool's figure and the heaviest job waiting), never above its size, and at its size where fewer than five runs are known. Typed books every runner at its size. See [the reconciliation invariants](architecture.md#reconciliation-invariants). |
 | `scheduler.working_set_history` | `ZOOMIES_WORKING_SET_HISTORY` | at once | Job history from working set, `off` (default) or `on`. Off, booking, history raise and profiles read every run at its usage peak (`peak_memory_mb`), exactly as 1.4.1-vision.9 did; each job's working-set peak (its memory less reclaimable page cache, `peak_working_set_mb`) is recorded and not read. On, a job with five measured runs is read from those runs at their working set, job by job. A run is measured only where its peak is trusted and carries the agent's final verdict on its coverage (its end was seen, or a remove task took it off the host), and its job is identified by the run's workflow file (from the run lookup) with no other job of the run sharing its name; a job whose runs name two workflow files never switches. In a switched job every run that is not measured keeps its usage peak (untrusted, provisional, from an older agent, or unidentified), and only a record older than every measured run and proven to be of the same workflow file, with a name of its own in its run, is dropped; an older run whose workflow file is unknown keeps its usage peak. Distrust reaches a run however late it arrives. 1.4.1-vision.11 marked every working-set peak recorded before it untrusted. Leave it off until the operator has reviewed the history recorded since. See [the reconciliation invariants](architecture.md#reconciliation-invariants). |
 | `scheduler.working_set_sampling` | `ZOOMIES_WORKING_SET_SAMPLING` | at once | Working-set sampling, `on` (default) or `off`. On, every agent reads each running runner's working set every 10 seconds between its 30-second stats samples, with the one-shot reading the memory valve uses, so a short spike reaches the job's recorded working-set peak. Off stops those readings on every agent at its next heartbeat. The readings run in a loop of their own, each call bounded to 3 seconds and each round to 8, never holding the agent's lock over a call, so a slow daemon costs a skipped round and never a heartbeat, a valve decision or a create. |
+| `scheduler.account_memory` | `ZOOMIES_ACCOUNT_MEMORY` | at once | Default `off`. Collect bounded telemetry only, or assess final planned starts in `shadow` without changing placement. `enforce` is refused. |
 | `scheduler.memory_admission` | `ZOOMIES_MEMORY_ADMISSION` | at once | Memory admission, `booked` (default) or `measured`: what decides whether a host has memory for one more runner where memory is overcommitted (`scheduler.memory_overcommit_percent` above 100, on a host with a fresh sample). Booked admits a start where the booking ceiling has room for what it books and the measured free memory, less the reserve and the starts the host's sample cannot contain yet, covers its start charge. Measured admits it there too, and also where the booking is full but the measured free memory, less the reserve, the pending starts, its start charge and the growth guard, is still not negative. The growth guard is what every runner on the machine, the start included, may still grow by from what it uses now to what its job typically peaks at (the ninetieth percentile of the job's recent peaks; before GitHub hands it a job, the median of its pool's), plus the most any one of them may grow past that to its limit. It is every job reaching its usual peak at once and one of them going all the way, so it holds back far more than a machine's runners have ever used together: replayed against 6 November 2026 it admits none of the 227 starts the booking refused on ci-nl-01 and ci-nl-02, and against 4 November it refuses the bursts of starts that preceded each of that day's out-of-memory kills. Measured admission therefore never starts fewer runners than booked and only starts more where a machine's runners are booked far above what they typically use, such as idle runners booked for the heaviest job waiting on a large host. Booked is the default because of that: measured stays an operator's choice until its guard has run in production. In both modes a start the host's sample cannot contain yet is charged against the measurement what it was charged when it was placed (its whole size where the controller has no record, as after a restart), and a runner reduced below its pool's size is admitted at its own size. A runner's memory limit, the start charge, the reserve, the pressure holds and the CPU holds are the same either way; nothing changes at 100% overcommit. The Hosts API's `memory_booking` says which mode placed the host (`admission`) and the guard (`growth_reserve_mb`, `expected_growth_mb`, `limit_growth_mb`). See [the reconciliation invariants](architecture.md#reconciliation-invariants). |
 | `scheduler.memory_booking_headroom_percent` | `ZOOMIES_MEMORY_BOOKING_HEADROOM_PERCENT` | at once | Memory booking headroom: How much more than the ninetieth percentile of a job's recent peaks a runner is booked for under history booking, in percent (0-100). |
 | `scheduler.machine_label` | `ZOOMIES_MACHINE_LABEL` | at once | Machine label: The host label whose value names the machine an agent runs on. Agents with the same value share one memory ceiling and one measured free memory, because each reports the whole machine. Empty treats every host as a machine of its own. |
@@ -2769,3 +2770,82 @@ and open a draft pull request. This needs Contents write and Pull requests write
 without Workflows write. The preview shows current and proposed contents and
 rejects changes made after review. Merge the proposal, then press **Recheck**.
 See [Agent guidance](kennel-club.md#agent-guidance) for the repair limits.
+
+
+
+## Runner account memory
+
+`scheduler.account_memory` is a live `off | shadow` enum in Settings and
+`PATCH /api/v1/settings`. The default is **off**. `enforce` is refused by both
+configuration validation and the API, and is absent from the UI choices until
+coherent shadow evidence meets the throughput and fairness targets.
+
+Agents send account data in a separate optional heartbeat `account_memory`
+field. They keep the machine `usage` field exactly as before, omitting it when
+no machine reading exists. Account-only reports preserve machine measurements,
+freshness, CPU/I/O holds and throttle state, on both old and new controllers.
+
+Each supported finite cgroup reports min(finite `memory.high`, `memory.max`),
+current, anon, shmem, file (active/inactive/dirty/writeback), reclaimable and
+unreclaimable slab, high/max/oom_kill events, full PSI avg10/avg60 and the agent
+observation timestamp. Parsing is bounded to 32 KiB, three backend keys, sixteen
+scopes in total and 1,024 bytes per path. Nested ancestors, non-serialisable
+or future timestamps, missing or mistyped fields and out-of-range values are
+dropped, counted by `zoomies_account_memory_dropped_total`, and cannot fail the
+heartbeat. Unsupported backends are skipped before typed decoding. The first
+draft's nested account field remains leniently readable for mixed upgrades.
+
+The controller retains latest samples and one maximum non-reclaimable sample
+per scope per minute for the last hour, at most 60 minutes, 16 scopes per
+minute and 256 hosts. The existing host API exposes `account_memory.latest`,
+`received_at`, `rolling_max`, `retained_minutes` and `window_seconds`. Each
+maximum includes its original limit, cache, pressure, events and timestamp;
+`usage.account_memory` also supplies the latest values for the Host page.
+These account observations are memory-only and reset on controller restart.
+The existing `host_samples` columns would require a migration to retain them;
+no migration or new table is introduced. Machine usage SQL and its decoder
+keep their original path. Stale account samples never refresh machine usage.
+
+The provisional rule subtracts non-reclaimable use and an account-local margin
+of 1%, capped at 256 MiB. Non-reclaimable use subtracts reclaimable file cache
+and slab, retaining shmem and dirty/writeback, with an anon + shmem + kernel
+floor. Pending runners add expected history peaks (whole typed size without
+existing history). Shadow reuses history already read for machine decisions;
+it makes no extra per-job or history queries under the scheduler lock. A
+runner sample releases debit only if its observation timestamp exactly equals
+the aggregate's timestamp and its lifecycle is established. Older and newer
+samples both retain the full expected debit until coherent sampling exists.
+
+Shadow assesses final planned starts at their final size, including accepted
+account assessments and missing coverage. It skips candidate retries and
+machine-rejected starts; a stalled queue produces zero assessments. At most
+256 diagnostic records are produced per pass. Logs are emitted after apply
+and after releasing the scheduler lock: one `account memory shadow state
+changed` line per changed (host, account, pool) outcome, plus a once-per-minute
+`account memory shadow summary`. Raw memory fluctuations within the same
+outcome do not log again. The bounded state map is pruned with host/pool
+retirement. `zoomies_account_memory_would_refuse_total{mode="shadow"}` counts
+would-refuse assessments of final planned starts, with no per-host label
+series. The retained last plan contains no diagnostics. Machine ledger,
+scores, bookings, oldest-first holds and placements remain unchanged.
+
+Discovery uses absolute `/proc` and `/sys/fs/cgroup`, checks the cgroup v2
+filesystem, and walks only the common runner subtree's ancestor chain, never
+container directories. Rootless Docker/Podman on standard user sockets uses
+`/user.slice/user-<uid>.slice/user@<uid>.service` and its finite parents;
+process runners inherit the agent cgroup. A single worker reads at most once
+per 30 seconds. A heartbeat waits at most 5 ms for it; a stalled read starts
+no duplicate worker. Rootful/remote daemons, custom sockets, hidden ancestors
+and narrower custom layouts remain unmeasured. Kernel limits remain the
+safety boundary. The captured ci-nl-03 tree is a regression fixture.
+
+Upgrade either binary order, preferably agents first and then the controller
+in off. Old controllers ignore the separate account field; new controllers
+accept agents without it. Inspect all accounts and shared ancestors on a
+complete machine before shadow. Use database-backed Settings rather than
+putting the new key in YAML: old strict YAML loaders reject unknown keys,
+whereas an old controller preserves the unknown database row without failing
+startup. Switch to `off` before controller rollback so re-upgrade does not
+reactivate shadow. No restart, machine-policy change or migration is needed.
+Enforcement remains unavailable: the historical replay missed throughput
+acceptance and within-cgroup fairness still needs evidence and implementation.

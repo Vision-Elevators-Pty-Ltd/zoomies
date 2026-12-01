@@ -209,6 +209,9 @@ type Info struct {
 	// Rootless reports whether the daemon runs without root privileges, which
 	// is the configuration Zoomies prefers.
 	Rootless bool `json:"rootless"`
+	// CgroupDriver is local probe metadata for discovering the shared runner
+	// subtree. It is not needed by the controller or persisted backend view.
+	CgroupDriver string `json:"-"`
 	// Endpoint is the socket or command actually in use.
 	Endpoint string `json:"endpoint,omitempty"`
 	Detail   string `json:"detail,omitempty"`

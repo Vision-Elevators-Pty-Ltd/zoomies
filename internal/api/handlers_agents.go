@@ -103,7 +103,7 @@ func (s *Server) handleAgentJoin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 	host := agentHost(r)
 	var req agent.HeartbeatRequest
-	if !decodeLenient(w, r, &req) {
+	if !decodeHeartbeat(w, r, &req) {
 		return
 	}
 	resp, err := s.ctrl.Heartbeat(r.Context(), host.ID, req)

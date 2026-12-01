@@ -1,7 +1,11 @@
 package store
 
 import (
+	"encoding/json"
+	"fmt"
+	"maps"
 	"math"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -135,5 +139,133 @@ func TestLentCPUInUseDoesNotTripTheSustainedCPUHold(t *testing.T) {
 	}
 	if !u.CPUHeld {
 		t.Fatalf("a host at 99%% with only 2%% of it lent was not held: %+v", u)
+	}
+}
+
+func TestAccountMemoryIsAnOptionalValidatedMeasurement(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name    string
+		account *AccountMemory
+		want    bool
+	}{
+		{"old agent", nil, false},
+		{"zero use", &AccountMemory{Cgroup: "/user.slice/user-1002.slice", LimitMB: 43008}, true},
+		{"over high during reclaim", &AccountMemory{Cgroup: "/account", LimitMB: 100, CurrentMB: 110}, true},
+		{"zero ceiling", &AccountMemory{Cgroup: "/account", LimitMB: 0}, true},
+		{"negative limit", &AccountMemory{Cgroup: "/account", LimitMB: -1}, false},
+		{"negative use", &AccountMemory{Cgroup: "/account", LimitMB: 100, CurrentMB: -1}, false},
+		{"relative path", &AccountMemory{Cgroup: "account", LimitMB: 100}, false},
+		{"unclean path", &AccountMemory{Cgroup: "/account/../other", LimitMB: 100}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.account != nil {
+				tc.account.ObservedAt = now
+			}
+			got := ObserveHostUsage(HostUsage{}, HostUsage{AccountMemory: map[BackendKind]*AccountMemory{BackendDocker: tc.account}, SampledAt: now.Add(time.Hour)}, 0, 61440, now)
+			if (got.AccountMemory != nil) != tc.want || got.Fresh(now) {
+				t.Fatalf("measurement = %+v, want present %v", got, tc.want)
+			}
+			if tc.want && (got.AccountMemory[BackendDocker] == tc.account || !reflect.DeepEqual(got.AccountMemory[BackendDocker], tc.account)) {
+				t.Fatal("validation must copy the measurement")
+			}
+			value, err := got.Value()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var roundtrip HostUsage
+			if err := roundtrip.Scan(value); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want && (roundtrip.AccountMemory[BackendDocker] == nil || !reflect.DeepEqual(roundtrip.AccountMemory[BackendDocker], tc.account)) {
+				t.Fatalf("account lost on database round trip: %+v", roundtrip)
+			}
+		})
+	}
+}
+
+func TestAccountAncestorsAreValidatedAndCopiedWithTheSample(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		parent AccountMemory
+		want   bool
+	}{
+		{"shared parent", AccountMemory{Cgroup: "/user.slice", LimitMB: 48 * 1024}, true},
+		{"sibling is not parent", AccountMemory{Cgroup: "/user.slice/user-1003.slice", LimitMB: 48 * 1024}, false},
+		{"duplicate child", AccountMemory{Cgroup: "/user.slice/user-1002.slice", LimitMB: 42 * 1024}, false},
+		{"nested report", AccountMemory{Cgroup: "/user.slice", LimitMB: 48 * 1024, Ancestors: []AccountMemory{{Cgroup: "/", LimitMB: 52 * 1024}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.parent.ObservedAt = time.Now()
+			m := &AccountMemory{ObservedAt: time.Now(), Cgroup: "/user.slice/user-1002.slice", LimitMB: 42 * 1024, Ancestors: []AccountMemory{tc.parent}}
+			got := ObserveHostUsage(HostUsage{}, HostUsage{AccountMemory: map[BackendKind]*AccountMemory{BackendDocker: m}}, 0, 60*1024, time.Now())
+			if (got.AccountMemory[BackendDocker] != nil) != tc.want {
+				t.Fatalf("measurement = %+v, want accepted %v", got, tc.want)
+			}
+			if tc.want {
+				m.Ancestors[0].LimitMB = 1
+				if got.AccountMemory[BackendDocker].Ancestors[0].LimitMB != 48*1024 {
+					t.Fatal("measurement aliases agent data")
+				}
+			}
+		})
+	}
+}
+
+func TestOptionalAccountFieldsCannotDiscardHeartbeatMeasurements(t *testing.T) {
+	now := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	valid := AccountMemory{Cgroup: "/account", LimitMB: 0, CurrentMB: 0, ObservedAt: now}
+	raw, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for key := range fields {
+		if key == "ancestors" {
+			continue
+		}
+		for _, bad := range []string{"missing", "null", `"wrong type"`, `-1`} {
+			changed := maps.Clone(fields)
+			if bad == "missing" {
+				delete(changed, key)
+			} else {
+				changed[key] = json.RawMessage(bad)
+			}
+			encoded, _ := json.Marshal(changed)
+			body := fmt.Sprintf(`{"cpu_percent":3,"memory_available_mb":100,"account_memory":{"docker":%s,"process":%s}}`, encoded, raw)
+			var usage HostUsage
+			if err = json.Unmarshal([]byte(body), &usage); err != nil {
+				t.Fatalf("%s %s rejected heartbeat: %v", key, bad, err)
+			}
+			got := ObserveHostUsage(HostUsage{}, usage, 0, 1024, now)
+			if !got.Fresh(now) || got.CPUPercent == nil || got.MemoryAvailableMB == nil || got.AccountMemory[BackendProcess] == nil {
+				t.Fatal("bad optional account lost liveness or sibling report")
+			}
+			if got.AccountMemory[BackendDocker] != nil {
+				t.Fatalf("invalid %s=%s accepted", key, bad)
+			}
+		}
+	}
+	for _, bad := range []string{`false`, `[]`, `"bad"`, `null`, `42`} {
+		var got HostUsage
+		if err = json.Unmarshal([]byte(`{"cpu_percent":3,"account_memory":`+bad+`}`), &got); err != nil || got.CPUPercent == nil {
+			t.Fatalf("bad map broke heartbeat: %s %v", bad, err)
+		}
+	}
+}
+
+func TestLegacyHostUsageScanKeepsTheMachineDecodeBudget(t *testing.T) {
+	raw := `{"cpu_percent":3,"memory_available_mb":1024,"sampled_at":"2026-01-01T00:00:00Z"}`
+	n := testing.AllocsPerRun(100, func() {
+		var u HostUsage
+		if err := u.Scan(raw); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if n > 14 {
+		t.Fatalf("legacy machine scan allocated %.0f times, budget 14", n)
 	}
 }

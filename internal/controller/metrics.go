@@ -24,7 +24,9 @@ const collectTimeout = 5 * time.Second
 // fleetCollector, so they cannot drift from the fleet the way a cached counter
 // would after a restart.
 type metrics struct {
-	reg *prometheus.Registry
+	accountMemoryRefusals *prometheus.CounterVec
+	accountMemoryDropped  prometheus.Counter
+	reg                   *prometheus.Registry
 
 	jobsTotal                        *prometheus.CounterVec
 	jobsRunnerLost                   *prometheus.CounterVec
@@ -98,7 +100,9 @@ func (c *Controller) poolLabel(id string) string {
 
 func newMetrics(c *Controller) *metrics {
 	m := &metrics{
-		reg: prometheus.NewRegistry(),
+		accountMemoryDropped:  prometheus.NewCounter(prometheus.CounterOpts{Name: "zoomies_account_memory_dropped_total", Help: "Optional account reports discarded by validation or retention bounds."}),
+		accountMemoryRefusals: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "zoomies_account_memory_would_refuse_total", Help: "Actual planned starts the shadow account rule would refuse, by mode."}, []string{"mode"}),
+		reg:                   prometheus.NewRegistry(),
 		jobsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "zoomies_jobs_total",
 			Help: "Workflow jobs Zoomies has seen complete, by pool and conclusion.",
@@ -347,7 +351,7 @@ func newMetrics(c *Controller) *metrics {
 
 	m.reg.MustRegister(
 		m.jobsTotal, m.jobsRunnerLost, m.jobReruns, m.jobFailures, m.jobsSized, m.jobsRan, m.jobsRerouted, m.runnerStartFailures, m.queueWait, m.jobDuration, m.jobCPUThrottled, m.scalingEvents,
-		m.registrationsDeferred,
+		m.registrationsDeferred, m.accountMemoryRefusals, m.accountMemoryDropped,
 		m.webhookDeliveries, m.githubRequests, m.kennelRequests, m.kennelOpened, m.kennelClosed, m.kennelWaived, m.kennelHolds, m.reconcileDuration, m.storeWriteWait, m.storeWriteHeld, m.reconcileErrors, m.cleanups, m.pollsShed, m.agentLimited, m.logRelayDropped, m.buildInfo,
 		m.providerOperations, m.providerOperationSeconds,
 		m.imagePrewarms, m.imagePrewarmDuration, m.runtimeFailures, m.imagePullFailures,

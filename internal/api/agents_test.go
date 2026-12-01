@@ -367,3 +367,17 @@ func TestAgentJoinIsRateLimited(t *testing.T) {
 		body: map[string]any{"username": "root", "password": testPassword}})
 	login.mustStatus(t, http.StatusOK, "signing in while enrolment is rate limited")
 }
+
+func TestMalformedAccountTelemetryStillRefreshesAgentLiveness(t *testing.T) {
+	h := newHarness(t)
+	host, token := h.agentToken("account-vm")
+	for _, account := range []any{false, "invalid", []int{1}, map[string]any{"docker": map[string]any{"limit_mb": "wrong type"}}} {
+		beat := h.do(request{method: http.MethodPost, path: "/api/v1/agent/heartbeat", token: token,
+			body: map[string]any{"protocol_version": 1, "capacity": 2, "version": "account-test", "usage": map[string]any{"cpu_percent": 3, "account_memory": account}}})
+		beat.mustStatus(t, http.StatusOK, "malformed optional account report")
+		got, err := h.st.GetHost(h.ctx, host)
+		if err != nil || got.LastHeartbeat.IsZero() || !got.Usage.Fresh(h.st.Now()) {
+			t.Fatalf("liveness lost: %+v %v", got, err)
+		}
+	}
+}

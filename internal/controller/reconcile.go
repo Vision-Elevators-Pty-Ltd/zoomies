@@ -97,7 +97,10 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 // decide, apply. It returns when the pass began, for the duration metric.
 func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 	c.reconcileMu.Lock()
-	defer c.reconcileMu.Unlock()
+	var checks []scheduler.AccountCheck
+	var observedHosts []*store.Host
+	var observedPools []*store.Pool
+	defer func() { c.reconcileMu.Unlock(); c.noteAccountChecks(checks, observedHosts, observedPools, c.Now()) }()
 
 	started := time.Now()
 	// What the previous pass held back at the minting limit is spent: this
@@ -113,6 +116,8 @@ func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 		return started, err
 	}
 	plan := scheduler.Decide(snap)
+	checks, observedHosts, observedPools = plan.AccountChecks, snap.Hosts, snap.Pools
+	plan.AccountChecks = nil
 	if c.cfg().Scheduler.PlacementMode == "shadow" {
 		candidate := snap
 		candidate.PreferReadiness = true
@@ -254,7 +259,19 @@ func (c *Controller) snapshot(ctx context.Context) (scheduler.Snapshot, error) {
 			booking = nil
 		}
 	}
+	// Shadow reuses the existing history inputs. It must not introduce per-job
+	// reads or a second history query under the placement lock. Missing history
+	// retains full typed debits, which the diagnostics identify as provisional.
+	accountBooking, accountHistory := booking, history
+	if c.cfg().Scheduler.AccountMemory == "shadow" {
+		for _, h := range hosts {
+			if values := c.latestAccountMemory(h.ID); values != nil {
+				h.Usage.AccountMemory = values
+			}
+		}
+	}
 	return scheduler.Snapshot{
+		AccountBooking: accountBooking, AccountJobHistory: accountHistory,
 		JobHistory: history, HistorySizing: mode, Booking: booking,
 		HostOrder: c.cfg().Scheduler.HostOrder,
 		Readiness: readiness, PreferReadiness: c.cfg().Scheduler.PlacementMode == "readiness",
@@ -285,6 +302,12 @@ func (c *Controller) bookingInputs(ctx context.Context, pools []*store.Pool) *sc
 	if cfg.MemoryBooking != scheduler.BookingHistory || cfg.MemoryOvercommitPercent <= 100 {
 		return nil
 	}
+	return c.readBookingInputs(ctx, pools)
+}
+
+// Account shadow reads the same evidence even when machine booking is typed
+// or not overcommitted. Its inputs never replace the machine's snapshot.
+func (c *Controller) readBookingInputs(ctx context.Context, pools []*store.Pool) *scheduler.BookingInputs {
 	ids := make([]string, 0, len(pools))
 	for _, p := range pools {
 		if p != nil {

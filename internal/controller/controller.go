@@ -117,7 +117,8 @@ type Options struct {
 
 // Controller owns the control plane's moving parts and their lifecycles.
 type Controller struct {
-	transferDraining atomic.Bool
+	accountDiagnostics accountDiagnostics
+	transferDraining   atomic.Bool
 	// startCharges is what each runner this controller created was charged
 	// against its host's measured free memory when it was placed, by runner
 	// ID (start_charges.go). In memory: a restart forgets it, and the
@@ -1127,6 +1128,7 @@ func (c *Controller) policy() scheduler.Policy {
 		MemoryOvercommitPercent:      c.cfg().Scheduler.MemoryOvercommitPercent,
 		CPUOvercommitPercent:         c.cfg().Scheduler.CPUOvercommitPercent,
 		StartChargePercent:           c.cfg().Scheduler.StartChargePercent,
+		AccountMemory:                c.cfg().Scheduler.AccountMemory,
 		MemoryBooking:                c.cfg().Scheduler.MemoryBooking,
 		MemoryBookingHeadroomPercent: c.cfg().Scheduler.MemoryBookingHeadroomPercent,
 		MemoryAdmission:              c.cfg().Scheduler.MemoryAdmission,
@@ -1348,6 +1350,7 @@ func (c *Controller) DeleteHostForgettingMachine(ctx context.Context, id, machin
 	c.hostChecks.forget(id)
 	c.forgetHostUpdates(id)
 	c.dropMemoryState(id)
+	c.forgetAccountMemory(id)
 	// The delete cancelled the host's open update, and a rollout that was
 	// waiting on it can move on now rather than at the next tick.
 	c.KickUpdates()
@@ -1536,6 +1539,7 @@ type deletedPayload struct {
 
 // setLastPlan records the most recent decision for Problems to report on.
 func (c *Controller) setLastPlan(p scheduler.Plan) {
+	p.AccountChecks = nil
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastPlan = &p

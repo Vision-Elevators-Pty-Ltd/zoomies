@@ -1,0 +1,1202 @@
+[
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "unserved": 1,
+        "reason": "cannot scale p 0 -\u003e 1: no host can take a new docker runner (2 too small for this pool's limits); lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked": "no host can take a new docker runner (2 too small for this pool's limits)",
+        "blocked_fix": "lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked_no_eligible_host": true
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "unserved": 1,
+        "reason": "cannot scale p 0 -\u003e 1: no host can take a new docker runner (2 too small for this pool's limits); lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked": "no host can take a new docker runner (2 too small for this pool's limits)",
+        "blocked_fix": "lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked_no_eligible_host": true
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "a",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "a",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "unserved": 1,
+        "reason": "cannot scale p 0 -\u003e 1: no host can take a new docker runner (2 too small for this pool's limits); lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked": "no host can take a new docker runner (2 too small for this pool's limits)",
+        "blocked_fix": "lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked_no_eligible_host": true
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "unserved": 1,
+        "reason": "cannot scale p 0 -\u003e 1: no host can take a new docker runner (2 too small for this pool's limits); lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked": "no host can take a new docker runner (2 too small for this pool's limits)",
+        "blocked_fix": "lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked_no_eligible_host": true
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "a",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "a",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "unserved": 1,
+        "reason": "cannot scale p 0 -\u003e 1: no host can take a new docker runner (2 too small for this pool's limits); lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked": "no host can take a new docker runner (2 too small for this pool's limits)",
+        "blocked_fix": "lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked_no_eligible_host": true
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "unserved": 1,
+        "reason": "cannot scale p 0 -\u003e 1: no host can take a new docker runner (2 too small for this pool's limits); lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked": "no host can take a new docker runner (2 too small for this pool's limits)",
+        "blocked_fix": "lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked_no_eligible_host": true
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "a",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "a",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 24 GB; 24 GB of 0 MB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked its 8 GB; 32 GB of 0 MB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 0 MB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 0 MB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "unserved": 1,
+        "reason": "cannot scale p 0 -\u003e 1: no host can take a new docker runner (2 too small for this pool's limits); lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked": "no host can take a new docker runner (2 too small for this pool's limits)",
+        "blocked_fix": "lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked_no_eligible_host": true
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 8 GB; 8 GB of 38.5 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "unserved": 1,
+        "reason": "cannot scale p 0 -\u003e 1: no host can take a new docker runner (2 too small for this pool's limits); lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked": "no host can take a new docker runner (2 too small for this pool's limits)",
+        "blocked_fix": "lower this pool's CPU or memory limits, or add a host large enough to run one",
+        "blocked_no_eligible_host": true
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "a",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "a",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 2 GB of 38.5 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked its 24 GB; 24 GB of 91 GB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked its 8 GB; 32 GB of 91 GB booked on machine machine)"
+      }
+    ]
+  },
+  {
+    "pools": [
+      {
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled p 0 -\u003e 1: 1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_p",
+            "pool_name": "p",
+            "host_id": "a",
+            "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      },
+      {
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "current": 0,
+        "desired": 1,
+        "queued_matched": 1,
+        "reason": "scaled q 0 -\u003e 1: 1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)",
+        "actions": [
+          {
+            "kind": "create",
+            "pool_id": "pool_q",
+            "pool_name": "q",
+            "host_id": "b",
+            "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "kind": "create",
+        "pool_id": "pool_p",
+        "pool_name": "p",
+        "host_id": "a",
+        "reason": "1 job queued (booked 4 GB of its 24 GB by job history; 4 GB of 91 GB booked on machine machine)"
+      },
+      {
+        "kind": "create",
+        "pool_id": "pool_q",
+        "pool_name": "q",
+        "host_id": "b",
+        "reason": "1 job queued (booked 2 GB of its 8 GB by job history; 6 GB of 91 GB booked on machine machine)"
+      }
+    ]
+  }
+]

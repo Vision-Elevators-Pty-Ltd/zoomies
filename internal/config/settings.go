@@ -742,6 +742,8 @@ var registry = buildRegistry([]Setting{
 		Choices: []string{"history", "typed"},
 		Summary: "What a runner is booked for where memory is overcommitted. History books it at what its job is known to use (the ninetieth percentile of the job's recent peaks plus the booking headroom, or before its job is known the larger of its pool's figure and the heaviest job waiting), never above its size, and at its size where fewer than five runs are known. Typed books every runner at its size.",
 	},
+	{Key: "scheduler.account_memory", Label: "Account memory", Env: "ZOOMIES_ACCOUNT_MEMORY", Kind: KindEnum, Choices: []string{"off", "shadow"}, Scope: ScopeInstance, Live: true,
+		Summary: "Off collects bounded cgroup measurements only. Shadow assesses actual planned starts and reports state changes, leaving placement unchanged. Enforce is unavailable until shadow data meets the throughput and fairness targets."},
 	{
 		Key: "scheduler.memory_admission", Label: "Memory admission", Env: "ZOOMIES_MEMORY_ADMISSION", Kind: KindEnum, Scope: ScopeInstance, Live: true,
 		Choices: []string{"measured", "booked"},

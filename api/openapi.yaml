@@ -14805,9 +14805,63 @@ components:
         at: { type: string, format: date-time }
 
     # --- hosts ------------------------------------------------------------
+    AccountMemory:
+      type: object
+      description: Every finite runner cgroup and its ancestors, with cache, pressure and event observations. Missing or invalid optional telemetry never interrupts liveness.
+      required: [cgroup, observed_at, limit_mb, current_mb, anon_mb, shmem_mb, file_mb, file_dirty_mb, file_writeback_mb, active_file_mb, inactive_file_mb, slab_reclaimable_mb, slab_unreclaimable_mb, events_high, events_max, events_oom_kill, pressure_full_avg10, pressure_full_avg60]
+      properties:
+        cgroup: { type: string }
+        observed_at: { type: string, format: date-time, description: Agent observation time before kernel reads. }
+        limit_mb: { type: integer, minimum: 0, format: int64 }
+        current_mb: { type: integer, minimum: 0, format: int64 }
+        anon_mb: { type: integer, minimum: 0, format: int64 }
+        shmem_mb: { type: integer, minimum: 0, format: int64 }
+        file_mb: { type: integer, minimum: 0, format: int64 }
+        file_dirty_mb: { type: integer, minimum: 0, format: int64 }
+        file_writeback_mb: { type: integer, minimum: 0, format: int64 }
+        active_file_mb: { type: integer, minimum: 0, format: int64 }
+        inactive_file_mb: { type: integer, minimum: 0, format: int64 }
+        slab_reclaimable_mb: { type: integer, minimum: 0, format: int64 }
+        slab_unreclaimable_mb: { type: integer, minimum: 0, format: int64 }
+        events_high: { type: integer, minimum: 0, format: int64 }
+        events_max: { type: integer, minimum: 0, format: int64 }
+        events_oom_kill: { type: integer, minimum: 0, format: int64 }
+        pressure_full_avg10: { type: number, minimum: 0, maximum: 100 }
+        pressure_full_avg60: { type: number, minimum: 0, maximum: 100 }
+        ancestors:
+          type: array
+          maxItems: 15
+          description: Other finite ancestor ceilings and their own usage, listed directly without nested ancestors. Accounts can jointly reach one before either reaches its own lower limit.
+          items: { $ref: "#/components/schemas/AccountMemory" }
+    AccountMemoryView:
+      type: object
+      description: Bounded memory-only account observations. Resets on controller restart; at most 256 hosts, 60 minutes and 16 scopes per minute.
+      required: [latest, received_at, rolling_max, window_seconds, retained_minutes]
+      properties:
+        latest:
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/AccountMemory" }
+        received_at: { type: string, format: date-time }
+        window_seconds: { type: integer, format: int64 }
+        retained_minutes: { type: integer, minimum: 0, maximum: 60 }
+        rolling_max:
+          type: array
+          maxItems: 16
+          description: Largest non-reclaimable observation per scope in the window, retaining its timestamp, limit, cache, pressure and events.
+          items:
+            type: object
+            required: [backend, sample, non_reclaimable_mb]
+            properties:
+              backend: { type: string }
+              sample: { $ref: "#/components/schemas/AccountMemory" }
+              non_reclaimable_mb: { type: integer, format: int64 }
     HostUsage:
       type: object
       properties:
+        account_memory:
+          type: object
+          description: Measured account ceilings by backend. Container and process runners may live in different cgroups. An absent backend is unmeasured.
+          additionalProperties: { $ref: "#/components/schemas/AccountMemory" }
         cpu_percent: { type: number, minimum: 0, maximum: 100, description: Whole-host CPU occupied between samples, including I/O wait. Absent when unmeasured. }
         memory_available_mb: { type: integer, format: int64, minimum: 0, description: Whole-host available memory including reclaimable cache. Zero is a measured full host. }
         sampled_at: { type: string, format: date-time, description: Controller receipt time. Agent-provided timestamps are ignored. }
@@ -15311,6 +15365,7 @@ components:
         recovery_state: { type: string, enum: [awaiting_recovery, verified, retired] }
         health_check: { $ref: "#/components/schemas/HostHealthCheck" }
         doctor: { $ref: "#/components/schemas/HostDoctorView" }
+        account_memory: { $ref: "#/components/schemas/AccountMemoryView" }
         usage: { $ref: "#/components/schemas/HostUsage" }
         usage_fresh: { type: boolean, description: Usage is less than 90 seconds old. Unknown or stale readings retain reservation-based placement. }
         disk_bound: { type: boolean, description: "True while the host has been waiting on its disk for at least ten minutes with I/O wait above 20%. False when it has not, including when its usage is stale; read `usage_fresh` to tell a calm disk from an unmeasured one. It is the condition behind the controller's advice to keep a pool's scratch folders in memory." }
@@ -17606,6 +17661,10 @@ components:
       type: object
       properties:
         doctor: { $ref: "#/components/schemas/HostDoctor" }
+        account_memory:
+          type: object
+          description: Optional, isolated from machine usage. Invalid reports are dropped and counted. At most 32 KiB, three backend keys and sixteen scopes in total.
+          additionalProperties: { $ref: "#/components/schemas/AccountMemory" }
         usage: { $ref: "#/components/schemas/HostUsage" }
         protocol_version: { type: integer }
         capacity: { type: integer, description: The agent's configured value, sent for the log. The controller does not write it. }

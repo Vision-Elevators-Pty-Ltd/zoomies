@@ -3,17 +3,90 @@ package store
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"math"
+	"path"
+	"strings"
 	"time"
 )
+
+// AccountMemory is one finite cgroup ceiling. Every finite ancestor is kept,
+// even when its numeric limit exceeds a child's: it includes sibling accounts.
+// ObservedAt precedes the reads, never controller receipt time.
+type AccountMemory struct {
+	Cgroup              string          `json:"cgroup"`
+	LimitMB             int64           `json:"limit_mb"`
+	CurrentMB           int64           `json:"current_mb"`
+	AnonMB              int64           `json:"anon_mb"`
+	ShmemMB             int64           `json:"shmem_mb"`
+	FileMB              int64           `json:"file_mb"`
+	FileDirtyMB         int64           `json:"file_dirty_mb"`
+	FileWritebackMB     int64           `json:"file_writeback_mb"`
+	ActiveFileMB        int64           `json:"active_file_mb"`
+	InactiveFileMB      int64           `json:"inactive_file_mb"`
+	SlabReclaimableMB   int64           `json:"slab_reclaimable_mb"`
+	SlabUnreclaimableMB int64           `json:"slab_unreclaimable_mb"`
+	EventsHigh          uint64          `json:"events_high"`
+	EventsMax           uint64          `json:"events_max"`
+	EventsOOMKill       uint64          `json:"events_oom_kill"`
+	PressureFullAvg10   float64         `json:"pressure_full_avg10"`
+	PressureFullAvg60   float64         `json:"pressure_full_avg60"`
+	ObservedAt          time.Time       `json:"observed_at"`
+	Ancestors           []AccountMemory `json:"ancestors,omitempty"`
+	invalid             bool
+}
+
+func (m *AccountMemory) Valid() bool {
+	if !m.validMeasurement() || len(m.Ancestors) >= MaxAccountScopes {
+		return false
+	}
+	seen := map[string]bool{m.Cgroup: true}
+	for i := range m.Ancestors {
+		p := &m.Ancestors[i]
+		if !p.validMeasurement() || len(p.Ancestors) != 0 || seen[p.Cgroup] || (p.Cgroup != "/" && !strings.HasPrefix(m.Cgroup, p.Cgroup+"/")) {
+			return false
+		}
+		seen[p.Cgroup] = true
+	}
+	return true
+}
+
+func (m *AccountMemory) validMeasurement() bool {
+	if m == nil || m.invalid || !serialisableAccountTime(m.ObservedAt) || !strings.HasPrefix(m.Cgroup, "/") || path.Clean(m.Cgroup) != m.Cgroup || len(m.Cgroup) > MaxAccountPath || strings.ContainsAny(m.Cgroup, "\x00\n\r") {
+		return false
+	}
+	for _, v := range []int64{m.LimitMB, m.CurrentMB, m.AnonMB, m.ShmemMB, m.FileMB, m.FileDirtyMB, m.FileWritebackMB, m.ActiveFileMB, m.InactiveFileMB, m.SlabReclaimableMB, m.SlabUnreclaimableMB} {
+		if v < 0 || v > math.MaxInt64>>20 {
+			return false
+		}
+	}
+	for _, v := range []float64{m.PressureFullAvg10, m.PressureFullAvg60} {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *AccountMemory) Fresh(now time.Time) bool {
+	return m.Valid() && !now.Before(m.ObservedAt) && now.Sub(m.ObservedAt) < HostUsageMaxAge
+}
+
+// Shmem is included in memory.stat's file, but is not reclaimable file cache.
+// Keep the explicit anonymous/kernel floor when sequential kernel reads differ.
+func (m *AccountMemory) NonReclaimableMB() int64 {
+	return max(m.AnonMB+m.ShmemMB+m.SlabUnreclaimableMB, m.CurrentMB-max(m.FileMB-m.ShmemMB-m.FileDirtyMB-m.FileWritebackMB, 0)-m.SlabReclaimableMB, 0)
+}
 
 // HostUsage is a recent whole-host measurement, separate from reservations.
 // Pointers distinguish an idle/full host from a host that could not measure.
 // The controller owns the timestamps and the sustained-CPU hold.
 type HostUsage struct {
-	CPUPercent        *float64 `json:"cpu_percent,omitempty"`
-	MemoryAvailableMB *int64   `json:"memory_available_mb,omitempty"`
+	AccountDrops      uint64                         `json:"-"`
+	AccountMemory     map[BackendKind]*AccountMemory `json:"account_memory,omitempty"`
+	CPUPercent        *float64                       `json:"cpu_percent,omitempty"`
+	MemoryAvailableMB *int64                         `json:"memory_available_mb,omitempty"`
 	// LoadAverage1 is the kernel's one-minute load average for the whole
 	// machine. CPU occupancy stops at 100%; this keeps counting the tasks
 	// queued behind the cores, so it is what says how far past its size a
@@ -95,6 +168,27 @@ func (u HostUsage) Fresh(now time.Time) bool {
 // it. The recorded CPUPercent stays the raw measurement.
 func ObserveHostUsage(previous, measured HostUsage, lentPercent float64, memoryMB int64, now time.Time) HostUsage {
 	u := HostUsage{SampledAt: now}
+	for kind, measuredAccount := range measured.AccountMemory {
+		if kind != BackendDocker && kind != BackendPodman && kind != BackendProcess {
+			continue
+		}
+		if !measuredAccount.Valid() || measuredAccount.ObservedAt.After(now) {
+			continue
+		}
+		futureParent := false
+		for _, p := range measuredAccount.Ancestors {
+			futureParent = futureParent || p.ObservedAt.After(now)
+		}
+		if futureParent {
+			continue
+		}
+		if u.AccountMemory == nil {
+			u.AccountMemory = map[BackendKind]*AccountMemory{}
+		}
+		value := *measuredAccount
+		value.Ancestors = append([]AccountMemory(nil), measuredAccount.Ancestors...)
+		u.AccountMemory[kind] = &value
+	}
 	if v := measured.CPUPercent; v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0 && *v <= 100 {
 		raw := *v
 		u.CPUPercent = &raw
@@ -143,7 +237,7 @@ func ObserveHostUsage(previous, measured HostUsage, lentPercent float64, memoryM
 		u.LoadAverage1 = &value
 	}
 	if u.CPUPercent == nil && u.MemoryAvailableMB == nil && u.LoadAverage1 == nil {
-		return HostUsage{}
+		u.SampledAt = time.Time{}
 	}
 	return u
 }
@@ -171,4 +265,26 @@ func (s *Store) SetHostUsage(ctx context.Context, id string, usage HostUsage) er
 		return wrapWrite(err)
 	}
 	return affected(res, "host", id)
+}
+
+// Old stored JSON and the first draft's nested heartbeat field remain readable.
+// The machine fields take the ordinary decoder path, without a map round trip.
+func (u *HostUsage) UnmarshalJSON(data []byte) error {
+	type plain HostUsage
+	*u = HostUsage{}
+	wire := struct {
+		*plain
+		Account json.RawMessage `json:"account_memory"`
+	}{plain: (*plain)(u)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	report := DecodeAccountMemory(wire.Account)
+	u.AccountMemory = report.Values
+	u.AccountDrops = report.Dropped
+	return nil
+}
+
+func (u HostUsage) HasMachineMeasurement() bool {
+	return u.CPUPercent != nil || u.MemoryAvailableMB != nil || u.LoadAverage1 != nil || u.IOWaitPercent != nil
 }

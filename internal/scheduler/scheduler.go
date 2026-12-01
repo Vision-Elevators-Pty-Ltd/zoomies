@@ -25,8 +25,12 @@ import (
 
 // Snapshot is everything the scheduler needs to decide, gathered by the caller.
 type Snapshot struct {
-	Readiness       map[string]map[string]time.Duration
-	PreferReadiness bool
+	// Account histories are separate so enabling shadow cannot change what
+	// machine booking, history sizing or history raise knows this pass.
+	AccountBooking    *BookingInputs
+	AccountJobHistory map[store.JobUsageKey][]store.JobPeak
+	Readiness         map[string]map[string]time.Duration
+	PreferReadiness   bool
 	// Now is the decision time. It is a field rather than a clock read so that
 	// a test can place a runner exactly one second either side of a timeout.
 	Now             time.Time
@@ -146,6 +150,7 @@ type Policy struct {
 	// (scheduler.start_charge_percent). 100, or anything outside 1-99, charges
 	// it whole. See startCharge.
 	StartChargePercent int
+	AccountMemory      string
 	// MemoryBooking is scheduler.memory_booking: history books a runner in the
 	// overcommitted memory ledger at what its job is known to use, plus
 	// MemoryBookingHeadroomPercent, never above its size; typed, or anything
@@ -419,7 +424,8 @@ type PoolPlan struct {
 
 // Plan is one tick's worth of decisions.
 type Plan struct {
-	Pools []PoolPlan `json:"pools"`
+	AccountChecks []AccountCheck `json:"-"`
+	Pools         []PoolPlan     `json:"pools"`
 	// Actions is every pool's actions flattened, in execution order.
 	Actions []Action `json:"actions,omitempty"`
 	// Unmatched holds queued jobs no pool will run, each with the reason the
@@ -466,13 +472,22 @@ func Decide(s Snapshot) Plan {
 	if book != nil {
 		book.raise = s.Policy.historyRaise()
 	}
+	var accountBook *booker
+	if s.Policy.AccountMemory == "shadow" || s.Policy.AccountMemory == "enforce" {
+		in, history := s.AccountBooking, s.AccountJobHistory
+		if in == nil {
+			in, history = s.Booking, s.JobHistory
+		}
+		accountBook = newAccountBooker(in, history, pools, demand)
+	}
 	t := &tick{
 		now:    s.Now,
 		policy: s.Policy,
 		hosts: newHostSetFrom(s.Hosts, pools, s.Runners, s.Now, ledger{
 			overcommitPercent: s.Policy.MemoryOvercommitPercent, cpuOvercommitPercent: s.Policy.CPUOvercommitPercent,
 			startChargePercent: s.Policy.StartChargePercent, machineLabel: s.Policy.MachineLabel,
-			book: book, admitByMeasure: s.Policy.admitByMeasure(), startCharges: s.StartCharges,
+			book: book, admitByMeasure: s.Policy.admitByMeasure(), startCharges: s.StartCharges, accountMode: s.Policy.AccountMemory,
+			accountBook: accountBook,
 		}),
 		budget:             s.Policy.MaxCreatesPerTick,
 		activeByRepository: s.ActiveByRepository,
@@ -541,6 +556,7 @@ func Decide(s Snapshot) Plan {
 		}
 	}
 	plan.Actions = append(plan.Actions, t.creates...)
+	plan.AccountChecks = t.hosts.accountChecks
 	return plan
 }
 
@@ -1515,6 +1531,13 @@ func (t *tick) action(kind ActionKind, p *store.Pool, r *store.Runner, reason st
 // pools cannot both be promised the last free slot -- or the last four
 // gigabytes -- on the same host.
 type hostSet struct {
+	// accounts holds measured cgroup budgets by host and backend. Backends
+	// sharing a limiting cgroup on one machine share the same budget pointer.
+	accounts        map[string]map[store.BackendKind][]*accountBudget
+	accountMode     string
+	accountBook     *booker
+	accountChecks   []AccountCheck
+	accountSeed     func()
 	readiness       map[string]map[string]time.Duration
 	preferReadiness bool
 	hosts           []*store.Host
@@ -1709,6 +1732,8 @@ func newHostSetCharged(hosts []*store.Host, pools []*store.Pool, runners map[str
 // how runners are booked in the overcommitted memory ledger (book; nil books
 // each whole) and the label that says which hosts are agents on one machine.
 type ledger struct {
+	accountBook                                                 *booker
+	accountMode                                                 string
 	overcommitPercent, cpuOvercommitPercent, startChargePercent int
 	book                                                        *booker
 	machineLabel                                                string
@@ -1748,6 +1773,8 @@ func newHostSetFrom(hosts []*store.Host, pools []*store.Pool, runners map[string
 	pct := chargePercent(opts.startChargePercent)
 	hs := &hostSet{
 		cpuOvercommit:      cpuOvercommit,
+		accountMode:        opts.accountMode,
+		accountBook:        opts.accountBook,
 		startChargePercent: int(pct),
 		bookedMemory:       make(map[string]int64, len(hosts)),
 		measuredMemory:     make(map[string]int64, len(hosts)),
@@ -1884,6 +1911,14 @@ func newHostSetFrom(hosts []*store.Host, pools []*store.Pool, runners map[string
 	}
 	for _, m := range slices.Sorted(maps.Keys(groups)) {
 		hs.shareMachine(m, groups[m], pools, runners, overcommit, overcommitPercent, pct, booked)
+	}
+	if hs.accountBook == nil {
+		hs.accountBook = opts.book
+	}
+	if opts.accountMode == "shadow" {
+		hs.accountSeed = func() { hs.seedAccounts(pools, runners, opts.machineLabel) }
+	} else if opts.accountMode == "enforce" {
+		hs.seedAccounts(pools, runners, opts.machineLabel)
 	}
 	return hs
 }
@@ -2149,6 +2184,7 @@ func (hs *hostSet) placeAvoiding(p *store.Pool, n int, avoid map[string]bool) []
 			book = hs.book.start(p, res.MemoryMB, hs.need)
 		}
 		charge := startCharge(res.MemoryMB, needMB, hs.startChargePercent)
+		hs.debitAccount(h, p, res.MemoryMB)
 		hs.left[h.ID] = l
 		for _, id := range append([]string{h.ID}, hs.siblings[h.ID]...) {
 			if id == h.ID || hs.byHistory[id] {
@@ -2244,10 +2280,13 @@ func (hs *hostSet) pickReduced(p *store.Pool, avoid map[string]bool) (*store.Hos
 // minimum is admitted. Admission only tightens as the size grows, so the
 // largest is found by halving.
 func (hs *hostSet) admitReduced(h *store.Host, p *store.Pool, charge Reservation, grant store.Resources) (Reservation, store.Resources, bool) {
-	if !hs.alloc[h.ID].MemoryKnown || charge.MemoryMB <= 0 || grant.MemoryMB <= 0 {
-		return charge, grant, true
+	if charge.MemoryMB <= 0 || grant.MemoryMB <= 0 {
+		return charge, grant, hs.accountAdmits(h, p, hs.accountSize(h, p, charge.MemoryMB), true)
 	}
-	admits := func(mb int64) bool { return hs.memoryLeftAt(h, p, mb) >= mb }
+	admits := func(mb int64) bool {
+		machine := !hs.alloc[h.ID].MemoryKnown || hs.memoryLeftAt(h, p, mb) >= mb
+		return hs.accountAdmits(h, p, hs.accountSize(h, p, mb), machine) && machine
+	}
 	if admits(charge.MemoryMB) {
 		return charge, grant, true
 	}
@@ -2325,7 +2364,16 @@ func (hs *hostSet) cpuPressureHolds(h *store.Host) bool {
 // hasRoom reports whether what is still unpromised on the host covers one more
 // runner of this pool.
 func (hs *hostSet) hasRoom(h *store.Host, p *store.Pool) bool {
-	return fits(hs.leftFor(h, p), Reserve(p, h), hs.alloc[h.ID])
+	machine := fits(hs.leftFor(h, p), Reserve(p, h), hs.alloc[h.ID])
+	if hs.accountMode != "enforce" {
+		return machine
+	}
+	typed := hs.accountSize(h, p, Reserve(p, h).MemoryMB)
+	machineDecision := machine && hs.free[h.ID] > 0 && HostCanRun(h, p, hs.now) && !hs.cpuPressureHolds(h) && (hs.need == nil || hs.shortOf(h, p, *hs.need) == "")
+	if hs.raiseTo(h, p) > 0 {
+		machineDecision = machineDecision && hs.memoryLeftAt(h, p, typed) >= typed
+	}
+	return hs.accountAdmits(h, p, typed, machineDecision) && machine
 }
 
 // leftFor is the room on h as a runner of p sees it: left, with memory
@@ -2367,6 +2415,7 @@ func (hs *hostSet) memoryLeft(h *store.Host, p *store.Pool) int64 {
 // and the measurement for its raised size, charged the way a runner of a pool
 // typed that large would be.
 func (hs *hostSet) memoryLeftAt(h *store.Host, p *store.Pool, typed int64) int64 {
+
 	if p.Resources.MemoryMB <= 0 && !hs.ours[h.ID] {
 		return hs.promisedMemory[h.ID]
 	}
@@ -2430,6 +2479,17 @@ func (hs *hostSet) memoryLeftAt(h *store.Host, p *store.Pool, typed int64) int64
 // free memory. Empty where neither says more than "short of memory".
 func (hs *hostSet) shortOfMemory(h *store.Host, p *store.Pool) string {
 	typed := Reserve(p, h).MemoryMB
+	if hs.accountMode == "enforce" {
+		if budget := hs.accountShortage(h, p, hs.accountSize(h, p, typed)); budget != nil {
+			if !budget.fresh {
+				return naming.ForSentence(h.Name) + ": its account memory sample is stale; waiting for a fresh heartbeat"
+			}
+			if hs.accountCharge(p, hs.accountSize(h, p, typed)) <= 0 {
+				return naming.ForSentence(h.Name) + ": its account limit is known but the runner size is unknown; report machine memory or set the pool's memory size"
+			}
+			return fmt.Sprintf("%s: account cgroup %s has %s non-reclaimable memory, %s pending charges, limit %s, margin %s; a start needs %s", naming.ForSentence(h.Name), budget.reading.Cgroup, formatMB(budget.used), formatMB(budget.pending), formatMB(budget.reading.LimitMB), formatMB(budget.margin), formatMB(hs.accountCharge(p, typed)))
+		}
+	}
 	if hs.measuredOnly(h.ID) {
 		var needMB int64
 		if hs.need != nil {

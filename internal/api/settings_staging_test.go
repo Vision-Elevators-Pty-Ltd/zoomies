@@ -244,3 +244,24 @@ func TestASecretSettingIsNeverWrittenToTheAuditTrail(t *testing.T) {
 		t.Errorf("settings.update rows =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+func TestAccountMemoryModeChangesLiveAndCanBeSwitchedOff(t *testing.T) {
+	h := newHarness(t)
+	admin, _ := h.user("account-admin", store.RolePlatform)
+	cookie := h.session(admin)
+	if got := h.ctrl.Config().Scheduler.AccountMemory; got != "off" {
+		t.Fatalf("default %q", got)
+	}
+	for _, mode := range []string{"shadow", "off"} {
+		resp := h.do(request{method: http.MethodPatch, path: "/api/v1/settings", cookie: cookie, body: map[string]any{"scheduler.account_memory": mode}})
+		resp.mustStatus(t, http.StatusOK, "change account memory mode live")
+		if got := h.ctrl.Config().Scheduler.AccountMemory; got != mode {
+			t.Fatalf("live mode %q, want %q", got, mode)
+		}
+	}
+	invalid := h.do(request{method: http.MethodPatch, path: "/api/v1/settings", cookie: cookie, body: map[string]any{"scheduler.account_memory": "automatic"}})
+	invalid.mustStatus(t, http.StatusUnprocessableEntity, "invalid account mode")
+	if got := h.ctrl.Config().Scheduler.AccountMemory; got != "off" {
+		t.Fatalf("refused patch changed mode to %q", got)
+	}
+}

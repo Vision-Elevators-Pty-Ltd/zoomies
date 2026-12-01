@@ -1,0 +1,11 @@
+package store
+
+import "testing"
+
+func TestAccountMemoryRollbackReadsExtendedHostUsageJSON(t *testing.T) {
+	var usage HostUsage
+	err := usage.Scan(`{"cpu_percent":3,"memory_available_mb":1024,"sampled_at":"2026-01-01T00:00:00Z","account_memory":{"docker":{"cgroup":"/account","limit_mb":43008,"ancestors":[{"cgroup":"/user.slice"}]}}}`)
+	if err != nil || usage.CPUPercent == nil || *usage.CPUPercent != 3 || usage.MemoryAvailableMB == nil || *usage.MemoryAvailableMB != 1024 || usage.SampledAt.IsZero() {
+		t.Fatalf("old scanner rejected extended JSON: %+v %v", usage, err)
+	}
+}

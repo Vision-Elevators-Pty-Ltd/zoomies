@@ -968,6 +968,7 @@ type Scheduler struct {
 	// them on to its limit), covers its charge; so it never admits fewer. Either way the runner's limit, the reserve, the pressure holds
 	// and the CPU holds are unchanged.
 	MemoryAdmission string `yaml:"memory_admission"`
+	AccountMemory   string `yaml:"account_memory"`
 	// WorkingSetHistory is off or on: whether the job history, and so
 	// booking, history raise and profiles, reads jobs' working-set peaks
 	// (peak_working_set_mb) where enough runs of a job have one. Off, the
@@ -989,7 +990,8 @@ type Scheduler struct {
 	// CPU the measured check charges a host before the host's sample can
 	// contain the runner. A runner whose job has a history is charged at least
 	// what the job is known to need, never more than its size. 100 charges the
-	// whole size, as before.
+	// whole size, as before. Account cgroups have a separate expected-peak
+	// calculation controlled by AccountMemory.
 	StartChargePercent int `yaml:"start_charge_percent"`
 	// HostThrottling lets the controller throttle a host whose measurements
 	// say it is overwhelmed: fewer slots, and a lower CPU quota on the runners
@@ -1380,6 +1382,7 @@ func Default() *Config {
 			MemoryOvercommitPercent: 100,
 			CPUOvercommitPercent:    100,
 			StartChargePercent:      100,
+			AccountMemory:           "off",
 			// History booking and machine sharing only act where memory is
 			// overcommitted, so at the default of 100 they change nothing.
 			MemoryBooking:                "history",

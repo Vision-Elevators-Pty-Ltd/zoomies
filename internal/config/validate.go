@@ -1062,6 +1062,7 @@ func (c *Config) validateScheduler(add func(Finding)) {
 			Fix:    "set scheduler.memory_overcommit_percent back to 100 to book each host's memory once.",
 		})
 	}
+	c.refuseUnknownChoice(add, Finding{Code: "scheduler.account_memory", Severity: SeverityError, Setting: "scheduler.account_memory", Title: "account memory accepts only off or shadow; enforce is unavailable until shadow is calibrated"}, c.Scheduler.AccountMemory)
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.memory_booking", Severity: SeverityError, Setting: "scheduler.memory_booking", Title: "unknown memory booking mode"}, c.Scheduler.MemoryBooking)
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.memory_admission", Severity: SeverityError, Setting: "scheduler.memory_admission", Title: "unknown memory admission mode"}, c.Scheduler.MemoryAdmission)
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.working_set_history", Severity: SeverityError, Setting: "scheduler.working_set_history", Title: "unknown working-set history mode"}, c.Scheduler.WorkingSetHistory)

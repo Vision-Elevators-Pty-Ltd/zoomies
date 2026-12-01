@@ -189,6 +189,7 @@ than about what any one setting says.
 | `scheduler.cpu_overcommit_on` | warning | `scheduler.cpu_overcommit_percent` | Each host's CPUs are booked more than once. Every runner keeps its own quota and new starts are held at 85% real CPU, but runners already placed share the cores when they are busy at once, and each job runs slower than its size says. Set it back to 100 to book each host once. |
 | `scheduler.memory_overcommit_percent` | error | `scheduler.memory_overcommit_percent` | The memory overcommit is outside 100–300. Below 100 books less than the machine, which the host reserve already does by name; past 300 the booking says nothing about the machine. |
 | `scheduler.memory_overcommit_on` | warning | `scheduler.memory_overcommit_percent` | Each host's memory is booked more than once. A runner still starts only where its size and the reserve are measured free, but runners already placed can grow into each other, and if enough reach their limits at once the kernel kills one. Set it back to 100 to book each host once. |
+| `scheduler.account_memory` | error | `scheduler.account_memory` | Use `off` or `shadow`; `enforce` is unavailable until shadow is calibrated. |
 | `scheduler.memory_booking` | error | `scheduler.memory_booking` | Use `history` or `typed`. |
 | `scheduler.working_set_history` | error | `scheduler.working_set_history` | Use `off` or `on`. |
 | `scheduler.working_set_sampling` | error | `scheduler.working_set_sampling` | Use `on` or `off`. |

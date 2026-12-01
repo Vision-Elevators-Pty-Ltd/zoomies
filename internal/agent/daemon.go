@@ -195,6 +195,8 @@ type Options struct {
 	// SampleUsage replaces the local measurement for deterministic fixtures.
 	// Nil uses the non-blocking whole-host sampler.
 	SampleUsage func(int, int64) machine.Usage
+	// SampleAccountMemory replaces the read-only cgroup measurement in fixtures.
+	SampleAccountMemory func([]backend.Info) map[store.BackendKind]*store.AccountMemory
 	// ReadMemory replaces the look at the host's free memory and swap that the
 	// memory valve takes before it lends anything, for the same reason. Nil
 	// reads the host's procfs.

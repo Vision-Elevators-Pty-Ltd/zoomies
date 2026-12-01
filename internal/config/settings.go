@@ -735,7 +735,7 @@ var registry = buildRegistry([]Setting{
 	},
 	{
 		Key: "scheduler.start_charge_percent", Label: "Start charge", Env: "ZOOMIES_START_CHARGE_PERCENT", Kind: KindInt, Scope: ScopeInstance, Live: true,
-		Summary: "How much of a starting runner's size is held against a host's measured free memory and CPU until the host's next sample contains it, in percent (10-100). A job with a history is charged at least what it is known to need. 100 charges the whole size.",
+		Summary: "How much of a starting runner's size is held against a host's measured free memory and CPU until the host's next sample contains it, in percent (10-100). A job with a history is charged at least what it is known to need. 100 charges the whole size. An agent reporting an account cgroup limit uses the same memory charge there, with the reserve and growth guard held back as well.",
 	},
 	{
 		Key: "scheduler.memory_booking", Label: "Memory booking", Env: "ZOOMIES_MEMORY_BOOKING", Kind: KindEnum, Scope: ScopeInstance, Live: true,

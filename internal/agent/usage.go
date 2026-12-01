@@ -16,8 +16,15 @@ func (a *Agent) hostUsage(infos []backend.Info, cpus int, memoryMB int64) *store
 		sample = a.usageSampler.Sample
 	}
 	u := sample(cpus, memoryMB)
-	if u.CPUPercent == nil && u.MemoryAvailableMB == nil && u.LoadAverage1 == nil {
+	readAccount := a.opts.SampleAccountMemory
+	if readAccount == nil {
+		readAccount = func(infos []backend.Info) map[store.BackendKind]*store.AccountMemory {
+			return sampleAccountMemory(infos, "")
+		}
+	}
+	account := readAccount(infos)
+	if u.CPUPercent == nil && u.MemoryAvailableMB == nil && u.LoadAverage1 == nil && account == nil {
 		return nil
 	}
-	return &store.HostUsage{CPUPercent: u.CPUPercent, MemoryAvailableMB: u.MemoryAvailableMB, LoadAverage1: u.LoadAverage1, IOWaitPercent: u.IOWaitPercent}
+	return &store.HostUsage{AccountMemory: account, CPUPercent: u.CPUPercent, MemoryAvailableMB: u.MemoryAvailableMB, LoadAverage1: u.LoadAverage1, IOWaitPercent: u.IOWaitPercent}
 }

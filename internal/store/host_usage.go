@@ -5,15 +5,51 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"math"
+	"path"
+	"strings"
 	"time"
 )
+
+// AccountMemory is the tightest memory.high or memory.max above the shared
+// runner subtree, and the usage of the cgroup imposing it. memory.high matters
+// because reclaim can stall an entire account long before memory.max kills it.
+// Absent means unmeasured, including heartbeats from older agents.
+type AccountMemory struct {
+	Cgroup    string `json:"cgroup"`
+	LimitMB   int64  `json:"limit_mb"`
+	CurrentMB int64  `json:"current_mb"`
+	// Ancestors retain higher shared ceilings: several accounts below them
+	// can exhaust one even while each account stays below its own limit.
+	Ancestors []AccountMemory `json:"ancestors,omitempty"`
+}
+
+func (m *AccountMemory) Valid() bool {
+	if !m.validMeasurement() || len(m.Ancestors) > 128 {
+		return false
+	}
+	seen := map[string]bool{m.Cgroup: true}
+	for _, parent := range m.Ancestors {
+		if !parent.validMeasurement() || len(parent.Ancestors) != 0 || seen[parent.Cgroup] ||
+			(parent.Cgroup != "/" && !strings.HasPrefix(m.Cgroup, parent.Cgroup+"/")) {
+			return false
+		}
+		seen[parent.Cgroup] = true
+	}
+	return true
+}
+
+func (m *AccountMemory) validMeasurement() bool {
+	return m != nil && m.LimitMB >= 0 && m.LimitMB <= math.MaxInt64>>20 && m.CurrentMB >= 0 && m.CurrentMB <= math.MaxInt64>>20 &&
+		strings.HasPrefix(m.Cgroup, "/") && path.Clean(m.Cgroup) == m.Cgroup && len(m.Cgroup) <= 4096 && !strings.ContainsAny(m.Cgroup, "\x00\n\r")
+}
 
 // HostUsage is a recent whole-host measurement, separate from reservations.
 // Pointers distinguish an idle/full host from a host that could not measure.
 // The controller owns the timestamps and the sustained-CPU hold.
 type HostUsage struct {
-	CPUPercent        *float64 `json:"cpu_percent,omitempty"`
-	MemoryAvailableMB *int64   `json:"memory_available_mb,omitempty"`
+	AccountMemory     map[BackendKind]*AccountMemory `json:"account_memory,omitempty"`
+	CPUPercent        *float64                       `json:"cpu_percent,omitempty"`
+	MemoryAvailableMB *int64                         `json:"memory_available_mb,omitempty"`
 	// LoadAverage1 is the kernel's one-minute load average for the whole
 	// machine. CPU occupancy stops at 100%; this keeps counting the tasks
 	// queued behind the cores, so it is what says how far past its size a
@@ -95,6 +131,20 @@ func (u HostUsage) Fresh(now time.Time) bool {
 // it. The recorded CPUPercent stays the raw measurement.
 func ObserveHostUsage(previous, measured HostUsage, lentPercent float64, memoryMB int64, now time.Time) HostUsage {
 	u := HostUsage{SampledAt: now}
+	for kind, measuredAccount := range measured.AccountMemory {
+		if kind != BackendDocker && kind != BackendPodman && kind != BackendProcess {
+			continue
+		}
+		if !measuredAccount.Valid() {
+			continue
+		}
+		if u.AccountMemory == nil {
+			u.AccountMemory = map[BackendKind]*AccountMemory{}
+		}
+		value := *measuredAccount
+		value.Ancestors = append([]AccountMemory(nil), measuredAccount.Ancestors...)
+		u.AccountMemory[kind] = &value
+	}
 	if v := measured.CPUPercent; v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0 && *v <= 100 {
 		raw := *v
 		u.CPUPercent = &raw
@@ -142,7 +192,7 @@ func ObserveHostUsage(previous, measured HostUsage, lentPercent float64, memoryM
 		value := *v
 		u.LoadAverage1 = &value
 	}
-	if u.CPUPercent == nil && u.MemoryAvailableMB == nil && u.LoadAverage1 == nil {
+	if u.CPUPercent == nil && u.MemoryAvailableMB == nil && u.LoadAverage1 == nil && u.AccountMemory == nil {
 		return HostUsage{}
 	}
 	return u

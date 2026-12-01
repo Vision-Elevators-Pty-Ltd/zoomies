@@ -1515,6 +1515,9 @@ func (t *tick) action(kind ActionKind, p *store.Pool, r *store.Runner, reason st
 // pools cannot both be promised the last free slot -- or the last four
 // gigabytes -- on the same host.
 type hostSet struct {
+	// accounts holds measured cgroup budgets by host and backend. Backends
+	// sharing a limiting cgroup on one machine share the same budget pointer.
+	accounts        map[string]map[store.BackendKind][]*accountBudget
 	readiness       map[string]map[string]time.Duration
 	preferReadiness bool
 	hosts           []*store.Host
@@ -1774,13 +1777,13 @@ func newHostSetFrom(hosts []*store.Host, pools []*store.Pool, runners map[string
 	// three times over: 73% of Decide on a quiet fleet of a hundred pools in a
 	// profile.
 	hs.startCharges = opts.startCharges
+	hs.book = opts.book
 	totals := totalsByHostCharged(hs.hosts, pools, runners, opts.startCharges, pct)
 	// What they are booked for in the overcommitted ledger, where it differs
 	// from what they are charged: by history, or across a machine's agents.
 	groups := machineGroups(hs.hosts, opts.machineLabel)
 	var booked map[string]*HostBooking
 	if overcommit {
-		hs.book = opts.book
 		booked = bookingTotals(hs.hosts, pools, runners, opts.book, opts.startCharges, pct, machineSamples(groups, now))
 		hs.bookings = booked
 		if opts.admitByMeasure {
@@ -1885,6 +1888,7 @@ func newHostSetFrom(hosts []*store.Host, pools []*store.Pool, runners map[string
 	for _, m := range slices.Sorted(maps.Keys(groups)) {
 		hs.shareMachine(m, groups[m], pools, runners, overcommit, overcommitPercent, pct, booked)
 	}
+	hs.seedAccounts(pools, runners, opts.machineLabel)
 	return hs
 }
 
@@ -2149,6 +2153,8 @@ func (hs *hostSet) placeAvoiding(p *store.Pool, n int, avoid map[string]bool) []
 			book = hs.book.start(p, res.MemoryMB, hs.need)
 		}
 		charge := startCharge(res.MemoryMB, needMB, hs.startChargePercent)
+		hs.debitAccount(h.ID, p.Backend, charge)
+		hs.growAccount(h, p, res.MemoryMB, charge)
 		hs.left[h.ID] = l
 		for _, id := range append([]string{h.ID}, hs.siblings[h.ID]...) {
 			if id == h.ID || hs.byHistory[id] {
@@ -2367,6 +2373,14 @@ func (hs *hostSet) memoryLeft(h *store.Host, p *store.Pool) int64 {
 // and the measurement for its raised size, charged the way a runner of a pool
 // typed that large would be.
 func (hs *hostSet) memoryLeftAt(h *store.Host, p *store.Pool, typed int64) int64 {
+	left := hs.machineMemoryLeftAt(h, p, typed)
+	for _, account := range hs.accounts[h.ID][p.Backend] {
+		left = min(left, account.remaining+typed-hs.accountRequired(p, typed, account))
+	}
+	return left
+}
+
+func (hs *hostSet) machineMemoryLeftAt(h *store.Host, p *store.Pool, typed int64) int64 {
 	if p.Resources.MemoryMB <= 0 && !hs.ours[h.ID] {
 		return hs.promisedMemory[h.ID]
 	}
@@ -2430,6 +2444,14 @@ func (hs *hostSet) memoryLeftAt(h *store.Host, p *store.Pool, typed int64) int64
 // free memory. Empty where neither says more than "short of memory".
 func (hs *hostSet) shortOfMemory(h *store.Host, p *store.Pool) string {
 	typed := Reserve(p, h).MemoryMB
+	if budget := hs.accountShortage(h, p, typed); budget != nil {
+		if !h.Usage.Fresh(hs.now) {
+			return naming.ForSentence(h.Name) + ": its account memory sample is stale; waiting for a fresh heartbeat"
+		}
+		account := budget.reading
+		return fmt.Sprintf("%s: its runner account cgroup %s uses %s of its %s memory limit; %s remains past its reserve and pending starts, and a start needs %s including its charge and the account growth guard",
+			naming.ForSentence(h.Name), account.Cgroup, formatMB(account.CurrentMB), formatMB(account.LimitMB), formatMB(max(budget.remaining, 0)), formatMB(hs.accountRequired(p, typed, budget)))
+	}
 	if hs.measuredOnly(h.ID) {
 		var needMB int64
 		if hs.need != nil {

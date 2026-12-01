@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/eyupio/zoomies/internal/backend"
@@ -39,5 +40,23 @@ func TestHeartbeatCarriesWholeHostUsageEvenWhenTheAgentHasASmallerCgroup(t *test
 		beat.Usage.MemoryAvailableMB == nil || *beat.Usage.MemoryAvailableMB != memory || beat.CPUs != 16 ||
 		beat.Usage.LoadAverage1 == nil || *beat.Usage.LoadAverage1 != load {
 		t.Fatalf("measurement did not reach heartbeat: %+v", beat)
+	}
+}
+
+func TestAccountMemoryTravelsWithTheRegularHeartbeat(t *testing.T) {
+	a, tr, _, _ := newAgent(t, 2)
+	a.backendInfo = []backend.Info{{Kind: store.BackendDocker, Available: true, Endpoint: "unix:///run/user/1002/docker.sock"}}
+	a.probedAt = a.now()
+	account := &store.AccountMemory{Cgroup: "/user.slice/user-1002.slice", LimitMB: 43008, CurrentMB: 10240}
+	a.opts.SampleAccountMemory = func([]backend.Info) map[store.BackendKind]*store.AccountMemory {
+		return map[store.BackendKind]*store.AccountMemory{store.BackendDocker: account}
+	}
+	a.opts.SampleUsage = func(int, int64) machine.Usage { return machine.Usage{} }
+	if err := a.heartbeat(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	beat := <-tr.beats
+	if beat.Usage == nil || beat.Usage.AccountMemory[store.BackendDocker] == nil || !reflect.DeepEqual(beat.Usage.AccountMemory[store.BackendDocker], account) {
+		t.Fatalf("account measurement lost: %+v", beat.Usage)
 	}
 }

@@ -490,6 +490,7 @@ func (b *DockerBackend) Probe(ctx context.Context) Info {
 			info.Version = sys.ServerVersion
 		}
 		info.Rootless = IsRootless(sys)
+		info.CgroupDriver = sys.CgroupDriver
 		// The machine the daemon is on, which is the machine the runners will
 		// be on: they are started through this daemon as siblings, so an agent
 		// held to a two-core cgroup is still talking to a sixty-four core host.

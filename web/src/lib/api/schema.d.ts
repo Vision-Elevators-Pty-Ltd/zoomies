@@ -10440,7 +10440,28 @@ export interface components {
             /** Format: date-time */
             at?: string;
         };
+        /** @description The lowest memory.high or memory.max above the shared runner subtree and memory.current at that cgroup. The throttle threshold matters as well as the kill threshold. Absent when unmeasured or from an older agent. */
+        AccountMemory: {
+            /** @description Absolute cgroup path on this machine. */
+            cgroup: string;
+            /**
+             * Format: int64
+             * @description Effective ceiling in MiB, rounded down.
+             */
+            limit_mb: number;
+            /**
+             * Format: int64
+             * @description Whole limiting cgroup usage in MiB, rounded up. May exceed the limit during reclaim.
+             */
+            current_mb: number;
+            /** @description Other finite ancestor ceilings and their own usage, listed directly without nested ancestors. Accounts can jointly reach one before either reaches its own lower limit. */
+            ancestors?: components["schemas"]["AccountMemory"][];
+        };
         HostUsage: {
+            /** @description Measured account ceilings by backend. Container and process runners may live in different cgroups. An absent backend is unmeasured. */
+            account_memory?: {
+                [key: string]: components["schemas"]["AccountMemory"];
+            };
             /** @description Whole-host CPU occupied between samples */
             cpu_percent?: number;
             /**

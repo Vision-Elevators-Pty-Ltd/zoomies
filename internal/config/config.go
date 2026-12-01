@@ -989,7 +989,9 @@ type Scheduler struct {
 	// CPU the measured check charges a host before the host's sample can
 	// contain the runner. A runner whose job has a history is charged at least
 	// what the job is known to need, never more than its size. 100 charges the
-	// whole size, as before.
+	// whole size, as before. Reported account cgroup ceilings use the same
+	// charge, reserve and growth guard in both admission modes, without
+	// overcommitting those ceilings.
 	StartChargePercent int `yaml:"start_charge_percent"`
 	// HostThrottling lets the controller throttle a host whose measurements
 	// say it is overwhelmed: fewer slots, and a lower CPU quota on the runners

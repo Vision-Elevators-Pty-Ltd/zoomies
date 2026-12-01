@@ -2769,3 +2769,51 @@ and open a draft pull request. This needs Contents write and Pull requests write
 without Workflows write. The preview shows current and proposed contents and
 rejects changes made after review. Merge the proposal, then press **Recheck**.
 See [Agent guidance](kennel-club.md#agent-guidance) for the repair limits.
+
+
+### Runner account memory ceilings
+
+A machine can have free memory while one runner account is being throttled by
+its own cgroup. Agents measure the lowest finite `memory.high` or `memory.max`
+on the path from the shared runner subtree to the cgroup root, and report that
+limit with `memory.current` from the cgroup imposing it, plus finite ancestor
+limits and their usage, in
+`usage.account_memory`, keyed by backend. `memory.high` takes precedence wherever it is lower:
+reclaim at that threshold can stall every runner in the account without an
+out-of-memory kill.
+
+Admission keeps the host's memory reserve inside that ceiling, then charges
+starts the same way as the machine's measured check. Starts not yet contained
+in the account sample retain their recorded start charge (or their whole size
+when a controller keeping records has no record). The growth guard uses the
+same job and pool history as measured machine admission: every runner reaching
+its expected peak, plus one reaching its limit. It applies to the account in
+both admission modes, without the machine ledger's booked-rule exception or
+memory overcommit. This prevents a new sample showing a job's small initial
+usage from releasing all protection while it is still growing. Account usage
+includes other processes and page cache in the limiting cgroup.
+
+Each backend is measured separately, so a process runner does not inherit a
+container daemon's account limit. The pool's existing placement reason names
+the account cgroup, its usage and limit, and the charge and guard that cannot fit. An old job blocked by its
+account does not reserve the whole machine against younger work on another
+agent. Agents reporting the same limiting cgroup and machine label share its
+pending and new charges; different accounts keep separate ceilings. Finite
+shared ancestors are checked as well, so two accounts below their own lower
+limits cannot jointly overfill `user.slice`.
+
+Discovery supports local rootless Docker and Podman using the systemd cgroup
+driver and their standard `/run/user/<uid>/` sockets, and the process backend's
+inherited cgroup. Container runners are measured from their user manager's
+shared subtree, rather than the agent's separate service cgroup. Remote or
+rootful daemons, custom sockets, cgroupfs layouts and hidden cgroup ancestors
+are not attributed an account limit.
+Narrower custom slices below the shared user manager are not discovered. A
+host with no report retains the previous machine admission behaviour; a known
+limit with a stale sample waits for a fresh heartbeat. There is no new setting
+or manually entered memory figure.
+
+Either upgrade order is compatible: older controllers ignore the optional
+heartbeat field, and newer controllers accept its absence from older agents.
+Upgrade agents first to collect the measurements before enabling the controller
+check. Protection starts only once both sides understand the measurement.

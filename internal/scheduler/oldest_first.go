@@ -89,6 +89,7 @@ type Hold struct {
 	ChargeMB int64   `json:"charge_mb"`
 
 	priority int
+	backend  store.BackendKind
 }
 
 // Phrase is the hold as the waiting job's timeline and the pool's reason say
@@ -168,7 +169,9 @@ func (t *tick) reserveOldest(pools []*store.Pool, byID map[string]*PoolPlan, run
 		} else if t.waitedToReserve(c.job) && !t.hosts.sharesReservation(c.p, reserved) {
 			if h := t.hosts.soonest(c.p); h != nil {
 				hold = t.newHold(c.p, c.job, h, false, runners[c.p.ID], demand[c.p.ID])
-				t.hosts.markReserved(c.p, reserved)
+				if hold != nil {
+					t.hosts.markReserved(c.p, reserved)
+				}
 			}
 		}
 		t.releaseHolds(applied)
@@ -220,6 +223,9 @@ func (t *tick) newHold(p *store.Pool, job *store.Job, h *store.Host, fits bool, 
 	if raise := t.raiseNeed(p, runners, queued); raise > typed {
 		typed = raise
 	}
+	if hs.accountShortage(h, p, typed) != nil {
+		return nil
+	}
 	book := typed
 	if hs.byHistory[h.ID] {
 		book = hs.book.start(p, typed, nil)
@@ -228,7 +234,7 @@ func (t *tick) newHold(p *store.Pool, job *store.Job, h *store.Host, fits bool, 
 		JobID: job.ID, JobName: job.JobName, Repo: job.Repo, QueuedAt: job.QueuedAt,
 		PoolID: p.ID, PoolName: p.Name, HostID: h.ID, HostName: hostName(h), Fits: fits,
 		CPUs: res.CPUs, MemoryMB: typed, BookedMB: book, ChargeMB: startCharge(typed, 0, hs.startChargePercent),
-		priority: p.Priority,
+		priority: p.Priority, backend: p.Backend,
 	}
 }
 
@@ -294,6 +300,7 @@ func (hs *hostSet) debitHold(h *Hold, sign int64) {
 	l.CPUs -= float64(sign) * h.CPUs
 	hs.left[id] = l
 	hs.promisedMemory[id] -= sign * h.MemoryMB
+	hs.debitAccount(id, h.backend, sign*h.ChargeMB)
 	for _, m := range append([]string{id}, hs.siblings[id]...) {
 		if m == id || hs.byHistory[m] {
 			hs.bookedMemory[m] -= sign * h.BookedMB
@@ -316,6 +323,11 @@ func (hs *hostSet) soonest(p *store.Pool) *store.Host {
 	bestScore := 0.0
 	for _, h := range hs.hosts {
 		if !HostCanRun(h, p, hs.now) {
+			continue
+		}
+		// Waiting for one account must not reserve the shared machine against
+		// younger work on a different account. Reconsider it next heartbeat.
+		if hs.accountShortage(h, p, Reserve(p, h).MemoryMB) != nil {
 			continue
 		}
 		need, left, a := Reserve(p, h), hs.leftFor(h, p), hs.alloc[h.ID]

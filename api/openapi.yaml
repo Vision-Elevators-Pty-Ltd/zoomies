@@ -14805,9 +14805,29 @@ components:
         at: { type: string, format: date-time }
 
     # --- hosts ------------------------------------------------------------
+    AccountMemory:
+      type: object
+      description: >-
+        The lowest memory.high or memory.max above the shared runner subtree and
+        memory.current at that cgroup. The throttle threshold matters as well as
+        the kill threshold. Absent when unmeasured or from an older agent.
+      required: [cgroup, limit_mb, current_mb]
+      properties:
+        cgroup: { type: string, description: Absolute cgroup path on this machine. }
+        limit_mb: { type: integer, format: int64, minimum: 0, description: "Effective ceiling in MiB, rounded down." }
+        current_mb: { type: integer, format: int64, minimum: 0, description: "Whole limiting cgroup usage in MiB, rounded up. May exceed the limit during reclaim." }
+        ancestors:
+          type: array
+          maxItems: 128
+          description: Other finite ancestor ceilings and their own usage, listed directly without nested ancestors. Accounts can jointly reach one before either reaches its own lower limit.
+          items: { $ref: "#/components/schemas/AccountMemory" }
     HostUsage:
       type: object
       properties:
+        account_memory:
+          type: object
+          description: Measured account ceilings by backend. Container and process runners may live in different cgroups. An absent backend is unmeasured.
+          additionalProperties: { $ref: "#/components/schemas/AccountMemory" }
         cpu_percent: { type: number, minimum: 0, maximum: 100, description: Whole-host CPU occupied between samples, including I/O wait. Absent when unmeasured. }
         memory_available_mb: { type: integer, format: int64, minimum: 0, description: Whole-host available memory including reclaimable cache. Zero is a measured full host. }
         sampled_at: { type: string, format: date-time, description: Controller receipt time. Agent-provided timestamps are ignored. }

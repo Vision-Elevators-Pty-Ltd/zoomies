@@ -2,6 +2,7 @@ package store
 
 import (
 	"math"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -135,5 +136,71 @@ func TestLentCPUInUseDoesNotTripTheSustainedCPUHold(t *testing.T) {
 	}
 	if !u.CPUHeld {
 		t.Fatalf("a host at 99%% with only 2%% of it lent was not held: %+v", u)
+	}
+}
+
+func TestAccountMemoryIsAnOptionalValidatedMeasurement(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		account *AccountMemory
+		want    bool
+	}{
+		{"old agent", nil, false},
+		{"zero use", &AccountMemory{Cgroup: "/user.slice/user-1002.slice", LimitMB: 43008}, true},
+		{"over high during reclaim", &AccountMemory{Cgroup: "/account", LimitMB: 100, CurrentMB: 110}, true},
+		{"zero ceiling", &AccountMemory{Cgroup: "/account", LimitMB: 0}, true},
+		{"negative limit", &AccountMemory{Cgroup: "/account", LimitMB: -1}, false},
+		{"negative use", &AccountMemory{Cgroup: "/account", LimitMB: 100, CurrentMB: -1}, false},
+		{"relative path", &AccountMemory{Cgroup: "account", LimitMB: 100}, false},
+		{"unclean path", &AccountMemory{Cgroup: "/account/../other", LimitMB: 100}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ObserveHostUsage(HostUsage{}, HostUsage{AccountMemory: map[BackendKind]*AccountMemory{BackendDocker: tc.account}, SampledAt: now.Add(time.Hour)}, 0, 61440, now)
+			if (got.AccountMemory != nil) != tc.want || got.Fresh(now) != tc.want {
+				t.Fatalf("measurement = %+v, want present %v", got, tc.want)
+			}
+			if tc.want && (got.AccountMemory[BackendDocker] == tc.account || !reflect.DeepEqual(got.AccountMemory[BackendDocker], tc.account)) {
+				t.Fatal("validation must copy the measurement")
+			}
+			value, err := got.Value()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var roundtrip HostUsage
+			if err := roundtrip.Scan(value); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want && (roundtrip.AccountMemory[BackendDocker] == nil || !reflect.DeepEqual(roundtrip.AccountMemory[BackendDocker], tc.account)) {
+				t.Fatalf("account lost on database round trip: %+v", roundtrip)
+			}
+		})
+	}
+}
+
+func TestAccountAncestorsAreValidatedAndCopiedWithTheSample(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		parent AccountMemory
+		want   bool
+	}{
+		{"shared parent", AccountMemory{Cgroup: "/user.slice", LimitMB: 48 * 1024}, true},
+		{"sibling is not parent", AccountMemory{Cgroup: "/user.slice/user-1003.slice", LimitMB: 48 * 1024}, false},
+		{"duplicate child", AccountMemory{Cgroup: "/user.slice/user-1002.slice", LimitMB: 42 * 1024}, false},
+		{"nested report", AccountMemory{Cgroup: "/user.slice", LimitMB: 48 * 1024, Ancestors: []AccountMemory{{Cgroup: "/", LimitMB: 52 * 1024}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &AccountMemory{Cgroup: "/user.slice/user-1002.slice", LimitMB: 42 * 1024, Ancestors: []AccountMemory{tc.parent}}
+			got := ObserveHostUsage(HostUsage{}, HostUsage{AccountMemory: map[BackendKind]*AccountMemory{BackendDocker: m}}, 0, 60*1024, time.Now())
+			if (got.AccountMemory[BackendDocker] != nil) != tc.want {
+				t.Fatalf("measurement = %+v, want accepted %v", got, tc.want)
+			}
+			if tc.want {
+				m.Ancestors[0].LimitMB = 1
+				if got.AccountMemory[BackendDocker].Ancestors[0].LimitMB != 48*1024 {
+					t.Fatal("measurement aliases agent data")
+				}
+			}
+		})
 	}
 }

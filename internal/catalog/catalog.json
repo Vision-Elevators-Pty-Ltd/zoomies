@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_from": "dab18b70",
+  "generated_from": "9f36f9e9",
   "entries": [
     {
       "id": "agent.backend_missing",
@@ -3346,8 +3346,8 @@
       "category": "configuration",
       "severity": "error",
       "detection": "static",
-      "detects": "Use `off`, `shadow` or `enforce`.",
-      "fix": "Use `off`, `shadow` or `enforce`.",
+      "detects": "Use `off` or `shadow`; `enforce` is unavailable until shadow is calibrated.",
+      "fix": "Use `off` or `shadow`; `enforce` is unavailable until shadow is calibrated.",
       "verify": null,
       "setting": "scheduler.account_memory",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",

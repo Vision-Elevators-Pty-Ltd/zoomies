@@ -256,3 +256,16 @@ func TestOptionalAccountFieldsCannotDiscardHeartbeatMeasurements(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyHostUsageScanKeepsTheMachineDecodeBudget(t *testing.T) {
+	raw := `{"cpu_percent":3,"memory_available_mb":1024,"sampled_at":"2026-01-01T00:00:00Z"}`
+	n := testing.AllocsPerRun(100, func() {
+		var u HostUsage
+		if err := u.Scan(raw); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if n > 14 {
+		t.Fatalf("legacy machine scan allocated %.0f times, budget 14", n)
+	}
+}

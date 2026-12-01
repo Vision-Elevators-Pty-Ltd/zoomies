@@ -56,7 +56,7 @@ func TestAccountMemoryTravelsWithTheRegularHeartbeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	beat := <-tr.beats
-	if beat.Usage == nil || beat.Usage.AccountMemory[store.BackendDocker] == nil || !reflect.DeepEqual(beat.Usage.AccountMemory[store.BackendDocker], account) {
-		t.Fatalf("account measurement lost: %+v", beat.Usage)
+	if beat.Usage != nil || beat.AccountMemory == nil || !reflect.DeepEqual(beat.AccountMemory.Values[store.BackendDocker], account) {
+		t.Fatalf("account measurement lost or machine usage invented: %+v", beat)
 	}
 }

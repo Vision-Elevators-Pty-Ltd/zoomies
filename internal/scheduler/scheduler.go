@@ -1537,6 +1537,7 @@ type hostSet struct {
 	accountMode     string
 	accountBook     *booker
 	accountChecks   []AccountCheck
+	accountSeed     func()
 	readiness       map[string]map[string]time.Duration
 	preferReadiness bool
 	hosts           []*store.Host
@@ -1914,7 +1915,9 @@ func newHostSetFrom(hosts []*store.Host, pools []*store.Pool, runners map[string
 	if hs.accountBook == nil {
 		hs.accountBook = opts.book
 	}
-	if opts.accountMode == "shadow" || opts.accountMode == "enforce" {
+	if opts.accountMode == "shadow" {
+		hs.accountSeed = func() { hs.seedAccounts(pools, runners, opts.machineLabel) }
+	} else if opts.accountMode == "enforce" {
 		hs.seedAccounts(pools, runners, opts.machineLabel)
 	}
 	return hs
@@ -2362,7 +2365,7 @@ func (hs *hostSet) cpuPressureHolds(h *store.Host) bool {
 // runner of this pool.
 func (hs *hostSet) hasRoom(h *store.Host, p *store.Pool) bool {
 	machine := fits(hs.leftFor(h, p), Reserve(p, h), hs.alloc[h.ID])
-	if hs.accountMode != "shadow" && hs.accountMode != "enforce" {
+	if hs.accountMode != "enforce" {
 		return machine
 	}
 	typed := hs.accountSize(h, p, Reserve(p, h).MemoryMB)

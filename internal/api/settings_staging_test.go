@@ -252,7 +252,7 @@ func TestAccountMemoryModeChangesLiveAndCanBeSwitchedOff(t *testing.T) {
 	if got := h.ctrl.Config().Scheduler.AccountMemory; got != "off" {
 		t.Fatalf("default %q", got)
 	}
-	for _, mode := range []string{"shadow", "enforce", "off"} {
+	for _, mode := range []string{"shadow", "off"} {
 		resp := h.do(request{method: http.MethodPatch, path: "/api/v1/settings", cookie: cookie, body: map[string]any{"scheduler.account_memory": mode}})
 		resp.mustStatus(t, http.StatusOK, "change account memory mode live")
 		if got := h.ctrl.Config().Scheduler.AccountMemory; got != mode {

@@ -1,0 +1,23 @@
+package config
+
+import (
+	"github.com/eyupio/zoomies/internal/store"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestAccountMemoryRollbackKeepsUnknownStoredSetting(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "zoomies.yaml")
+	if err := os.WriteFile(name, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings, err := cfg.Rebuild([]store.InstanceSetting{{Key: "scheduler.account_memory", Value: "shadow"}}, nil)
+	if err != nil || findings.Err() != nil || len(findings) != 1 || findings[0].Code != "settings.stored_unknown" || findings[0].Severity != SeverityInfo {
+		t.Fatalf("old startup refused stored key: %v %v", findings, err)
+	}
+}

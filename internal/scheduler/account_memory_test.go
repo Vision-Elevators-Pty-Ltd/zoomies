@@ -64,6 +64,7 @@ func TestLaggingAccountSamplesNeverCreditNewerRunnerUsage(t *testing.T) {
 		wantPending             int64
 	}{
 		{"split frame", 1 * gb, 20 * gb, time.Second, -time.Minute, -time.Minute, store.RunnerBusy, 24 * gb},
+		{"older runner cannot release current debit", 21 * gb, 20 * gb, -time.Second, -time.Minute, -time.Minute, store.RunnerBusy, 24 * gb},
 		{"coherent sample", 20 * gb, 20 * gb, 0, -time.Minute, -time.Minute, store.RunnerBusy, 4 * gb},
 		{"created after aggregate", 1 * gb, 20 * gb, time.Second, time.Second, time.Second, store.RunnerBusy, 24 * gb},
 		{"stale runner sample", 20 * gb, 20 * gb, -2 * time.Minute, -3 * time.Minute, -3 * time.Minute, store.RunnerBusy, 24 * gb},
@@ -245,8 +246,17 @@ func TestAccountOffAndShadowKeepPlacementBytes(t *testing.T) {
 				if !bytes.Equal(want, got) {
 					t.Fatalf("shadow changed placement\n%s\n%s", want, got)
 				}
-				if len(shadow.AccountChecks) == 0 {
-					t.Fatal("shadow did not report a refusal")
+				creates := 0
+				for _, a := range shadow.Actions {
+					if a.Kind == ActionCreate {
+						creates++
+					}
+				}
+				if creates > 0 && len(shadow.AccountChecks) == 0 {
+					t.Fatal("shadow did not assess actual placements")
+				}
+				if creates == 0 && len(shadow.AccountChecks) > 0 {
+					t.Fatal("shadow assessed a stalled queue")
 				}
 			}
 		}
@@ -297,5 +307,19 @@ func TestKnownAccountNeverTreatsAnUnboundedUnknownSizeAsAFreeStart(t *testing.T)
 		if len(hs.accountChecks) == 0 || hs.accountChecks[0].ChargeKnown {
 			t.Fatal("unknown expected size was not diagnosed")
 		}
+	}
+}
+
+func TestStalledShadowQueueDoesNotAssessCandidateRetries(t *testing.T) {
+	p := limited("p", 1, 24*gb)
+	h := accountHost("a", 0, 0)
+	zero := int64(0)
+	h.Usage.MemoryAvailableMB = &zero
+	hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, accountLedger("shadow"))
+	if got := len(hs.place(p, 1)); got != 0 {
+		t.Fatalf("fixture placed %d runners", got)
+	}
+	if len(hs.accountChecks) != 0 {
+		t.Fatalf("stalled queue produced %d synchronous diagnostics with no starts", len(hs.accountChecks))
 	}
 }

@@ -410,3 +410,7 @@ help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"; printf "\nZoomies -- off the lead, on the job.\n\nUsage:\n  make \033[36m<target>\033[0m\n"} \
 	 /^[a-zA-Z_0-9-]+:.*?##/ { printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 } \
 	 /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
+
+.PHONY: test-account-memory-rollback
+test-account-memory-rollback: ## Compile the pinned original controller's rollback contracts offline (needs its Git object)
+	bash test/compat/account-memory/run.sh

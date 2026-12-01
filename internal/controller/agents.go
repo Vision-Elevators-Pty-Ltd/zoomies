@@ -1069,8 +1069,15 @@ func (c *Controller) Heartbeat(ctx context.Context, hostID string, req agent.Hea
 	updateHeld := c.noteHostUpdate(ctx, h, req.Update)
 	c.noteHelperUnsupported(hostID, req.UpdateUnsupported)
 
+	if req.AccountMemory != nil {
+		c.receiveAccountMemory(hostID, *req.AccountMemory, now)
+	}
 	if req.Usage != nil {
+		c.receiveAccountMemory(hostID, store.AccountMemoryReport{Values: req.Usage.AccountMemory, Dropped: req.Usage.AccountDrops}, now)
+	}
+	if req.Usage != nil && req.Usage.HasMachineMeasurement() {
 		usage := store.ObserveHostUsage(h.Usage, *req.Usage, c.lentCPUPercent(ctx, h, req.Runners, now), h.MemoryMB, now)
+		usage.AccountMemory = nil
 		if err := c.st.SetHostUsage(ctx, hostID, usage); err != nil {
 			return nil, err
 		}

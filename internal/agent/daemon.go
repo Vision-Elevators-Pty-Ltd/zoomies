@@ -255,6 +255,7 @@ type Agent struct {
 	workingSetSamplingOff atomic.Bool
 	boostRenewedAt        time.Time
 	usageSampler          machine.UsageSampler
+	accountSampler        accountSampler
 	opts                  Options
 	log                   *slog.Logger
 	tr                    Transport
@@ -1096,6 +1097,7 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	resp, err := a.tr.Heartbeat(hctx, HeartbeatRequest{
 		Doctor:            a.latestDoctor(ctx),
 		Usage:             a.hostUsage(infos, cpus, memoryMB),
+		AccountMemory:     a.accountUsage(hctx, infos),
 		ProtocolVersion:   ProtocolVersion,
 		Features:          features,
 		Capacity:          a.opts.Capacity,

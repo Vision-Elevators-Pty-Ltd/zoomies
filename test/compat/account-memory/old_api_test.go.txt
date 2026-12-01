@@ -1,0 +1,40 @@
+package api
+
+import (
+	"github.com/eyupio/zoomies/internal/store"
+	"net/http"
+	"reflect"
+	"testing"
+	"time"
+)
+
+// Compiled against the pinned original controller, not a reconstruction of it.
+func TestAccountMemoryRollbackHeartbeatKeepsMachineState(t *testing.T) {
+	for _, account := range []any{map[string]any{"docker": map[string]any{"cgroup": "/account", "observed_at": "2026-12-01T00:00:00Z", "limit_mb": 43008}}, "bad optional value"} {
+		h := newHarness(t)
+		id, token := h.agentToken("rolling-agent")
+		now := h.st.Now()
+		cpu, mem := 99.0, int64(1024)
+		usage := store.HostUsage{CPUPercent: &cpu, MemoryAvailableMB: &mem, SampledAt: now}
+		if err := h.st.SetHostUsage(h.ctx, id, usage); err != nil {
+			t.Fatal(err)
+		}
+		changed := now
+		since := now.Add(-time.Minute)
+		if err := h.st.SetHostThrottle(h.ctx, id, store.HostThrottle{Level: 1, Since: &since, ChangedAt: &changed}, 0); err != nil {
+			t.Fatal(err)
+		}
+		before, err := h.st.GetHost(h.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.do(request{method: http.MethodPost, path: "/api/v1/agent/heartbeat", token: token, body: map[string]any{"protocol_version": 1, "account_memory": account}}).mustStatus(t, 200, "new account-only wire on old controller")
+		after, err := h.st.GetHost(h.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before.Usage, after.Usage) || !reflect.DeepEqual(before.Throttle, after.Throttle) {
+			t.Fatalf("new wire changed old controller machine state: %+v %+v", after.Usage, after.Throttle)
+		}
+	}
+}

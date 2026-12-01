@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eyupio/zoomies/internal/backend"
@@ -21,6 +23,12 @@ var accountSocketUID = regexp.MustCompile(`^/run/user/([0-9]+)/(?:docker\.sock|p
 // manager; a process runner inherits the agent's own cgroup. A remote daemon,
 // custom socket or a cgroup namespace hiding that subtree cannot be measured.
 func sampleAccountMemory(infos []backend.Info, root string) map[store.BackendKind]*store.AccountMemory {
+	if root == "" {
+		root = "/"
+	}
+	if root == "/" && !accountCgroupV2("/sys/fs/cgroup") {
+		return nil
+	}
 	var out map[store.BackendKind]*store.AccountMemory
 	for _, info := range infos {
 		if !info.Available {
@@ -62,13 +70,19 @@ func sampleAccountMemory(infos []backend.Info, root string) map[store.BackendKin
 // a runner's individual memory.max is its size, not its account's ceiling.
 // Round limits down and usage up so a fractional MiB never creates headroom.
 func readAccountMemory(root, subtree string) *store.AccountMemory {
-	if !strings.HasPrefix(subtree, "/") || path.Clean(subtree) != subtree {
+	if root == "" {
+		root = "/"
+	}
+	if !strings.HasPrefix(subtree, "/") || path.Clean(subtree) != subtree || len(subtree) > store.MaxAccountPath {
 		return nil
 	}
 	var limits []store.AccountMemory
 	observedAt := time.Now()
 	var out *store.AccountMemory
-	for cg := subtree; ; cg = path.Dir(cg) {
+	for cg, depth := subtree, 0; ; cg, depth = path.Dir(cg), depth+1 {
+		if depth >= store.MaxAccountScopes {
+			return nil
+		}
 		dir := filepath.Join(root, "sys/fs/cgroup", cg)
 		if _, err := os.Stat(dir); err != nil {
 			return nil
@@ -205,4 +219,62 @@ func readAccountDetails(dir string, m *store.AccountMemory) bool {
 		return err == nil && m.Valid()
 	}
 	return false
+}
+
+// Only one worker can read cgroup files at a time, including when a kernel read
+// stalls. Heartbeats wait at most 5ms and never start replacement workers.
+type accountSampler struct {
+	mu        sync.Mutex
+	running   bool
+	attempted time.Time
+	latest    *store.AccountMemoryReport
+}
+
+func (a *Agent) accountUsage(ctx context.Context, infos []backend.Info) *store.AccountMemoryReport {
+	if remoteDaemon(infos) {
+		return nil
+	}
+	s := &a.accountSampler
+	s.mu.Lock()
+	latest := s.latest
+	if s.running || (!s.attempted.IsZero() && time.Since(s.attempted) < 30*time.Second) {
+		s.mu.Unlock()
+		return latest
+	}
+	s.running = true
+	s.attempted = time.Now()
+	s.mu.Unlock()
+	done := make(chan struct{})
+	infos = append([]backend.Info(nil), infos...)
+	go func() {
+		read := a.opts.SampleAccountMemory
+		if read == nil {
+			read = func(infos []backend.Info) map[store.BackendKind]*store.AccountMemory {
+				return sampleAccountMemory(infos, "")
+			}
+		}
+		values := read(infos)
+		var report *store.AccountMemoryReport
+		if len(values) > 0 {
+			report = &store.AccountMemoryReport{Values: values}
+		}
+		s.mu.Lock()
+		s.latest = report
+		s.running = false
+		s.mu.Unlock()
+		close(done)
+	}()
+	timer := time.NewTimer(5 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-done:
+		s.mu.Lock()
+		latest = s.latest
+		s.mu.Unlock()
+		return latest
+	case <-ctx.Done():
+		return latest
+	case <-timer.C:
+		return latest
+	}
 }

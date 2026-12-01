@@ -19,6 +19,7 @@ type AccountCheck struct {
 	MachineAdmitted                                          bool
 	ChargeKnown                                              bool
 	Fresh                                                    bool
+	WouldRefuse, Covered                                     bool
 }
 
 type accountBudget struct {
@@ -85,6 +86,18 @@ func (hs *hostSet) accountCharge(p *store.Pool, typed int64) int64 {
 // pending growth calculated against that sample's observation, never receipt.
 func (hs *hostSet) seedAccounts(pools []*store.Pool, runners map[string][]*store.Runner, machineLabel string) {
 	groups := map[string][]accountMember{}
+	samples := map[string]accountRunnerSample{}
+	for _, rs := range runners {
+		for _, r := range rs {
+			if r == nil {
+				continue
+			}
+			var stats accountRunnerSample
+			if json.Unmarshal(r.ResourceSample, &stats) == nil {
+				samples[r.ID] = stats
+			}
+		}
+	}
 	hs.accounts = map[string]map[store.BackendKind][]*accountBudget{}
 	for _, h := range hs.hosts {
 		for _, kind := range slices.Sorted(maps.Keys(h.Usage.AccountMemory)) {
@@ -112,11 +125,16 @@ func (hs *hostSet) seedAccounts(pools []*store.Pool, runners map[string][]*store
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(groups)) {
-		hs.seedAccount(groups[key], pools, runners)
+		hs.seedAccount(groups[key], pools, runners, samples)
 	}
 }
 
-func (hs *hostSet) seedAccount(members []accountMember, pools []*store.Pool, runners map[string][]*store.Runner) {
+type accountRunnerSample struct {
+	SampledAt       *time.Time `json:"sampled_at"`
+	WorkingSetBytes int64      `json:"working_set_bytes"`
+}
+
+func (hs *hostSet) seedAccount(members []accountMember, pools []*store.Pool, runners map[string][]*store.Runner, samples map[string]accountRunnerSample) {
 	allowed := map[string]map[store.BackendKind]bool{}
 	hosts := map[string]*store.Host{}
 	for _, m := range members {
@@ -143,17 +161,16 @@ func (hs *hostSet) seedAccount(members []accountMember, pools []*store.Pool, run
 					}
 					expected, _ := hs.accountBook.expected(p, hosts[r.HostID], r)
 					credit := int64(0)
-					var stats struct {
-						SampledAt       *time.Time `json:"sampled_at"`
-						WorkingSetBytes int64      `json:"working_set_bytes"`
-					}
-					// Never subtract a later runner sample from an earlier aggregate.
+					stats := samples[r.ID]
+					// Only an exactly co-observed runner can release aggregate debit.
+					// An older runner sample can describe memory that has since moved to
+					// another process, just as a newer sample can postdate this aggregate.
 					// Missing lifecycle/sample times retain the full expected debit. Cap
 					// total credits at the aggregate so disagreeing reads over-count.
-					if json.Unmarshal(r.ResourceSample, &stats) == nil && stats.SampledAt != nil &&
+					if stats.SampledAt != nil &&
 						!r.CreatedAt.IsZero() && !stats.SampledAt.Before(r.CreatedAt) &&
 						r.ContainerStartedAt != nil && !stats.SampledAt.Before(*r.ContainerStartedAt) &&
-						!stats.SampledAt.After(m.ObservedAt) && m.ObservedAt.Sub(*stats.SampledAt) < store.HostUsageMaxAge &&
+						stats.SampledAt.Equal(m.ObservedAt) &&
 						r.State != store.RunnerProvisioning && r.State != store.RunnerRegistering {
 						credit = min(max(stats.WorkingSetBytes, 0)>>20, expected, creditLeft)
 					}
@@ -182,7 +199,7 @@ func (hs *hostSet) accountShortage(h *store.Host, p *store.Pool, typed int64) *a
 }
 
 func (hs *hostSet) accountAdmits(h *store.Host, p *store.Pool, typed int64, machine bool) bool {
-	if hs.accountMode != "shadow" && hs.accountMode != "enforce" {
+	if hs.accountMode != "enforce" {
 		return true
 	}
 	refused := false
@@ -193,7 +210,7 @@ func (hs *hostSet) accountAdmits(h *store.Host, p *store.Pool, typed int64, mach
 		}
 		refused = true
 		hs.accountChecks = append(hs.accountChecks, AccountCheck{Host: h.ID, Account: b.reading.Cgroup, Pool: p.ID, LimitMB: b.reading.LimitMB,
-			NonReclaimableMB: b.used, MarginMB: b.margin, PendingMB: b.pending, ChargeMB: charge, MachineAdmitted: machine, ChargeKnown: charge > 0, Fresh: b.fresh})
+			NonReclaimableMB: b.used, MarginMB: b.margin, PendingMB: b.pending, ChargeMB: charge, MachineAdmitted: machine, ChargeKnown: charge > 0, Fresh: b.fresh, WouldRefuse: true, Covered: true})
 	}
 	return !refused || hs.accountMode != "enforce"
 }
@@ -202,7 +219,24 @@ func (hs *hostSet) debitAccount(h *store.Host, p *store.Pool, typed int64) {
 	if hs.accountMode != "shadow" && hs.accountMode != "enforce" {
 		return
 	}
+	if hs.accountSeed != nil {
+		seed := hs.accountSeed
+		hs.accountSeed = nil
+		seed()
+	}
 	charge := hs.accountCharge(p, typed)
+	if hs.accountMode == "shadow" {
+		budgets := hs.accounts[h.ID][p.Backend]
+		if len(budgets) == 0 && len(hs.accountChecks) < 256 {
+			hs.accountChecks = append(hs.accountChecks, AccountCheck{Host: h.ID, Pool: p.ID, MachineAdmitted: true, ChargeMB: charge, ChargeKnown: charge > 0})
+		}
+		for _, b := range budgets {
+			if len(hs.accountChecks) >= 256 {
+				break
+			}
+			hs.accountChecks = append(hs.accountChecks, AccountCheck{Host: h.ID, Pool: p.ID, Account: b.reading.Cgroup, LimitMB: b.reading.LimitMB, NonReclaimableMB: b.used, MarginMB: b.margin, PendingMB: b.pending, ChargeMB: charge, ChargeKnown: charge > 0, MachineAdmitted: true, Fresh: b.fresh, Covered: true, WouldRefuse: !b.fresh || charge <= 0 || b.remaining < charge})
+		}
+	}
 	for _, b := range hs.accounts[h.ID][p.Backend] {
 		b.remaining -= charge
 		b.pending += charge

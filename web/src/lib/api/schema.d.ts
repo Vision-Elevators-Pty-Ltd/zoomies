@@ -10481,6 +10481,24 @@ export interface components {
             /** @description Other finite ancestor ceilings and their own usage, listed directly without nested ancestors. Accounts can jointly reach one before either reaches its own lower limit. */
             ancestors?: components["schemas"]["AccountMemory"][];
         };
+        /** @description Bounded memory-only account observations. Resets on controller restart; at most 256 hosts, 60 minutes and 16 scopes per minute. */
+        AccountMemoryView: {
+            latest: {
+                [key: string]: components["schemas"]["AccountMemory"];
+            };
+            /** Format: date-time */
+            received_at: string;
+            /** Format: int64 */
+            window_seconds: number;
+            retained_minutes: number;
+            /** @description Largest non-reclaimable observation per scope in the window, retaining its timestamp, limit, cache, pressure and events. */
+            rolling_max: {
+                backend: string;
+                sample: components["schemas"]["AccountMemory"];
+                /** Format: int64 */
+                non_reclaimable_mb: number;
+            }[];
+        };
         HostUsage: {
             /** @description Measured account ceilings by backend. Container and process runners may live in different cgroups. An absent backend is unmeasured. */
             account_memory?: {
@@ -10999,6 +11017,7 @@ export interface components {
             recovery_state?: "awaiting_recovery" | "verified" | "retired";
             health_check?: components["schemas"]["HostHealthCheck"];
             doctor?: components["schemas"]["HostDoctorView"];
+            account_memory?: components["schemas"]["AccountMemoryView"];
             usage?: components["schemas"]["HostUsage"];
             /** @description Usage is less than 90 seconds old. Unknown or stale readings retain reservation-based placement. */
             usage_fresh?: boolean;
@@ -12768,6 +12787,10 @@ export interface components {
         };
         AgentHeartbeatRequest: {
             doctor?: components["schemas"]["HostDoctor"];
+            /** @description Optional, isolated from machine usage. Invalid reports are dropped and counted. At most 32 KiB, three backend keys and sixteen scopes in total. */
+            account_memory?: {
+                [key: string]: components["schemas"]["AccountMemory"];
+            };
             usage?: components["schemas"]["HostUsage"];
             protocol_version?: number;
             /** @description The agent's configured value */

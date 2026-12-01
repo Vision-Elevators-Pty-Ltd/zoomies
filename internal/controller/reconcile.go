@@ -97,7 +97,10 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 // decide, apply. It returns when the pass began, for the duration metric.
 func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 	c.reconcileMu.Lock()
-	defer c.reconcileMu.Unlock()
+	var checks []scheduler.AccountCheck
+	var observedHosts []*store.Host
+	var observedPools []*store.Pool
+	defer func() { c.reconcileMu.Unlock(); c.noteAccountChecks(checks, observedHosts, observedPools, c.Now()) }()
 
 	started := time.Now()
 	// What the previous pass held back at the minting limit is spent: this
@@ -113,13 +116,8 @@ func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 		return started, err
 	}
 	plan := scheduler.Decide(snap)
-	for _, check := range plan.AccountChecks {
-		mode := snap.Policy.AccountMemory
-		c.metrics.accountMemoryRefusals.WithLabelValues(check.Host, mode).Inc()
-		c.log.Info("account memory would refuse", "mode", mode, "host", check.Host, "account", check.Account, "pool", check.Pool,
-			"limit_mb", check.LimitMB, "non_reclaimable_mb", check.NonReclaimableMB, "margin_mb", check.MarginMB,
-			"pending_mb", check.PendingMB, "runner_charge_mb", check.ChargeMB, "machine_admitted", check.MachineAdmitted, "runner_charge_known", check.ChargeKnown, "fresh", check.Fresh)
-	}
+	checks, observedHosts, observedPools = plan.AccountChecks, snap.Hosts, snap.Pools
+	plan.AccountChecks = nil
 	if c.cfg().Scheduler.PlacementMode == "shadow" {
 		candidate := snap
 		candidate.PreferReadiness = true
@@ -261,29 +259,14 @@ func (c *Controller) snapshot(ctx context.Context) (scheduler.Snapshot, error) {
 			booking = nil
 		}
 	}
-	// Account sampling must not feed new history into a machine decision in
-	// shadow. Read the missing account inputs into their own snapshot fields.
-	var accountBooking *scheduler.BookingInputs
-	var accountHistory map[store.JobUsageKey][]store.JobPeak
-	if mode := c.cfg().Scheduler.AccountMemory; mode == "shadow" || mode == "enforce" {
-		accountBooking, accountHistory = booking, history
-		if accountBooking == nil {
-			accountBooking = c.readBookingInputs(ctx, pools)
-			if accountBooking != nil {
-				var keys []store.JobUsageKey
-				for _, j := range jobs {
-					if j.State == store.JobQueued {
-						keys = append(keys, store.JobUsageKey{Repo: j.Repo, Workflow: j.Workflow, JobName: j.JobName})
-					}
-				}
-				for _, k := range accountBooking.RunnerJobs {
-					keys = append(keys, store.JobUsageKey{Repo: k.Repo, Workflow: k.Workflow, JobName: k.JobName})
-				}
-				if h, err := c.st.JobUsageHistory(ctx, keys); err == nil {
-					accountHistory = workingSetHistory(c.cfg().Scheduler.WorkingSetHistory, h)
-				} else {
-					accountBooking = nil
-				}
+	// Shadow reuses the existing history inputs. It must not introduce per-job
+	// reads or a second history query under the placement lock. Missing history
+	// retains full typed debits, which the diagnostics identify as provisional.
+	accountBooking, accountHistory := booking, history
+	if c.cfg().Scheduler.AccountMemory == "shadow" {
+		for _, h := range hosts {
+			if values := c.latestAccountMemory(h.ID); values != nil {
+				h.Usage.AccountMemory = values
 			}
 		}
 	}

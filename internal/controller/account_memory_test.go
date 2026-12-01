@@ -14,7 +14,7 @@ import (
 )
 
 func TestAccountShadowKeepsMachineInputsAndLogsCountedRefusals(t *testing.T) {
-	for _, mode := range []string{"off", "shadow", "enforce"} {
+	for _, mode := range []string{"off", "shadow"} {
 		t.Run(mode, func(t *testing.T) {
 			stamp := time.Now().UTC()
 			h := newHarnessAt(t, func() time.Time { return stamp })
@@ -38,8 +38,8 @@ func TestAccountShadowKeepsMachineInputsAndLogsCountedRefusals(t *testing.T) {
 				t.Fatal("account mode populated machine booking below overcommit")
 			}
 			if mode == "shadow" {
-				if snap.AccountBooking == nil {
-					t.Fatal("shadow has no independent history inputs")
+				if snap.AccountBooking != snap.Booking {
+					t.Fatal("shadow introduced another booking query")
 				}
 				h.c.UpdateConfig(func(c *config.Config) { c.Scheduler.AccountMemory = "off" })
 				off, err := h.c.snapshot(h.ctx)
@@ -59,16 +59,16 @@ func TestAccountShadowKeepsMachineInputsAndLogsCountedRefusals(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.c.lifecycleCalls.Wait()
-			count, present := gatherValue(t, h.c, "zoomies_account_memory_would_refuse_total", map[string]string{"host": host.ID, "mode": mode})
+			count, present := gatherValue(t, h.c, "zoomies_account_memory_would_refuse_total", map[string]string{"mode": mode})
 			if mode == "off" {
-				if present || strings.Contains(output.String(), "account memory would refuse") {
+				if present || strings.Contains(output.String(), "account memory shadow state changed") {
 					t.Fatal("off evaluated account admission")
 				}
 			} else {
 				if !present || count <= 0 {
 					t.Fatal("would-refuse counter missing")
 				}
-				for _, field := range []string{"account memory would refuse", "limit_mb", "non_reclaimable_mb", "pending_mb", "runner_charge_mb", "machine_admitted"} {
+				for _, field := range []string{"account memory shadow state changed", "limit_mb", "non_reclaimable_mb", "pending_mb", "runner_charge_mb", "machine_admitted"} {
 					if !strings.Contains(output.String(), field) {
 						t.Fatalf("log omits %s: %s", field, output.String())
 					}

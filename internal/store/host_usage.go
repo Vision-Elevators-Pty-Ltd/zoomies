@@ -37,28 +37,8 @@ type AccountMemory struct {
 	invalid             bool
 }
 
-// UnmarshalJSON isolates malformed optional telemetry from heartbeat liveness.
-// Explicit zero is meaningful; missing, null and mistyped fields are not zero.
-func (m *AccountMemory) UnmarshalJSON(data []byte) error {
-	type plain AccountMemory
-	var value plain
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(data, &fields) != nil || json.Unmarshal(data, &value) != nil {
-		*m = AccountMemory{invalid: true}
-		return nil
-	}
-	required := []string{"cgroup", "limit_mb", "current_mb", "anon_mb", "shmem_mb", "file_mb", "file_dirty_mb", "file_writeback_mb", "active_file_mb", "inactive_file_mb", "slab_reclaimable_mb", "slab_unreclaimable_mb", "events_high", "events_max", "events_oom_kill", "pressure_full_avg10", "pressure_full_avg60", "observed_at"}
-	for _, key := range required {
-		if raw, ok := fields[key]; !ok || string(raw) == "null" {
-			value.invalid = true
-		}
-	}
-	*m = AccountMemory(value)
-	return nil
-}
-
 func (m *AccountMemory) Valid() bool {
-	if !m.validMeasurement() || len(m.Ancestors) > 128 {
+	if !m.validMeasurement() || len(m.Ancestors) >= MaxAccountScopes {
 		return false
 	}
 	seen := map[string]bool{m.Cgroup: true}
@@ -73,7 +53,7 @@ func (m *AccountMemory) Valid() bool {
 }
 
 func (m *AccountMemory) validMeasurement() bool {
-	if m == nil || m.invalid || m.ObservedAt.IsZero() || !strings.HasPrefix(m.Cgroup, "/") || path.Clean(m.Cgroup) != m.Cgroup || len(m.Cgroup) > 4096 || strings.ContainsAny(m.Cgroup, "\x00\n\r") {
+	if m == nil || m.invalid || !serialisableAccountTime(m.ObservedAt) || !strings.HasPrefix(m.Cgroup, "/") || path.Clean(m.Cgroup) != m.Cgroup || len(m.Cgroup) > MaxAccountPath || strings.ContainsAny(m.Cgroup, "\x00\n\r") {
 		return false
 	}
 	for _, v := range []int64{m.LimitMB, m.CurrentMB, m.AnonMB, m.ShmemMB, m.FileMB, m.FileDirtyMB, m.FileWritebackMB, m.ActiveFileMB, m.InactiveFileMB, m.SlabReclaimableMB, m.SlabUnreclaimableMB} {
@@ -103,6 +83,7 @@ func (m *AccountMemory) NonReclaimableMB() int64 {
 // Pointers distinguish an idle/full host from a host that could not measure.
 // The controller owns the timestamps and the sustained-CPU hold.
 type HostUsage struct {
+	AccountDrops      uint64                         `json:"-"`
 	AccountMemory     map[BackendKind]*AccountMemory `json:"account_memory,omitempty"`
 	CPUPercent        *float64                       `json:"cpu_percent,omitempty"`
 	MemoryAvailableMB *int64                         `json:"memory_available_mb,omitempty"`
@@ -286,35 +267,24 @@ func (s *Store) SetHostUsage(ctx context.Context, id string, usage HostUsage) er
 	return affected(res, "host", id)
 }
 
+// Old stored JSON and the first draft's nested heartbeat field remain readable.
+// The machine fields take the ordinary decoder path, without a map round trip.
 func (u *HostUsage) UnmarshalJSON(data []byte) error {
 	type plain HostUsage
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
+	*u = HostUsage{}
+	wire := struct {
+		*plain
+		Account json.RawMessage `json:"account_memory"`
+	}{plain: (*plain)(u)}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	account := fields["account_memory"]
-	delete(fields, "account_memory")
-	rest, err := json.Marshal(fields)
-	if err != nil {
-		return err
-	}
-	var value plain
-	if err = json.Unmarshal(rest, &value); err != nil {
-		return err
-	}
-	*u = HostUsage(value)
-	var entries map[BackendKind]json.RawMessage
-	if json.Unmarshal(account, &entries) != nil {
-		return nil
-	}
-	for kind, raw := range entries {
-		var m AccountMemory
-		if json.Unmarshal(raw, &m) == nil && m.Valid() {
-			if u.AccountMemory == nil {
-				u.AccountMemory = map[BackendKind]*AccountMemory{}
-			}
-			u.AccountMemory[kind] = &m
-		}
-	}
+	report := DecodeAccountMemory(wire.Account)
+	u.AccountMemory = report.Values
+	u.AccountDrops = report.Dropped
 	return nil
+}
+
+func (u HostUsage) HasMachineMeasurement() bool {
+	return u.CPUPercent != nil || u.MemoryAvailableMB != nil || u.LoadAverage1 != nil || u.IOWaitPercent != nil
 }

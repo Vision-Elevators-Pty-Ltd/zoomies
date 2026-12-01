@@ -1,10 +1,14 @@
 package agent
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/eyupio/zoomies/internal/backend"
 	"github.com/eyupio/zoomies/internal/store"
@@ -179,4 +183,83 @@ func TestAccountDetailsKeepCachePressureAndEventsAtEveryLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestDefaultAccountDiscoveryNeverReadsWorkingDirectory(t *testing.T) {
+	const base = "sys/fs/cgroup/user.slice/user-1002.slice/"
+	root := accountFiles(t, map[string]string{base + "user@1002.service/memory.high": "max", base + "memory.high": "1048576", base + "memory.current": "0"})
+	t.Chdir(root)
+	infos := []backend.Info{{Available: true, Kind: store.BackendDocker, Rootless: true, CgroupDriver: "systemd", Endpoint: "unix:///run/user/1002/docker.sock"}}
+	if got := sampleAccountMemory(infos, ""); got != nil {
+		t.Fatalf("production discovery read relative files: %+v", got)
+	}
+}
+
+func TestCapturedCINL03CgroupTreeMatchesRunnerAccounts(t *testing.T) {
+	raw, err := os.ReadFile("testdata/ci-nl-03-cgroups.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var captured struct {
+		Files     map[string]string
+		Processes []struct {
+			UID, PID     int
+			Role, Cgroup string
+		}
+	}
+	if err = json.Unmarshal(raw, &captured); err != nil {
+		t.Fatal(err)
+	}
+	root := accountFiles(t, captured.Files)
+	for _, uid := range []int{1001, 1002, 1003} {
+		infos := []backend.Info{{Available: true, Kind: store.BackendDocker, Rootless: true, CgroupDriver: "systemd", Endpoint: fmt.Sprintf("unix:///run/user/%d/docker.sock", uid)}}
+		m := sampleAccountMemory(infos, root)[store.BackendDocker]
+		account := fmt.Sprintf("/user.slice/user-%d.slice", uid)
+		if m == nil || m.Cgroup != account || m.LimitMB != 43008 || len(m.Ancestors) != 1 || m.Ancestors[0].Cgroup != "/user.slice" || m.Ancestors[0].LimitMB != 49152 {
+			t.Fatalf("uid %d captured discovery: %+v", uid, m)
+		}
+		for _, p := range captured.Processes {
+			if p.UID != uid {
+				continue
+			}
+			proc, err := os.ReadFile(filepath.Join(root, "proc", fmt.Sprint(p.PID), "cgroup"))
+			if err != nil || string(proc) != p.Cgroup {
+				t.Fatalf("captured proc cgroup missing: %v", err)
+			}
+			if p.Role == "agent" && !strings.Contains(p.Cgroup, "/system.slice/") {
+				t.Fatal("fixture lost agent/runner separation")
+			}
+			if p.Role == "container" && !strings.Contains(p.Cgroup, account+"/user@") {
+				t.Fatal("runner not below sampled account")
+			}
+		}
+	}
+}
+
+func TestStalledAccountSamplerCannotDelayHeartbeatsOrSpawnDuplicateWorkers(t *testing.T) {
+	a, _, _, _ := newAgent(t, 2)
+	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	a.opts.SampleAccountMemory = func([]backend.Info) map[store.BackendKind]*store.AccountMemory {
+		calls.Add(1)
+		close(entered)
+		<-release
+		close(finished)
+		return nil
+	}
+	infos := []backend.Info{{Available: true, Kind: store.BackendDocker, Endpoint: "unix:///run/user/1002/docker.sock"}}
+	start := time.Now()
+	a.accountUsage(t.Context(), infos)
+	<-entered
+	for range 100 {
+		a.accountUsage(t.Context(), infos)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("optional sampler blocked heartbeat for %v", elapsed)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("stalled worker duplicated %d times", calls.Load())
+	}
+	close(release)
+	<-finished
 }

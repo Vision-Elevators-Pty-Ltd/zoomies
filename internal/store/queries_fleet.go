@@ -1570,6 +1570,18 @@ func (s *Store) transitionRunner(ctx context.Context, id string, to RunnerState,
 				t := now
 				r.FinishedAt = &t
 			}
+			// A runner that ends while it has a job handled that job, exactly
+			// as one that goes back to idle did. An ephemeral runner's agent
+			// usually reports the exit before GitHub's completion arrives, and
+			// CompleteRunnerJob, which counts the job when the completion is
+			// first, then finds the runner already ended and counts nothing:
+			// on 1 December 2026 nine in ten ephemeral runners that had run a
+			// job said they had handled none. Busy is a job in hand; draining
+			// is one only while the job it was drained under is still named,
+			// which CompleteRunnerJob clears when it has counted it.
+			if prev == RunnerBusy || (prev == RunnerDraining && r.CurrentJobID != "") {
+				r.JobsHandled++
+			}
 			r.CurrentJobID = ""
 		}
 		if kind != "" && to == RunnerFailed {

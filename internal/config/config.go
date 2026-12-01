@@ -952,8 +952,9 @@ type Scheduler struct {
 	// host with a fresh sample). History books it at what its job is known to
 	// use (the ninetieth percentile of the job's recent peaks plus
 	// MemoryBookingHeadroomPercent, or before its job is known the larger of
-	// its pool's figure and the heaviest job waiting on the pool), never above
-	// its size, and at its size wherever fewer than five runs are known. Typed
+	// its pool's figure and one of the heaviest jobs waiting that it could be
+	// handed, one job to one runner on each machine), never above its size,
+	// and at its size wherever fewer than five runs are known. Typed
 	// books every runner at its size. The measured check, the reserve, the
 	// pressure holds and throttling are the same either way.
 	MemoryBooking                string `yaml:"memory_booking"`

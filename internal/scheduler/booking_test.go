@@ -147,10 +147,10 @@ func TestARunnerWithoutAJobIsBookedForTheHeaviestJobWaiting(t *testing.T) {
 	waiting := &store.Job{Repo: "Vision-Elevators-Pty-Ltd/ops_app", Workflow: "PR", JobName: "draft-affected", State: store.JobQueued}
 	quiet := newBooker(BookingHistory, 25, in, history, []*store.Pool{p}, nil)
 	busy := newBooker(BookingHistory, 25, in, history, []*store.Pool{p}, map[string][]*store.Job{p.ID: {waiting}})
-	if got := quiet.start(p, 32*gb, nil); got != 5*gb {
+	if got := quiet.start(p, 32*gb, nil, 0); got != 5*gb {
 		t.Fatalf("with nothing heavy waiting a start books %d MB, want the pool's 4 GB x 1.25 = 5 GB", got)
 	}
-	if got := busy.start(p, 32*gb, nil); got != 28160 {
+	if got := busy.start(p, 32*gb, nil, 0); got != 28160 {
 		t.Fatalf("with draft-affected waiting a start books %d MB, want its 22 GB x 1.25 = 27.5 GB", got)
 	}
 }

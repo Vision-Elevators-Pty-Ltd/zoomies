@@ -1031,3 +1031,62 @@ func TestConditionalRunnerTransitionsRefuseARunnerThatIsNowWorking(t *testing.T)
 		})
 	}
 }
+
+// An ephemeral runner whose agent reports its exit before GitHub's completion
+// arrives ended with a job in hand: that job is counted, once, whichever of
+// the two reports is first, and a runner that never took a job counts none.
+func TestARunnerThatEndsWithAJobInHandHandledIt(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		// through is the states the runner passes after registering, and
+		// completedAt is the index in it after which GitHub's completion
+		// arrives (-1 for never).
+		through     []RunnerState
+		assign      bool
+		completedAt int
+		want        int
+	}{
+		{name: "the agent's exit is first", through: []RunnerState{RunnerBusy, RunnerRemoved}, assign: true, completedAt: 1, want: 1},
+		{name: "GitHub's completion is first", through: []RunnerState{RunnerBusy}, assign: true, completedAt: 0, want: 1},
+		{name: "it fails with the job in hand", through: []RunnerState{RunnerBusy, RunnerFailed}, assign: true, completedAt: -1, want: 1},
+		{name: "drained under a job, the exit first", through: []RunnerState{RunnerBusy, RunnerDraining, RunnerRemoved}, assign: true, completedAt: 2, want: 1},
+		{name: "drained under a job, the completion first", through: []RunnerState{RunnerBusy, RunnerDraining, RunnerRemoved}, assign: true, completedAt: 1, want: 1},
+		{name: "drained with no job", through: []RunnerState{RunnerIdle, RunnerDraining, RunnerRemoved}, completedAt: -1, want: 0},
+		{name: "removed idle", through: []RunnerState{RunnerIdle, RunnerRemoved}, completedAt: -1, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t)
+			_, pool, host := seedPool(t, s)
+			r := &Runner{PoolID: pool.ID, HostID: host.ID, Name: "zoomies-linux-x64-handled", Ephemeral: true}
+			if err := s.CreateRunner(ctx, r); err != nil {
+				t.Fatalf("CreateRunner: %v", err)
+			}
+			if _, err := s.TransitionRunner(ctx, r.ID, RunnerRegistering, ""); err != nil {
+				t.Fatalf("-> registering: %v", err)
+			}
+			for i, to := range tc.through {
+				if _, err := s.TransitionRunner(ctx, r.ID, to, ""); err != nil {
+					t.Fatalf("-> %s: %v", to, err)
+				}
+				if to == RunnerBusy && tc.assign {
+					if err := s.AssignRunnerJob(ctx, r.ID, "job_1"); err != nil {
+						t.Fatalf("AssignRunnerJob: %v", err)
+					}
+				}
+				if i == tc.completedAt {
+					if _, _, err := s.CompleteRunnerJob(ctx, r.ID, "job_1", "finished"); err != nil {
+						t.Fatalf("CompleteRunnerJob: %v", err)
+					}
+				}
+			}
+			got, err := s.GetRunner(ctx, r.ID)
+			if err != nil {
+				t.Fatalf("GetRunner: %v", err)
+			}
+			if got.JobsHandled != tc.want || got.CurrentJobID != "" {
+				t.Fatalf("the runner handled %d jobs and names job %q, want %d and none", got.JobsHandled, got.CurrentJobID, tc.want)
+			}
+		})
+	}
+}

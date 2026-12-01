@@ -740,7 +740,7 @@ var registry = buildRegistry([]Setting{
 	{
 		Key: "scheduler.memory_booking", Label: "Memory booking", Env: "ZOOMIES_MEMORY_BOOKING", Kind: KindEnum, Scope: ScopeInstance, Live: true,
 		Choices: []string{"history", "typed"},
-		Summary: "What a runner is booked for where memory is overcommitted. History books it at what its job is known to use (the ninetieth percentile of the job's recent peaks plus the booking headroom, or before its job is known the larger of its pool's figure and the heaviest job waiting), never above its size, and at its size where fewer than five runs are known. Typed books every runner at its size.",
+		Summary: "What a runner is booked for where memory is overcommitted. History books it at what its job is known to use (the ninetieth percentile of the job's recent peaks plus the booking headroom, read from another pool's runs of the job where its own pool has too few; or before its job is known the larger of its pool's figure and one of the heaviest jobs waiting that it could be handed, one job to one runner on each machine), never above its size, and at its size where fewer than five runs are known. Typed books every runner at its size.",
 	},
 	{
 		Key: "scheduler.memory_admission", Label: "Memory admission", Env: "ZOOMIES_MEMORY_ADMISSION", Kind: KindEnum, Scope: ScopeInstance, Live: true,

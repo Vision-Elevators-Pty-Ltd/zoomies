@@ -8,9 +8,16 @@ import (
 )
 
 // JobUsageKey names one job the way its history is kept: the same job of the
-// same workflow in the same repository, run by the same pool. The pool is part
+// same workflow in the same repository, under the same pool. The pool is part
 // of it because the same job on a docker-in-docker pool measures its daemon
 // too, and on a pool with a smaller limit is capped by it.
+//
+// The pool is the one that claimed the job (jobs.pool_id), which is nearly
+// always the one whose runner ran it. It is not where two pools' labels
+// overlap: GitHub hands a job to any runner whose labels satisfy it, so a run
+// can be filed under one pool and have been on a runner of another. A reader
+// that asks about a runner looks under the runner's own pool first and knows
+// the job may be filed elsewhere.
 type JobUsageKey struct {
 	Repo     string `json:"repo"`
 	Workflow string `json:"workflow"`
@@ -24,10 +31,14 @@ type JobPeak struct {
 	CPUs      float64 `json:"cpus"`
 	MemoryMB  int64   `json:"memory_mb"`
 	OOMKilled bool    `json:"oom_killed"`
-	// GrantedMemoryMB is the memory limit the run was killed at, when it was killed.
-	// The sampled peak is the most a 30-second sample saw, so a run killed by a
-	// spike between two samples can read well under the limit it hit, and the
-	// limit is the one figure that is known to have been too little.
+	// GrantedMemoryMB is the memory limit the run had, where one was recorded.
+	// For a run that was killed it is the limit it was killed at: the sampled
+	// peak is the most a 30-second sample saw, so a run killed by a spike
+	// between two samples can read well under the limit it hit, and the limit
+	// is the one figure that is known to have been too little. For a run that
+	// finished it says how much room the peak was measured in, which is what
+	// lets a runner of another pool read it (scheduler's booker.jobOn): a peak
+	// held under a smaller limit says nothing of a larger runner.
 	GrantedMemoryMB int64 `json:"granted_memory_mb,omitempty"`
 	// WorkingSetMB is the run's working-set peak (peak_working_set_mb): its
 	// usage less all reclaimable page cache. Zero for a run measured only the

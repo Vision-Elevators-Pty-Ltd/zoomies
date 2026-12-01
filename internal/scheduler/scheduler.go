@@ -1566,6 +1566,12 @@ type hostSet struct {
 	byHistory map[string]bool
 	siblings  map[string][]string
 	bookings  map[string]*HostBooking
+	// unassigned is how many runners of each pool on each machine have no job
+	// yet (bookingSlot), those this pass has placed included: the rank the
+	// next one placed there is booked at (bookStart). machineLabel is
+	// scheduler.machine_label, which says which hosts are one machine.
+	unassigned   map[bookingSlot]int
+	machineLabel string
 	// byMeasure is scheduler.memory_admission=measured with memory overcommit
 	// on: a host in the overcommitted ledger (byHistory) may also admit a
 	// start on its measurement less the growth guard, and its booking only
@@ -1781,7 +1787,8 @@ func newHostSetFrom(hosts []*store.Host, pools []*store.Pool, runners map[string
 	var booked map[string]*HostBooking
 	if overcommit {
 		hs.book = opts.book
-		booked = bookingTotals(hs.hosts, pools, runners, opts.book, opts.startCharges, pct, machineSamples(groups, now))
+		hs.machineLabel = opts.machineLabel
+		booked, hs.unassigned = bookingTotals(hs.hosts, pools, runners, opts.book, opts.startCharges, pct, machineSamples(groups, now), opts.machineLabel)
 		hs.bookings = booked
 		if opts.admitByMeasure {
 			hs.byMeasure = true
@@ -1886,6 +1893,14 @@ func newHostSetFrom(hosts []*store.Host, pools []*store.Pool, runners map[string
 		hs.shareMachine(m, groups[m], pools, runners, overcommit, overcommitPercent, pct, booked)
 	}
 	return hs
+}
+
+// bookStart is what a runner of p placed on h now is booked for in the
+// overcommitted ledger, at a size of sizeMB (booker.start): the figure of the
+// heaviest waiting job that the runners of p already on h's machine with no
+// job do not cover, those this pass has placed there included.
+func (hs *hostSet) bookStart(p *store.Pool, h *store.Host, sizeMB int64, need *Requirement) int64 {
+	return hs.book.start(p, sizeMB, need, hs.unassigned[slotOf(h, hs.machineLabel, p.ID)])
 }
 
 // shareMachine puts the agents of one machine on one ceiling and one
@@ -2142,11 +2157,16 @@ func (hs *hostSet) placeAvoiding(p *store.Pool, n int, avoid map[string]bool) []
 			needMB, needCPUs = hs.need.MemoryMB, hs.need.CPUs
 		}
 		// In the overcommitted ledger the booking is what the runner is
-		// booked for (booker.start), and on a machine of several agents both
+		// booked for (bookStart), and on a machine of several agents both
 		// figures are the machine's, so they are taken from every agent there.
 		book := res.MemoryMB
 		if hs.byHistory[h.ID] {
-			book = hs.book.start(p, res.MemoryMB, hs.need)
+			book = hs.bookStart(p, h, res.MemoryMB, hs.need)
+		}
+		if hs.unassigned != nil {
+			// It has no job yet, so the next one placed on this machine is
+			// booked for the next waiting job down, not for this one's again.
+			hs.unassigned[slotOf(h, hs.machineLabel, p.ID)]++
 		}
 		charge := startCharge(res.MemoryMB, needMB, hs.startChargePercent)
 		hs.left[h.ID] = l
@@ -2394,7 +2414,7 @@ func (hs *hostSet) memoryLeftAt(h *store.Host, p *store.Pool, typed int64) int64
 		if hs.need != nil {
 			needMB = hs.need.MemoryMB
 		}
-		book := hs.book.start(p, typed, hs.need)
+		book := hs.bookStart(p, h, typed, hs.need)
 		charge := startCharge(typed, needMB, hs.startChargePercent)
 		expected, toLimit := hs.startGrowth(p, typed, charge)
 		unguarded := hs.measuredMemory[h.ID] + hs.guard(h.ID)
@@ -2405,7 +2425,7 @@ func (hs *hostSet) memoryLeftAt(h *store.Host, p *store.Pool, typed int64) int64
 	}
 	var cheaper int64
 	if hs.byHistory[h.ID] {
-		cheaper = typed - hs.book.start(p, typed, hs.need)
+		cheaper = typed - hs.bookStart(p, h, typed, hs.need)
 	}
 	m, ok := hs.measuredMemory[h.ID]
 	if cheaper <= 0 && (!ok || hs.startChargePercent >= 100) {
@@ -2436,7 +2456,7 @@ func (hs *hostSet) shortOfMemory(h *store.Host, p *store.Pool) string {
 			needMB = hs.need.MemoryMB
 		}
 		charge := startCharge(typed, needMB, hs.startChargePercent)
-		book := hs.book.start(p, typed, hs.need)
+		book := hs.bookStart(p, h, typed, hs.need)
 		expected, toLimit := hs.startGrowth(p, typed, charge)
 		unguarded := hs.measuredMemory[h.ID] + hs.guard(h.ID)
 		if unguarded < charge {
@@ -2453,7 +2473,7 @@ func (hs *hostSet) shortOfMemory(h *store.Host, p *store.Pool) string {
 			naming.ForSentence(h.Name), formatMB(unguarded), formatMB(charge), formatMB(sum), formatMB(max(hs.growthMax[h.ID], toLimit)), booked)
 	}
 	if hb := hs.bookings[h.ID]; hb != nil && hs.byHistory[h.ID] {
-		book := hs.book.start(p, typed, hs.need)
+		book := hs.bookStart(p, h, typed, hs.need)
 		where := "it"
 		if hb.Machine != "" && len(hs.siblings[h.ID]) > 0 {
 			where = "machine " + naming.ForSentence(hb.Machine)

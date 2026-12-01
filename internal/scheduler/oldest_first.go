@@ -222,7 +222,7 @@ func (t *tick) newHold(p *store.Pool, job *store.Job, h *store.Host, fits bool, 
 	}
 	book := typed
 	if hs.byHistory[h.ID] {
-		book = hs.book.start(p, typed, nil)
+		book = hs.bookStart(p, h, typed, nil)
 	}
 	return &Hold{
 		JobID: job.ID, JobName: job.JobName, Repo: job.Repo, QueuedAt: job.QueuedAt,

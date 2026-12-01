@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"time"
@@ -18,8 +19,9 @@ const (
 	// BookingHistory books a runner in the overcommitted memory ledger at what
 	// its job is known to use: the ninetieth percentile of the job's recent
 	// peaks with a headroom on top, or, before its job is known, the larger of
-	// its pool's and the waiting jobs' figure. Never above the runner's size,
-	// and the size itself wherever too little is known.
+	// its pool's figure and that of one of the heaviest jobs waiting that it
+	// could be handed (booker.unassigned). Never above the runner's size, and
+	// the size itself wherever too little is known.
 	BookingHistory = "history"
 	// BookingTyped books every runner at its whole size, as the fleet always did.
 	BookingTyped = "typed"
@@ -90,7 +92,9 @@ type BookingInputs struct {
 	// PoolBookingRuns of them, keyed by pool ID.
 	PoolRuns map[string][]store.JobPeak
 	// RunnerJobs is the job GitHub says each runner is running, keyed by runner
-	// ID. Its history is in Snapshot.JobHistory under the runner's pool.
+	// ID. Its history is in Snapshot.JobHistory under every pool the job has
+	// runs filed under: the runner's own is read first, and the others where
+	// that says too little (booker.jobOn).
 	RunnerJobs map[string]store.JobUsageKey
 }
 
@@ -144,9 +148,25 @@ type booker struct {
 	headroom   int
 	jobs       map[store.JobUsageKey][]store.JobPeak
 	runnerJobs map[string]store.JobUsageKey
-	// unknown is what a runner of each pool is booked for while its job is not
-	// known, by pool ID; a pool missing from it books such a runner whole.
+	// unknown is what the pool's own recent runs say a runner of it is booked
+	// for while its job is not known, by pool ID; a pool missing from it books
+	// such a runner whole. waiting raises it for the jobs now waiting.
 	unknown map[string]int64
+	// waiting is, by pool ID, what each job now waiting that a runner of the
+	// pool could be handed is known to book it for (jobOn), heaviest first.
+	// The runners of a pool on one machine that have no job yet take these in
+	// turn (unassigned): one figure for one runner, because one waiting job
+	// lands on one runner.
+	waiting map[string][]int64
+	// elsewhere is jobOn's answer from the pools a job has runs filed under
+	// other than the runner's own, worked out once a pass, keyed by the job
+	// with the runner's pool. jobPools is the pools each job has history
+	// under, built the first time one is asked for.
+	elsewhere map[store.JobUsageKey]jobBooking
+	jobPools  map[jobName][]string
+	// pools is every pool of the pass by ID, for what peaksElsewhere reads of
+	// the pool another history is filed under.
+	pools map[string]*store.Pool
 	// byJob is each job's booking, worked out once a pass: several runners
 	// run the same job, and every live runner is booked on every pass.
 	byJob map[store.JobUsageKey]jobBooking
@@ -198,8 +218,7 @@ func (b *booker) expected(p *store.Pool, h *store.Host, r *store.Runner) (peak, 
 	}
 	peak = limit
 	if key, ok := b.runnerJobs[r.ID]; ok {
-		key.PoolID = p.ID
-		if e, known := expectedPeak(b.jobs[key], 0.9); known {
+		if e, known := b.expectedOn(p, key); known {
 			peak = e
 		}
 	} else if e, known := b.typical[p.ID]; known {
@@ -245,47 +264,236 @@ func (b *booker) job(key store.JobUsageKey) (int64, bool) {
 	return mb, known
 }
 
+// jobName is a job as its history names it, whichever pool its runs are filed
+// under.
+type jobName struct{ repo, workflow, job string }
+
+// jobOn is what the history of a job books a runner of p for, and whether it
+// says: the job's runs filed under p where there are enough of them, as
+// always, and otherwise its runs filed under other pools.
+//
+// A job's runs are filed under the pool that claimed the job when it was
+// queued, and GitHub hands a job to any runner whose labels satisfy it. Where
+// two pools' labels overlap (zoomies-pr and zoomies-pr-browser both carry
+// ci-docker and sa-ci-pr), a runner of one takes jobs the other claimed, and
+// under its own pool that job has no history at all. On 1 December 2026 two
+// zoomies-pr runners on ci-nl-01, each running draft-affected-guardrails (4 GB
+// peaks, booked 10 GB under zoomies-pr-browser), were booked their whole 32 GB:
+// 64 GB against a ceiling of 59.9 GB, on a machine using 4 GB.
+//
+// The pool is part of a history's key for two reasons, and both are kept. A
+// pool with a smaller limit caps what its runs can show, so a figure from
+// elsewhere is taken only from runs that were granted at least p's typed
+// memory (and from runs the kernel killed, which say the limit was too little
+// whatever it was), and never for a pool with no typed size to hold them to.
+// And a docker-in-docker pool measures its daemon too, so a pool that is one
+// reads only the runs of pools that are. Where several pools say, the largest
+// figure is taken. A job with too little such history anywhere books its
+// runner whole, as before.
+func (b *booker) jobOn(p *store.Pool, key store.JobUsageKey) (int64, bool) {
+	key.PoolID = p.ID
+	if mb, known := b.job(key); known {
+		return mb, true
+	}
+	if got, ok := b.elsewhere[key]; ok {
+		return got.mb, got.known
+	}
+	var got jobBooking
+	for _, peaks := range b.peaksElsewhere(p, key) {
+		if mb, known := historyBooking(peaks, b.headroom); known {
+			got = jobBooking{max(got.mb, mb), true}
+		}
+	}
+	if b.elsewhere == nil {
+		b.elsewhere = map[store.JobUsageKey]jobBooking{}
+	}
+	b.elsewhere[key] = got
+	return got.mb, got.known
+}
+
+// expectedOn is expectedPeak's ninetieth percentile for a job on a runner of
+// p, read from the same runs jobOn books it from: the growth guard and the
+// booking must agree about what a runner's job is known to use.
+func (b *booker) expectedOn(p *store.Pool, key store.JobUsageKey) (int64, bool) {
+	key.PoolID = p.ID
+	if _, known := b.job(key); known {
+		return expectedPeak(b.jobs[key], 0.9)
+	}
+	var peak int64
+	var any bool
+	for _, peaks := range b.peaksElsewhere(p, key) {
+		if e, known := expectedPeak(peaks, 0.9); known {
+			peak, any = max(peak, e), true
+		}
+	}
+	return peak, any
+}
+
+// peaksElsewhere is the runs of a job filed under each pool other than p that
+// say what it uses on a runner of p: those granted at least p's typed memory,
+// and those the kernel killed. None for a pool with no typed memory, and for a
+// docker-in-docker pool none from a pool that is not one, or that the pass no
+// longer has.
+func (b *booker) peaksElsewhere(p *store.Pool, key store.JobUsageKey) [][]store.JobPeak {
+	typed := p.Resources.MemoryMB
+	if typed <= 0 {
+		return nil
+	}
+	if b.jobPools == nil {
+		b.jobPools = make(map[jobName][]string, len(b.jobs))
+		for k := range b.jobs {
+			n := jobName{k.Repo, k.Workflow, k.JobName}
+			b.jobPools[n] = append(b.jobPools[n], k.PoolID)
+		}
+	}
+	var out [][]store.JobPeak
+	for _, id := range b.jobPools[jobName{key.Repo, key.Workflow, key.JobName}] {
+		if id == p.ID {
+			continue
+		}
+		if o := b.pools[id]; p.DockerMode == store.DockerDinD && (o == nil || o.DockerMode != store.DockerDinD) {
+			continue
+		}
+		key.PoolID = id
+		var kept []store.JobPeak
+		for _, run := range b.jobs[key] {
+			if run.OOMKilled || run.GrantedMemoryMB >= typed {
+				kept = append(kept, run)
+			}
+		}
+		if len(kept) > 0 {
+			out = append(out, kept)
+		}
+	}
+	return out
+}
+
 // newBooker works out each pool's booking for a runner whose job is not yet
-// known: the larger of what the pool's own recent runs say and what the
-// heaviest job now waiting on it is known to use. GitHub, not Zoomies, decides
-// which waiting job an idle runner takes, so a runner that may yet take the
-// heavy one is booked for it; the pool's own figure covers the jobs whose
-// history is too short to say. A pool with too little history of its own books
-// such a runner whole.
+// known: what the pool's own recent runs say (unknown), and what each job now
+// waiting that such a runner could be handed is known to use (waiting).
+// GitHub, not Zoomies, decides which waiting job an idle runner takes, so the
+// runners that may yet take the heavy ones are booked for them (unassigned);
+// the pool's own figure covers the jobs whose history is too short to say. A
+// pool with too little history of its own books such a runner whole.
 func newBooker(mode string, headroom int, in *BookingInputs, history map[store.JobUsageKey][]store.JobPeak, pools []*store.Pool, demand map[string][]*store.Job) *booker {
 	if mode != BookingHistory || in == nil {
 		return nil
 	}
-	b := &booker{headroom: headroom, jobs: history, runnerJobs: in.RunnerJobs, unknown: map[string]int64{}, typical: map[string]int64{}}
+	b := &booker{headroom: headroom, jobs: history, runnerJobs: in.RunnerJobs, unknown: map[string]int64{}, typical: map[string]int64{},
+		pools: make(map[string]*store.Pool, len(pools))}
 	for _, p := range pools {
 		if p == nil {
 			continue
 		}
+		b.pools[p.ID] = p
 		if e, ok := expectedPeak(in.PoolRuns[p.ID], 0.5); ok {
 			b.typical[p.ID] = e
 		}
-		mb, ok := historyBooking(in.PoolRuns[p.ID], headroom)
-		if !ok {
+		if mb, ok := historyBooking(in.PoolRuns[p.ID], headroom); ok {
+			b.unknown[p.ID] = mb
+		}
+	}
+	b.lineUp(pools, demand)
+	return b
+}
+
+// lineUp fills waiting: for each pool with a figure of its own, what every job
+// now waiting that one of its runners could be handed books such a runner for,
+// heaviest first.
+//
+// "Could be handed" is GitHub's rule, not the claim: a job waits on the one
+// pool that claimed it (demand), but any runner whose labels satisfy it may
+// take it, so a job counts for every pool of its installation whose labels do
+// (poolTakes), enabled or not, because a disabled pool's live runners still
+// take jobs. A job two pools could take is counted for both: the ledger cannot
+// know which runner gets it, and a bound has to hold either way.
+func (b *booker) lineUp(pools []*store.Pool, demand map[string][]*store.Job) {
+	var prepared [][]string
+	// takers is the pools that could be handed each kind of job, by what
+	// bestOf reads of one (appendClaimKey), which is also all this reads.
+	takers := map[string][]*store.Pool{}
+	kind := make([]byte, 0, 128)
+	for _, claimed := range pools {
+		if claimed == nil {
 			continue
 		}
-		for _, j := range demand[p.ID] {
+		for _, j := range demand[claimed.ID] {
 			if j == nil {
 				continue
 			}
-			if need, known := b.job(store.JobUsageKey{Repo: j.Repo, Workflow: j.Workflow, JobName: j.JobName, PoolID: p.ID}); known {
-				mb = max(mb, need)
+			if prepared == nil {
+				prepared = preparedLabels(pools)
+			}
+			names := store.NormalizeLabels(j.Labels)
+			kind = appendClaimKey(kind[:0], names, j)
+			kind = appendKeyPart(kind, claimed.ID)
+			ps, seen := takers[string(kind)]
+			if !seen {
+				job := labelsOf(names)
+				for i, p := range pools {
+					if p == nil {
+						continue
+					}
+					if _, known := b.unknown[p.ID]; !known {
+						continue
+					}
+					if p.ID == claimed.ID || (p.InstallationID == j.InstallationID && poolTakes(p, prepared[i], job)) {
+						ps = append(ps, p)
+					}
+				}
+				takers[string(kind)] = ps
+			}
+			for _, p := range ps {
+				if mb, known := b.jobOn(p, store.JobUsageKey{Repo: j.Repo, Workflow: j.Workflow, JobName: j.JobName}); known {
+					if b.waiting == nil {
+						b.waiting = map[string][]int64{}
+					}
+					b.waiting[p.ID] = append(b.waiting[p.ID], mb)
+				}
 			}
 		}
-		b.unknown[p.ID] = mb
 	}
-	return b
+	for _, mbs := range b.waiting {
+		slices.SortFunc(mbs, func(x, y int64) int { return cmp.Compare(y, x) })
+	}
+}
+
+// unassigned is what a runner of p with no job yet is booked for, and whether
+// p has a figure at all: the pool's own figure, raised to that of the
+// rank-th heaviest job waiting that it could be handed (rank from 0).
+//
+// The rank is the runner's place among the runners of its pool on its machine
+// that have no job yet (unassignedRanks). One waiting job lands on one runner,
+// so the worst that k such runners can be handed is the k heaviest jobs
+// waiting, and that is what they are booked for between them: the first for
+// the heaviest, the second for the next, and one past the last waiting job at
+// the pool's own figure. Every one of them used to be booked for the
+// heaviest: on 1 December 2026 one draft-affected-typecheck (24 GB) waiting
+// beside fifty light jobs had every new runner book 24 GB, and two or three
+// could start on a server at a time.
+//
+// The ranks are counted on each machine apart, never across the fleet: the
+// heaviest job may land on any machine with a runner free, so each machine's
+// ledger assumes it lands there.
+func (b *booker) unassigned(p *store.Pool, rank int) (int64, bool) {
+	mb, known := b.unknown[p.ID]
+	if !known {
+		return 0, false
+	}
+	if w := b.waiting[p.ID]; rank >= 0 && rank < len(w) {
+		mb = max(mb, w[rank])
+	}
+	return mb, true
 }
 
 // runner is what one live runner r of p on h is booked for in the
 // overcommitted ledger, its whole charge (RunnerCharge) and the basis.
 //
-// It is the job's own history once GitHub has said which job the runner took,
-// and the pool's figure (newBooker) before. It is never more than the charge,
+// It is the job's own history once GitHub has said which job the runner took
+// (jobOn), and the pool's figure raised for the jobs waiting (unassigned)
+// before. runner books a runner with no job for the heaviest job waiting;
+// runnerAt books it for the one its rank on its machine gives it. It is never
+// more than the charge,
 // because a runner cannot use more than its limit, and never less than what
 // the runner was last measured using, because a job heavier than its history
 // is heavier now. A runner lent memory by the valve is booked whole: it was
@@ -298,6 +506,13 @@ func newBooker(mode string, headroom int, in *BookingInputs, history map[store.J
 // lent memory or not, and the machine's one ceiling counts what it is about to
 // take rather than what it was created with.
 func (b *booker) runner(p *store.Pool, h *store.Host, r *store.Runner) (booked, charge int64, basis string) {
+	return b.runnerAt(p, h, r, 0)
+}
+
+// runnerAt is runner for a runner whose place among the runners of its pool
+// on its machine with no job yet is rank (unassignedRanks); the rank is not
+// read for a runner that has a job.
+func (b *booker) runnerAt(p *store.Pool, h *store.Host, r *store.Runner, rank int) (booked, charge int64, basis string) {
 	charge = RunnerCharge(p, h, r).MemoryMB
 	if b == nil || charge <= 0 || r == nil {
 		return charge, charge, basisTyped
@@ -319,14 +534,13 @@ func (b *booker) runner(p *store.Pool, h *store.Host, r *store.Runner) (booked, 
 	}
 	var need int64
 	if key, ok := b.runnerJobs[r.ID]; ok {
-		key.PoolID = p.ID
-		mb, known := b.job(key)
+		mb, known := b.jobOn(p, key)
 		if !known {
 			return charge, charge, basisTyped
 		}
 		need, basis = mb, basisJob
 	} else {
-		mb, known := b.unknown[p.ID]
+		mb, known := b.unassigned(p, rank)
 		if !known {
 			return charge, charge, basisTyped
 		}
@@ -339,16 +553,18 @@ func (b *booker) runner(p *store.Pool, h *store.Host, r *store.Runner) (booked, 
 	return need, charge, basis
 }
 
-// start is what a runner of p placed now is booked for, at a size of sizeMB:
-// its pool's figure for a runner whose job is not yet known, raised to what
-// the jobs waiting need where the pass is placing for that (need, from
-// scheduler.history_sizing=on), never above the size. The size itself where
-// the pool's figure is not known.
-func (b *booker) start(p *store.Pool, sizeMB int64, need *Requirement) int64 {
+// start is what a runner of p placed now is booked for, at a size of sizeMB,
+// on a machine where rank runners of p already have no job: the figure the
+// next pass will book it at as the newest of them (unassigned), which is the
+// pool's own figure raised to the heaviest waiting job the runners already
+// there do not cover. It is raised to what the jobs waiting need where the
+// pass is placing for that (need, from scheduler.history_sizing=on), and is
+// never above the size. The size itself where the pool's figure is not known.
+func (b *booker) start(p *store.Pool, sizeMB int64, need *Requirement, rank int) int64 {
 	if b == nil || sizeMB <= 0 {
 		return sizeMB
 	}
-	mb, known := b.unknown[p.ID]
+	mb, known := b.unassigned(p, rank)
 	if !known {
 		return sizeMB
 	}
@@ -356,6 +572,81 @@ func (b *booker) start(p *store.Pool, sizeMB int64, need *Requirement) int64 {
 		mb = max(mb, need.MemoryMB)
 	}
 	return min(mb, sizeMB)
+}
+
+// ranked reports whether r is one of the runners that take the waiting jobs'
+// figures in turn: a runner with no job yet that the valve has lent nothing.
+// One lent memory is booked whole, which covers whatever it is handed, so it
+// takes no figure from the others.
+func (b *booker) ranked(r *store.Runner) bool {
+	if b == nil || r == nil || r.LentMemoryMB > 0 {
+		return false
+	}
+	_, running := b.runnerJobs[r.ID]
+	return !running
+}
+
+// bookingSlot is where runners with no job yet are counted: one pool's, on
+// one machine.
+type bookingSlot struct{ machine, pool string }
+
+// slotOf is the bookingSlot of a runner of the pool on h: its machine (the
+// value of the machine label, for agents sharing one) or, for a host that is
+// a machine of its own, the host. The two are told apart so that a host
+// cannot be named like another's machine.
+func slotOf(h *store.Host, label, poolID string) bookingSlot {
+	if m := machineOf(h, label); m != "" {
+		return bookingSlot{"machine\x00" + m, poolID}
+	}
+	return bookingSlot{"host\x00" + h.ID, poolID}
+}
+
+// unassignedRanks gives every live runner with no job yet (ranked) its place
+// among those of its pool on its machine, from 0, by runner ID, and how many
+// there are in each slot.
+//
+// The order is oldest first, by creation and then ID. What a machine is booked
+// for does not depend on it: its runners take the same figures between them in
+// any order, so the machine's ledger moves only when a runner or a waiting job
+// comes or goes. The order decides only which runner shows which figure, and
+// oldest first keeps that still too: a runner placed now is the newest of its
+// slot, so the rank start booked it at is the rank it has on the next pass,
+// and when a runner takes a job the ones behind it move up to the figures it
+// was booked for, while it is rebooked at its job's own.
+func unassignedRanks(byID map[string]*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, b *booker, label string) (map[string]int, map[bookingSlot]int) {
+	if b == nil {
+		return nil, nil
+	}
+	slots := map[bookingSlot][]*store.Runner{}
+	for _, p := range pools {
+		if p == nil {
+			continue
+		}
+		for _, r := range runners[p.ID] {
+			if r == nil || !r.State.Live() || !b.ranked(r) {
+				continue
+			}
+			if h, ok := byID[r.HostID]; ok {
+				s := slotOf(h, label, p.ID)
+				slots[s] = append(slots[s], r)
+			}
+		}
+	}
+	ranks := map[string]int{}
+	counts := make(map[bookingSlot]int, len(slots))
+	for s, rs := range slots {
+		slices.SortStableFunc(rs, func(x, y *store.Runner) int {
+			if c := x.CreatedAt.Compare(y.CreatedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(x.ID, y.ID)
+		})
+		for i, r := range rs {
+			ranks[r.ID] = i
+		}
+		counts[s] = len(rs)
+	}
+	return ranks, counts
 }
 
 // machineOf is the machine a host is an agent on: the value of its
@@ -427,7 +718,12 @@ type HostBooking struct {
 // a host absent from it is judged against its own. Growth and the
 // measurement must agree about which runners the sample already contains,
 // or a runner counted as using its start charge here is charged nowhere.
-func bookingTotals(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, b *booker, charges map[string]Reservation, pct int64, samples map[string]*store.Host) map[string]*HostBooking {
+//
+// label is scheduler.machine_label: the runners of a pool with no job yet are
+// booked in turn for the jobs waiting on each machine apart (unassignedRanks).
+// The second answer is how many such runners each slot has, which is the rank
+// the next one placed there books at (booker.start).
+func bookingTotals(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, b *booker, charges map[string]Reservation, pct int64, samples map[string]*store.Host, label string) (map[string]*HostBooking, map[bookingSlot]int) {
 	out := make(map[string]*HostBooking, len(hosts))
 	byID := make(map[string]*store.Host, len(hosts))
 	for _, h := range hosts {
@@ -439,6 +735,7 @@ func bookingTotals(hosts []*store.Host, pools []*store.Pool, runners map[string]
 			out[h.ID] = &HostBooking{}
 		}
 	}
+	ranks, unassigned := unassignedRanks(byID, pools, runners, b, label)
 	for _, p := range pools {
 		if p == nil {
 			continue
@@ -451,7 +748,7 @@ func bookingTotals(hosts []*store.Host, pools []*store.Pool, runners map[string]
 			if !ok {
 				continue
 			}
-			booked, charge, basis := b.runner(p, h, r)
+			booked, charge, basis := b.runnerAt(p, h, r, ranks[r.ID])
 			t := out[h.ID]
 			t.BookedMemoryMB += booked
 			t.TypedMemoryMB += charge
@@ -488,7 +785,7 @@ func bookingTotals(hosts []*store.Host, pools []*store.Pool, runners map[string]
 			}
 		}
 	}
-	return out
+	return out, unassigned
 }
 
 // machineGroups is the hosts that share a machine, by machine, each listed

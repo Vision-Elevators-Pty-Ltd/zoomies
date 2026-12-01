@@ -121,7 +121,18 @@ func TestTheGrowthGuardIsEveryJobsUsualPeakAndOneLimit(t *testing.T) {
 	}
 }
 
-// A large machine whose idle runners are booked for the heaviest job waiting:
+// waitingTimes is n copies of one waiting job: a runner with no job is booked
+// for one waiting job, so a fixture that needs every idle runner and every
+// start booked for a heavy job has to have that many of them waiting.
+func waitingTimes(n int, j *store.Job) []*store.Job {
+	out := make([]*store.Job, n)
+	for i := range out {
+		out[i] = j
+	}
+	return out
+}
+
+// A large machine whose idle runners are booked for the heaviest jobs waiting:
 // the booking is full, but what they typically use is small, so measured
 // admission starts what the measurement less the guard allows.
 func TestMeasuredAdmissionStartsWhereTheGuardFits(t *testing.T) {
@@ -135,7 +146,8 @@ func TestMeasuredAdmissionStartsWhereTheGuardFits(t *testing.T) {
 	history := map[store.JobUsageKey][]store.JobPeak{key("draft-affected", p): peaksOf(20, 26*gb)}
 	in := &BookingInputs{PoolRuns: map[string][]store.JobPeak{p.ID: peaksOf(100, 2*gb)}}
 	waiting := &store.Job{Repo: "Vision-Elevators-Pty-Ltd/ops_app", Workflow: "PR", JobName: "draft-affected", State: store.JobQueued}
-	b := newBooker(BookingHistory, 25, in, history, []*store.Pool{p}, map[string][]*store.Job{p.ID: {waiting}})
+	// One draft-affected waiting for each idle runner and each start tried.
+	b := newBooker(BookingHistory, 25, in, history, []*store.Pool{p}, map[string][]*store.Job{p.ID: waitingTimes(25, waiting)})
 	at := func(measure bool) *hostSet {
 		return newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, map[string][]*store.Runner{p.ID: runners}, now,
 			ledger{overcommitPercent: 300, cpuOvercommitPercent: 800, startChargePercent: 30, book: b, admitByMeasure: measure})
@@ -445,8 +457,9 @@ func TestMemoryAdmissionIsAKillSwitchThroughThePolicy(t *testing.T) {
 // staggered is a machine of two agents whose samples were taken 20 seconds
 // apart, with six idle 32 GB runners on `on`, no use measured yet, two of them
 // started 10 seconds ago: between the two samples. Their pool's median run is
-// 2 GB, and a heavy job waiting books each of them whole, so the booking is
-// full and only the measured rule can admit. older and newer are the free
+// 2 GB, and a heavy job waiting for each of them, and for the start tried,
+// books each whole, so the booking is full and only the measured rule can
+// admit. older and newer are the free
 // memory past the reserve each agent sampled.
 func staggered(t *testing.T, olderFree, newerFree int64, onNewer bool, charges map[string]Reservation) (*hostSet, *store.Pool, *store.Host, *store.Host) {
 	t.Helper()
@@ -475,7 +488,7 @@ func staggered(t *testing.T, olderFree, newerFree int64, onNewer bool, charges m
 	history := map[store.JobUsageKey][]store.JobPeak{key("heavy", p): peaksOf(20, 26*gb)}
 	in := &BookingInputs{PoolRuns: map[string][]store.JobPeak{p.ID: peaksOf(100, 2*gb)}}
 	waiting := &store.Job{Repo: key("heavy", p).Repo, Workflow: "PR", JobName: "heavy", State: store.JobQueued}
-	b := newBooker(BookingHistory, 25, in, history, []*store.Pool{p}, map[string][]*store.Job{p.ID: {waiting}})
+	b := newBooker(BookingHistory, 25, in, history, []*store.Pool{p}, map[string][]*store.Job{p.ID: waitingTimes(7, waiting)})
 	hs := newHostSetFrom([]*store.Host{older, newer}, []*store.Pool{p}, map[string][]*store.Runner{p.ID: rs}, now,
 		ledger{overcommitPercent: 300, cpuOvercommitPercent: 400, startChargePercent: 30, book: b, machineLabel: "host",
 			admitByMeasure: true, startCharges: charges})

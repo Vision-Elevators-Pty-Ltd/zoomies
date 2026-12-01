@@ -113,6 +113,13 @@ func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 		return started, err
 	}
 	plan := scheduler.Decide(snap)
+	for _, check := range plan.AccountChecks {
+		mode := snap.Policy.AccountMemory
+		c.metrics.accountMemoryRefusals.WithLabelValues(check.Host, mode).Inc()
+		c.log.Info("account memory would refuse", "mode", mode, "host", check.Host, "account", check.Account, "pool", check.Pool,
+			"limit_mb", check.LimitMB, "non_reclaimable_mb", check.NonReclaimableMB, "margin_mb", check.MarginMB,
+			"pending_mb", check.PendingMB, "runner_charge_mb", check.ChargeMB, "machine_admitted", check.MachineAdmitted, "runner_charge_known", check.ChargeKnown, "fresh", check.Fresh)
+	}
 	if c.cfg().Scheduler.PlacementMode == "shadow" {
 		candidate := snap
 		candidate.PreferReadiness = true
@@ -254,7 +261,34 @@ func (c *Controller) snapshot(ctx context.Context) (scheduler.Snapshot, error) {
 			booking = nil
 		}
 	}
+	// Account sampling must not feed new history into a machine decision in
+	// shadow. Read the missing account inputs into their own snapshot fields.
+	var accountBooking *scheduler.BookingInputs
+	var accountHistory map[store.JobUsageKey][]store.JobPeak
+	if mode := c.cfg().Scheduler.AccountMemory; mode == "shadow" || mode == "enforce" {
+		accountBooking, accountHistory = booking, history
+		if accountBooking == nil {
+			accountBooking = c.readBookingInputs(ctx, pools)
+			if accountBooking != nil {
+				var keys []store.JobUsageKey
+				for _, j := range jobs {
+					if j.State == store.JobQueued {
+						keys = append(keys, store.JobUsageKey{Repo: j.Repo, Workflow: j.Workflow, JobName: j.JobName})
+					}
+				}
+				for _, k := range accountBooking.RunnerJobs {
+					keys = append(keys, store.JobUsageKey{Repo: k.Repo, Workflow: k.Workflow, JobName: k.JobName})
+				}
+				if h, err := c.st.JobUsageHistory(ctx, keys); err == nil {
+					accountHistory = workingSetHistory(c.cfg().Scheduler.WorkingSetHistory, h)
+				} else {
+					accountBooking = nil
+				}
+			}
+		}
+	}
 	return scheduler.Snapshot{
+		AccountBooking: accountBooking, AccountJobHistory: accountHistory,
 		JobHistory: history, HistorySizing: mode, Booking: booking,
 		HostOrder: c.cfg().Scheduler.HostOrder,
 		Readiness: readiness, PreferReadiness: c.cfg().Scheduler.PlacementMode == "readiness",
@@ -285,6 +319,12 @@ func (c *Controller) bookingInputs(ctx context.Context, pools []*store.Pool) *sc
 	if cfg.MemoryBooking != scheduler.BookingHistory || cfg.MemoryOvercommitPercent <= 100 {
 		return nil
 	}
+	return c.readBookingInputs(ctx, pools)
+}
+
+// Account shadow reads the same evidence even when machine booking is typed
+// or not overcommitted. Its inputs never replace the machine's snapshot.
+func (c *Controller) readBookingInputs(ctx context.Context, pools []*store.Pool) *scheduler.BookingInputs {
 	ids := make([]string, 0, len(pools))
 	for _, p := range pools {
 		if p != nil {

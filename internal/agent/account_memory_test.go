@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/eyupio/zoomies/internal/backend"
@@ -12,6 +13,16 @@ import (
 func accountFiles(t *testing.T, files map[string]string) string {
 	t.Helper()
 	root := t.TempDir()
+	for name := range files {
+		if strings.HasSuffix(name, "memory.current") {
+			dir := strings.TrimSuffix(name, "memory.current")
+			for file, value := range map[string]string{"memory.stat": "anon 0\nshmem 0\nfile 0\nfile_dirty 0\nfile_writeback 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\nslab_unreclaimable 0\n", "memory.events": "high 0\nmax 0\noom_kill 0\n", "memory.pressure": "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"} {
+				if _, ok := files[dir+file]; !ok {
+					files[dir+file] = value
+				}
+			}
+		}
+	}
 	for name, contents := range files {
 		name = filepath.Join(root, name)
 		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
@@ -33,9 +44,9 @@ func TestAccountMeasurementUsesTheTightestThrottleOrKillLimitAndItsOwnUsage(t *t
 	}{
 		{"high throttles before max", "45097156608", "49392123904", "max", "max", "4194304", 43008, 4, "/account/runners"},
 		{"max tighter than high", "10485760", "8388608", "max", "max", "4194304", 8, 4, "/account/runners"},
-		{"ancestor high wins", "max", "49392123904", "45097156608", "max", "4194304", 43008, 7, "/account"},
+		{"ancestor high retained", "max", "49392123904", "45097156608", "max", "4194304", 47104, 4, "/account/runners"},
 		{"ancestor max wins", "max", "max", "max", "8388608", "4194304", 8, 7, "/account"},
-		{"equal limits use ancestor usage", "8388608", "max", "8388608", "max", "4194304", 8, 7, "/account"},
+		{"equal limits retain child and ancestor", "8388608", "max", "8388608", "max", "4194304", 8, 4, "/account/runners"},
 		{"usage may exceed high", "2097152", "max", "max", "max", "4194304", 2, 4, "/account/runners"},
 		{"round conservatively", "3145727", "max", "max", "max", "1048577", 2, 2, "/account/runners"},
 		{"zero high leaves no room", "0", "max", "max", "max", "0", 0, 0, "/account/runners"},
@@ -138,5 +149,34 @@ func TestAReportedAccountRetainsFiniteSharedAncestorLimits(t *testing.T) {
 	}
 	if !got.Valid() {
 		t.Fatal("agent produced a reading the controller refuses")
+	}
+}
+
+func TestAccountDetailsKeepCachePressureAndEventsAtEveryLimit(t *testing.T) {
+	root := accountFiles(t, map[string]string{
+		"sys/fs/cgroup/account/memory.high": "45097156608", "sys/fs/cgroup/account/memory.max": "49392123904", "sys/fs/cgroup/account/memory.current": "44023414784",
+		"sys/fs/cgroup/account/memory.stat":     "anon 10485760\nshmem 2097152\nfile 31457280\nfile_dirty 1048576\nfile_writeback 2097152\nactive_file 10485760\ninactive_file 20971520\nslab_reclaimable 4194304\nslab_unreclaimable 1048576\n",
+		"sys/fs/cgroup/account/memory.events":   "high 12\nmax 3\noom_kill 2\n",
+		"sys/fs/cgroup/account/memory.pressure": "some avg10=5.00 avg60=3.00 avg300=0.00 total=10\nfull avg10=2.50 avg60=1.25 avg300=0.00 total=3\n",
+	})
+	got := readAccountMemory(root, "/account")
+	if got == nil || got.AnonMB != 10 || got.ShmemMB != 2 || got.FileMB != 30 || got.FileDirtyMB != 1 || got.FileWritebackMB != 2 || got.ActiveFileMB != 10 || got.InactiveFileMB != 20 || got.SlabReclaimableMB != 4 || got.SlabUnreclaimableMB != 1 || got.EventsHigh != 12 || got.EventsMax != 3 || got.EventsOOMKill != 2 || got.PressureFullAvg10 != 2.5 || got.PressureFullAvg60 != 1.25 || got.ObservedAt.IsZero() {
+		t.Fatalf("telemetry %+v", got)
+	}
+	for _, file := range []string{"memory.stat", "memory.events", "memory.pressure"} {
+		full := filepath.Join(root, "sys/fs/cgroup/account", file)
+		old, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(full, []byte("invalid"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if readAccountMemory(root, "/account") != nil {
+			t.Fatalf("invalid %s reported as zero", file)
+		}
+		if err = os.WriteFile(full, old, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

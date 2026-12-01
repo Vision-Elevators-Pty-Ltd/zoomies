@@ -1127,6 +1127,7 @@ func (c *Controller) policy() scheduler.Policy {
 		MemoryOvercommitPercent:      c.cfg().Scheduler.MemoryOvercommitPercent,
 		CPUOvercommitPercent:         c.cfg().Scheduler.CPUOvercommitPercent,
 		StartChargePercent:           c.cfg().Scheduler.StartChargePercent,
+		AccountMemory:                c.cfg().Scheduler.AccountMemory,
 		MemoryBooking:                c.cfg().Scheduler.MemoryBooking,
 		MemoryBookingHeadroomPercent: c.cfg().Scheduler.MemoryBookingHeadroomPercent,
 		MemoryAdmission:              c.cfg().Scheduler.MemoryAdmission,

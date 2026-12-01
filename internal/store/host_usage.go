@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"math"
 	"path"
@@ -10,17 +11,50 @@ import (
 	"time"
 )
 
-// AccountMemory is the tightest memory.high or memory.max above the shared
-// runner subtree, and the usage of the cgroup imposing it. memory.high matters
-// because reclaim can stall an entire account long before memory.max kills it.
-// Absent means unmeasured, including heartbeats from older agents.
+// AccountMemory is one finite cgroup ceiling. Every finite ancestor is kept,
+// even when its numeric limit exceeds a child's: it includes sibling accounts.
+// ObservedAt precedes the reads, never controller receipt time.
 type AccountMemory struct {
-	Cgroup    string `json:"cgroup"`
-	LimitMB   int64  `json:"limit_mb"`
-	CurrentMB int64  `json:"current_mb"`
-	// Ancestors retain higher shared ceilings: several accounts below them
-	// can exhaust one even while each account stays below its own limit.
-	Ancestors []AccountMemory `json:"ancestors,omitempty"`
+	Cgroup              string          `json:"cgroup"`
+	LimitMB             int64           `json:"limit_mb"`
+	CurrentMB           int64           `json:"current_mb"`
+	AnonMB              int64           `json:"anon_mb"`
+	ShmemMB             int64           `json:"shmem_mb"`
+	FileMB              int64           `json:"file_mb"`
+	FileDirtyMB         int64           `json:"file_dirty_mb"`
+	FileWritebackMB     int64           `json:"file_writeback_mb"`
+	ActiveFileMB        int64           `json:"active_file_mb"`
+	InactiveFileMB      int64           `json:"inactive_file_mb"`
+	SlabReclaimableMB   int64           `json:"slab_reclaimable_mb"`
+	SlabUnreclaimableMB int64           `json:"slab_unreclaimable_mb"`
+	EventsHigh          uint64          `json:"events_high"`
+	EventsMax           uint64          `json:"events_max"`
+	EventsOOMKill       uint64          `json:"events_oom_kill"`
+	PressureFullAvg10   float64         `json:"pressure_full_avg10"`
+	PressureFullAvg60   float64         `json:"pressure_full_avg60"`
+	ObservedAt          time.Time       `json:"observed_at"`
+	Ancestors           []AccountMemory `json:"ancestors,omitempty"`
+	invalid             bool
+}
+
+// UnmarshalJSON isolates malformed optional telemetry from heartbeat liveness.
+// Explicit zero is meaningful; missing, null and mistyped fields are not zero.
+func (m *AccountMemory) UnmarshalJSON(data []byte) error {
+	type plain AccountMemory
+	var value plain
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || json.Unmarshal(data, &value) != nil {
+		*m = AccountMemory{invalid: true}
+		return nil
+	}
+	required := []string{"cgroup", "limit_mb", "current_mb", "anon_mb", "shmem_mb", "file_mb", "file_dirty_mb", "file_writeback_mb", "active_file_mb", "inactive_file_mb", "slab_reclaimable_mb", "slab_unreclaimable_mb", "events_high", "events_max", "events_oom_kill", "pressure_full_avg10", "pressure_full_avg60", "observed_at"}
+	for _, key := range required {
+		if raw, ok := fields[key]; !ok || string(raw) == "null" {
+			value.invalid = true
+		}
+	}
+	*m = AccountMemory(value)
+	return nil
 }
 
 func (m *AccountMemory) Valid() bool {
@@ -28,19 +62,41 @@ func (m *AccountMemory) Valid() bool {
 		return false
 	}
 	seen := map[string]bool{m.Cgroup: true}
-	for _, parent := range m.Ancestors {
-		if !parent.validMeasurement() || len(parent.Ancestors) != 0 || seen[parent.Cgroup] ||
-			(parent.Cgroup != "/" && !strings.HasPrefix(m.Cgroup, parent.Cgroup+"/")) {
+	for i := range m.Ancestors {
+		p := &m.Ancestors[i]
+		if !p.validMeasurement() || len(p.Ancestors) != 0 || seen[p.Cgroup] || (p.Cgroup != "/" && !strings.HasPrefix(m.Cgroup, p.Cgroup+"/")) {
 			return false
 		}
-		seen[parent.Cgroup] = true
+		seen[p.Cgroup] = true
 	}
 	return true
 }
 
 func (m *AccountMemory) validMeasurement() bool {
-	return m != nil && m.LimitMB >= 0 && m.LimitMB <= math.MaxInt64>>20 && m.CurrentMB >= 0 && m.CurrentMB <= math.MaxInt64>>20 &&
-		strings.HasPrefix(m.Cgroup, "/") && path.Clean(m.Cgroup) == m.Cgroup && len(m.Cgroup) <= 4096 && !strings.ContainsAny(m.Cgroup, "\x00\n\r")
+	if m == nil || m.invalid || m.ObservedAt.IsZero() || !strings.HasPrefix(m.Cgroup, "/") || path.Clean(m.Cgroup) != m.Cgroup || len(m.Cgroup) > 4096 || strings.ContainsAny(m.Cgroup, "\x00\n\r") {
+		return false
+	}
+	for _, v := range []int64{m.LimitMB, m.CurrentMB, m.AnonMB, m.ShmemMB, m.FileMB, m.FileDirtyMB, m.FileWritebackMB, m.ActiveFileMB, m.InactiveFileMB, m.SlabReclaimableMB, m.SlabUnreclaimableMB} {
+		if v < 0 || v > math.MaxInt64>>20 {
+			return false
+		}
+	}
+	for _, v := range []float64{m.PressureFullAvg10, m.PressureFullAvg60} {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *AccountMemory) Fresh(now time.Time) bool {
+	return m.Valid() && !now.Before(m.ObservedAt) && now.Sub(m.ObservedAt) < HostUsageMaxAge
+}
+
+// Shmem is included in memory.stat's file, but is not reclaimable file cache.
+// Keep the explicit anonymous/kernel floor when sequential kernel reads differ.
+func (m *AccountMemory) NonReclaimableMB() int64 {
+	return max(m.AnonMB+m.ShmemMB+m.SlabUnreclaimableMB, m.CurrentMB-max(m.FileMB-m.ShmemMB-m.FileDirtyMB-m.FileWritebackMB, 0)-m.SlabReclaimableMB, 0)
 }
 
 // HostUsage is a recent whole-host measurement, separate from reservations.
@@ -135,7 +191,14 @@ func ObserveHostUsage(previous, measured HostUsage, lentPercent float64, memoryM
 		if kind != BackendDocker && kind != BackendPodman && kind != BackendProcess {
 			continue
 		}
-		if !measuredAccount.Valid() {
+		if !measuredAccount.Valid() || measuredAccount.ObservedAt.After(now) {
+			continue
+		}
+		futureParent := false
+		for _, p := range measuredAccount.Ancestors {
+			futureParent = futureParent || p.ObservedAt.After(now)
+		}
+		if futureParent {
 			continue
 		}
 		if u.AccountMemory == nil {
@@ -192,8 +255,8 @@ func ObserveHostUsage(previous, measured HostUsage, lentPercent float64, memoryM
 		value := *v
 		u.LoadAverage1 = &value
 	}
-	if u.CPUPercent == nil && u.MemoryAvailableMB == nil && u.LoadAverage1 == nil && u.AccountMemory == nil {
-		return HostUsage{}
+	if u.CPUPercent == nil && u.MemoryAvailableMB == nil && u.LoadAverage1 == nil {
+		u.SampledAt = time.Time{}
 	}
 	return u
 }
@@ -221,4 +284,37 @@ func (s *Store) SetHostUsage(ctx context.Context, id string, usage HostUsage) er
 		return wrapWrite(err)
 	}
 	return affected(res, "host", id)
+}
+
+func (u *HostUsage) UnmarshalJSON(data []byte) error {
+	type plain HostUsage
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	account := fields["account_memory"]
+	delete(fields, "account_memory")
+	rest, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	var value plain
+	if err = json.Unmarshal(rest, &value); err != nil {
+		return err
+	}
+	*u = HostUsage(value)
+	var entries map[BackendKind]json.RawMessage
+	if json.Unmarshal(account, &entries) != nil {
+		return nil
+	}
+	for kind, raw := range entries {
+		var m AccountMemory
+		if json.Unmarshal(raw, &m) == nil && m.Valid() {
+			if u.AccountMemory == nil {
+				u.AccountMemory = map[BackendKind]*AccountMemory{}
+			}
+			u.AccountMemory[kind] = &m
+		}
+	}
+	return nil
 }

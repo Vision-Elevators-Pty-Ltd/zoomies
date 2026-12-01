@@ -735,13 +735,15 @@ var registry = buildRegistry([]Setting{
 	},
 	{
 		Key: "scheduler.start_charge_percent", Label: "Start charge", Env: "ZOOMIES_START_CHARGE_PERCENT", Kind: KindInt, Scope: ScopeInstance, Live: true,
-		Summary: "How much of a starting runner's size is held against a host's measured free memory and CPU until the host's next sample contains it, in percent (10-100). A job with a history is charged at least what it is known to need. 100 charges the whole size. An agent reporting an account cgroup limit uses the same memory charge there, with the reserve and growth guard held back as well.",
+		Summary: "How much of a starting runner's size is held against a host's measured free memory and CPU until the host's next sample contains it, in percent (10-100). A job with a history is charged at least what it is known to need. 100 charges the whole size.",
 	},
 	{
 		Key: "scheduler.memory_booking", Label: "Memory booking", Env: "ZOOMIES_MEMORY_BOOKING", Kind: KindEnum, Scope: ScopeInstance, Live: true,
 		Choices: []string{"history", "typed"},
 		Summary: "What a runner is booked for where memory is overcommitted. History books it at what its job is known to use (the ninetieth percentile of the job's recent peaks plus the booking headroom, or before its job is known the larger of its pool's figure and the heaviest job waiting), never above its size, and at its size where fewer than five runs are known. Typed books every runner at its size.",
 	},
+	{Key: "scheduler.account_memory", Label: "Account memory", Env: "ZOOMIES_ACCOUNT_MEMORY", Kind: KindEnum, Choices: []string{"off", "shadow", "enforce"}, Scope: ScopeInstance, Live: true,
+		Summary: "Off stores cgroup measurements only. Shadow logs and counts starts the account rule would refuse, leaving placement unchanged. Enforce also refuses them. Switch off live to restore machine-only admission."},
 	{
 		Key: "scheduler.memory_admission", Label: "Memory admission", Env: "ZOOMIES_MEMORY_ADMISSION", Kind: KindEnum, Scope: ScopeInstance, Live: true,
 		Choices: []string{"measured", "booked"},

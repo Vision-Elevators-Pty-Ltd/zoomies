@@ -384,7 +384,8 @@ func (hs *hostSet) raiseFits(h *store.Host, p *store.Pool) bool {
 	if a := hs.alloc[h.ID]; a.MemoryKnown && a.MemoryMB < target {
 		return false
 	}
-	return hs.memoryLeftAt(h, p, target) >= target
+	machine := hs.memoryLeftAt(h, p, target) >= target
+	return hs.accountAdmits(h, p, target, machine) && machine
 }
 
 // raisedSize is the size a runner of p raised to targetMB on h is created at:

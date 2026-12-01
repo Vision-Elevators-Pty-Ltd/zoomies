@@ -14807,15 +14807,27 @@ components:
     # --- hosts ------------------------------------------------------------
     AccountMemory:
       type: object
-      description: >-
-        The lowest memory.high or memory.max above the shared runner subtree and
-        memory.current at that cgroup. The throttle threshold matters as well as
-        the kill threshold. Absent when unmeasured or from an older agent.
-      required: [cgroup, limit_mb, current_mb]
+      description: Every finite runner cgroup and its ancestors, with cache, pressure and event observations. Missing or invalid optional telemetry never interrupts liveness.
+      required: [cgroup, observed_at, limit_mb, current_mb, anon_mb, shmem_mb, file_mb, file_dirty_mb, file_writeback_mb, active_file_mb, inactive_file_mb, slab_reclaimable_mb, slab_unreclaimable_mb, events_high, events_max, events_oom_kill, pressure_full_avg10, pressure_full_avg60]
       properties:
-        cgroup: { type: string, description: Absolute cgroup path on this machine. }
-        limit_mb: { type: integer, format: int64, minimum: 0, description: "Effective ceiling in MiB, rounded down." }
-        current_mb: { type: integer, format: int64, minimum: 0, description: "Whole limiting cgroup usage in MiB, rounded up. May exceed the limit during reclaim." }
+        cgroup: { type: string }
+        observed_at: { type: string, format: date-time, description: Agent observation time before kernel reads. }
+        limit_mb: { type: integer, minimum: 0, format: int64 }
+        current_mb: { type: integer, minimum: 0, format: int64 }
+        anon_mb: { type: integer, minimum: 0, format: int64 }
+        shmem_mb: { type: integer, minimum: 0, format: int64 }
+        file_mb: { type: integer, minimum: 0, format: int64 }
+        file_dirty_mb: { type: integer, minimum: 0, format: int64 }
+        file_writeback_mb: { type: integer, minimum: 0, format: int64 }
+        active_file_mb: { type: integer, minimum: 0, format: int64 }
+        inactive_file_mb: { type: integer, minimum: 0, format: int64 }
+        slab_reclaimable_mb: { type: integer, minimum: 0, format: int64 }
+        slab_unreclaimable_mb: { type: integer, minimum: 0, format: int64 }
+        events_high: { type: integer, minimum: 0, format: int64 }
+        events_max: { type: integer, minimum: 0, format: int64 }
+        events_oom_kill: { type: integer, minimum: 0, format: int64 }
+        pressure_full_avg10: { type: number, minimum: 0, maximum: 100 }
+        pressure_full_avg60: { type: number, minimum: 0, maximum: 100 }
         ancestors:
           type: array
           maxItems: 128

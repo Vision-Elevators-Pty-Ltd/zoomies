@@ -726,6 +726,7 @@ the validator says so with `limits.loopback`.
 | `scheduler.memory_booking` | `ZOOMIES_MEMORY_BOOKING` | at once | Memory booking: What a runner is booked for where memory is overcommitted. History books it at what its job is known to use (the ninetieth percentile of the job's recent peaks plus the booking headroom, or before its job is known the larger of its pool's figure and the heaviest job waiting), never above its size, and at its size where fewer than five runs are known. Typed books every runner at its size. See [the reconciliation invariants](architecture.md#reconciliation-invariants). |
 | `scheduler.working_set_history` | `ZOOMIES_WORKING_SET_HISTORY` | at once | Job history from working set, `off` (default) or `on`. Off, booking, history raise and profiles read every run at its usage peak (`peak_memory_mb`), exactly as 1.4.1-vision.9 did; each job's working-set peak (its memory less reclaimable page cache, `peak_working_set_mb`) is recorded and not read. On, a job with five measured runs is read from those runs at their working set, job by job. A run is measured only where its peak is trusted and carries the agent's final verdict on its coverage (its end was seen, or a remove task took it off the host), and its job is identified by the run's workflow file (from the run lookup) with no other job of the run sharing its name; a job whose runs name two workflow files never switches. In a switched job every run that is not measured keeps its usage peak (untrusted, provisional, from an older agent, or unidentified), and only a record older than every measured run and proven to be of the same workflow file, with a name of its own in its run, is dropped; an older run whose workflow file is unknown keeps its usage peak. Distrust reaches a run however late it arrives. 1.4.1-vision.11 marked every working-set peak recorded before it untrusted. Leave it off until the operator has reviewed the history recorded since. See [the reconciliation invariants](architecture.md#reconciliation-invariants). |
 | `scheduler.working_set_sampling` | `ZOOMIES_WORKING_SET_SAMPLING` | at once | Working-set sampling, `on` (default) or `off`. On, every agent reads each running runner's working set every 10 seconds between its 30-second stats samples, with the one-shot reading the memory valve uses, so a short spike reaches the job's recorded working-set peak. Off stops those readings on every agent at its next heartbeat. The readings run in a loop of their own, each call bounded to 3 seconds and each round to 8, never holding the agent's lock over a call, so a slow daemon costs a skipped round and never a heartbeat, a valve decision or a create. |
+| `scheduler.account_memory` | `ZOOMIES_ACCOUNT_MEMORY` | at once | Default `off`. Store telemetry only, evaluate without changing placement in `shadow`, or also refuse starts in `enforce`. Switch off live to restore machine-only admission. |
 | `scheduler.memory_admission` | `ZOOMIES_MEMORY_ADMISSION` | at once | Memory admission, `booked` (default) or `measured`: what decides whether a host has memory for one more runner where memory is overcommitted (`scheduler.memory_overcommit_percent` above 100, on a host with a fresh sample). Booked admits a start where the booking ceiling has room for what it books and the measured free memory, less the reserve and the starts the host's sample cannot contain yet, covers its start charge. Measured admits it there too, and also where the booking is full but the measured free memory, less the reserve, the pending starts, its start charge and the growth guard, is still not negative. The growth guard is what every runner on the machine, the start included, may still grow by from what it uses now to what its job typically peaks at (the ninetieth percentile of the job's recent peaks; before GitHub hands it a job, the median of its pool's), plus the most any one of them may grow past that to its limit. It is every job reaching its usual peak at once and one of them going all the way, so it holds back far more than a machine's runners have ever used together: replayed against 6 November 2026 it admits none of the 227 starts the booking refused on ci-nl-01 and ci-nl-02, and against 4 November it refuses the bursts of starts that preceded each of that day's out-of-memory kills. Measured admission therefore never starts fewer runners than booked and only starts more where a machine's runners are booked far above what they typically use, such as idle runners booked for the heaviest job waiting on a large host. Booked is the default because of that: measured stays an operator's choice until its guard has run in production. In both modes a start the host's sample cannot contain yet is charged against the measurement what it was charged when it was placed (its whole size where the controller has no record, as after a restart), and a runner reduced below its pool's size is admitted at its own size. A runner's memory limit, the start charge, the reserve, the pressure holds and the CPU holds are the same either way; nothing changes at 100% overcommit. The Hosts API's `memory_booking` says which mode placed the host (`admission`) and the guard (`growth_reserve_mb`, `expected_growth_mb`, `limit_growth_mb`). See [the reconciliation invariants](architecture.md#reconciliation-invariants). |
 | `scheduler.memory_booking_headroom_percent` | `ZOOMIES_MEMORY_BOOKING_HEADROOM_PERCENT` | at once | Memory booking headroom: How much more than the ninetieth percentile of a job's recent peaks a runner is booked for under history booking, in percent (0-100). |
 | `scheduler.machine_label` | `ZOOMIES_MACHINE_LABEL` | at once | Machine label: The host label whose value names the machine an agent runs on. Agents with the same value share one memory ceiling and one measured free memory, because each reports the whole machine. Empty treats every host as a machine of its own. |
@@ -2771,49 +2772,73 @@ rejects changes made after review. Merge the proposal, then press **Recheck**.
 See [Agent guidance](kennel-club.md#agent-guidance) for the repair limits.
 
 
-### Runner account memory ceilings
 
-A machine can have free memory while one runner account is being throttled by
-its own cgroup. Agents measure the lowest finite `memory.high` or `memory.max`
-on the path from the shared runner subtree to the cgroup root, and report that
-limit with `memory.current` from the cgroup imposing it, plus finite ancestor
-limits and their usage, in
-`usage.account_memory`, keyed by backend. `memory.high` takes precedence wherever it is lower:
-reclaim at that threshold can stall every runner in the account without an
-out-of-memory kill.
+## Runner account memory
 
-Admission keeps the host's memory reserve inside that ceiling, then charges
-starts the same way as the machine's measured check. Starts not yet contained
-in the account sample retain their recorded start charge (or their whole size
-when a controller keeping records has no record). The growth guard uses the
-same job and pool history as measured machine admission: every runner reaching
-its expected peak, plus one reaching its limit. It applies to the account in
-both admission modes, without the machine ledger's booked-rule exception or
-memory overcommit. This prevents a new sample showing a job's small initial
-usage from releasing all protection while it is still growing. Account usage
-includes other processes and page cache in the limiting cgroup.
+`scheduler.account_memory` is a live enum in Settings and `PATCH /api/v1/settings`.
+The default is **off**. It is independent of machine memory booking, admission,
+reserve and start charge. The generated settings schema supplies the UI editor.
 
-Each backend is measured separately, so a process runner does not inherit a
-container daemon's account limit. The pool's existing placement reason names
-the account cgroup, its usage and limit, and the charge and guard that cannot fit. An old job blocked by its
-account does not reserve the whole machine against younger work on another
-agent. Agents reporting the same limiting cgroup and machine label share its
-pending and new charges; different accounts keep separate ceilings. Finite
-shared ancestors are checked as well, so two accounts below their own lower
-limits cannot jointly overfill `user.slice`.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `scheduler.account_memory` | `off` | `off` stores and shows telemetry only; `shadow` evaluates account admission without changing any placement; `enforce` also refuses starts that fail the account rule. |
 
-Discovery supports local rootless Docker and Podman using the systemd cgroup
-driver and their standard `/run/user/<uid>/` sockets, and the process backend's
-inherited cgroup. Container runners are measured from their user manager's
-shared subtree, rather than the agent's separate service cgroup. Remote or
-rootful daemons, custom sockets, cgroupfs layouts and hidden cgroup ancestors
-are not attributed an account limit.
-Narrower custom slices below the shared user manager are not discovered. A
-host with no report retains the previous machine admission behaviour; a known
-limit with a stale sample waits for a fresh heartbeat. There is no new setting
-or manually entered memory figure.
+Agents report every finite cgroup on the runner subtree's path: the minimum of
+finite `memory.high` and `memory.max`, `memory.current`, anonymous memory,
+shared memory, file memory (active, inactive, dirty and writeback), reclaimable and unreclaimable
+slab, the `memory.events` high/max/oom_kill counters, and `memory.pressure` full
+avg10/avg60. Each reading has its own `observed_at`, taken before the reads.
+Optional account fields are validated individually. A missing, null, mistyped
+or invalid field drops that backend's account report, never the heartbeat or
+liveness. Explicit kernel zero remains zero. Account-only frames do not refresh
+machine usage. Telemetry is stored in existing host-usage JSON, with no migration.
 
-Either upgrade order is compatible: older controllers ignore the optional
-heartbeat field, and newer controllers accept its absence from older agents.
-Upgrade agents first to collect the measurements before enabling the controller
-check. Protection starts only once both sides understand the measurement.
+Budget is each cgroup's limit less its own margin: 1% rounded up, capped at
+256 MiB, independent of the machine's operating-system reserve. Non-reclaimable
+usage is current less reclaimable file cache (file minus shmem, dirty and
+writeback) and reclaimable slab, with
+an anonymous + shmem + unreclaimable slab floor. Kernel reads are sequential;
+this floor deliberately errs towards more usage when they disagree.
+
+Existing runners add their expected peak less what they already show in a
+compatible working-set sample. Expected peaks come from the same job/pool
+history used for booking: job p90 after association, pool median before it,
+whole size when fewer than five runs exist. An unbounded grant with no
+positive size or history is a would-refuse assessment, never a zero-cost start. A candidate uses the larger of the pool median and every known waiting job's
+p90, raised to the history-sizing requirement when supplied,
+never above its size. There is no extra one-runner tail. A runner without a
+working-set timestamp, created or started after the aggregate, still starting,
+or sampled after the aggregate keeps its full expected debit. Total credits
+cannot exceed aggregate non-reclaimable usage. Lagging/split reports therefore
+retain charges instead of releasing them on newer runner usage.
+
+Shadow leaves the machine ledger, scoring, bookings, oldest-first holds and
+all placement paths unchanged. Every would-refuse assessment emits an Info
+log `account memory would refuse` with mode, host, account, pool, limit,
+non-reclaimable use, margin, pending charges, candidate charge, freshness and
+`machine_admitted`. The Prometheus counter
+`zoomies_account_memory_would_refuse_total{host,mode}` counts these
+assessments, including repeated attempts and machine-rejected candidates; it
+is not a count of unique jobs. In enforce, a pool's reason names the cgroup
+and its budget. Known cgroup limits also apply with unknown machine memory,
+to reduced and raised sizes. An account shortage preserves the machine hold
+that oldest-first would have given the old job; it does not create a hold on
+a different agent solely to wait for an account.
+
+Discovery supports local rootless Docker/Podman with systemd cgroups and their
+standard `/run/user/<uid>/` sockets, plus inherited process cgroups. Rootful or
+remote daemons, custom sockets, hidden ancestors and narrower custom slices
+below the shared user manager remain unmeasured. Missing telemetry retains
+machine-only behaviour. A retained stale report in enforce waits for a fresh
+sample. Shared paths use the configured machine label and one budget; during
+mixed upgrades unreported peers' actual usage is included but their pending
+starts cannot be attributed. Kernel limits remain necessary: history is an
+estimate, and PSI/event counters are measurement evidence, not automatic stops.
+
+Both binary upgrade orders are compatible. Prefer agents first, inspect all
+accounts and shared ancestors in the host API, then install the controller
+with the default off. Review one complete machine in shadow before considering
+enforcement. Turn the account rule off immediately by setting
+`scheduler.account_memory` to `off` through Settings or the settings PATCH;
+no restart or machine-policy change is needed. Do not enable enforcement until
+coverage, pressure and shadow throughput have been reviewed.

@@ -10440,20 +10440,44 @@ export interface components {
             /** Format: date-time */
             at?: string;
         };
-        /** @description The lowest memory.high or memory.max above the shared runner subtree and memory.current at that cgroup. The throttle threshold matters as well as the kill threshold. Absent when unmeasured or from an older agent. */
+        /** @description Every finite runner cgroup and its ancestors, with cache, pressure and event observations. Missing or invalid optional telemetry never interrupts liveness. */
         AccountMemory: {
-            /** @description Absolute cgroup path on this machine. */
             cgroup: string;
             /**
-             * Format: int64
-             * @description Effective ceiling in MiB, rounded down.
+             * Format: date-time
+             * @description Agent observation time before kernel reads.
              */
+            observed_at: string;
+            /** Format: int64 */
             limit_mb: number;
-            /**
-             * Format: int64
-             * @description Whole limiting cgroup usage in MiB, rounded up. May exceed the limit during reclaim.
-             */
+            /** Format: int64 */
             current_mb: number;
+            /** Format: int64 */
+            anon_mb: number;
+            /** Format: int64 */
+            shmem_mb: number;
+            /** Format: int64 */
+            file_mb: number;
+            /** Format: int64 */
+            file_dirty_mb: number;
+            /** Format: int64 */
+            file_writeback_mb: number;
+            /** Format: int64 */
+            active_file_mb: number;
+            /** Format: int64 */
+            inactive_file_mb: number;
+            /** Format: int64 */
+            slab_reclaimable_mb: number;
+            /** Format: int64 */
+            slab_unreclaimable_mb: number;
+            /** Format: int64 */
+            events_high: number;
+            /** Format: int64 */
+            events_max: number;
+            /** Format: int64 */
+            events_oom_kill: number;
+            pressure_full_avg10: number;
+            pressure_full_avg60: number;
             /** @description Other finite ancestor ceilings and their own usage, listed directly without nested ancestors. Accounts can jointly reach one before either reaches its own lower limit. */
             ancestors?: components["schemas"]["AccountMemory"][];
         };

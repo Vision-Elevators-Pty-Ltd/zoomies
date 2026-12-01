@@ -607,6 +607,7 @@
           Free: host.free,
           'CPU usage (%)': host.usage?.cpu_percent,
           'Available memory (MB)': host.usage?.memory_available_mb,
+          'Account memory': JSON.stringify(host.usage?.account_memory),
           'CPU admission held': host.usage?.cpu_held,
           'I/O wait (%)': host.usage?.io_wait_percent,
           'Sample received at': host.usage?.sampled_at,
@@ -623,6 +624,7 @@
   <div class="health-content">
     {@render nextPanel()}
     {@render updatePanel()}
+    {@render accountMemoryPanel()}
     {#if pressureShown}{@render pressureCard()}{/if}
     {#if missing}
       <Panel title="No health report yet" description={missing.description}>
@@ -659,6 +661,7 @@
     <!-- First, so that a phone meets the action before a long list of findings. -->
     {@render nextPanel()}
     {@render updatePanel()}
+    {@render accountMemoryPanel()}
     {#if pressureShown}{@render pressureCard()}{/if}
     <Panel title="Latest host report" description={summary.hint}>
       <p>{reportOrigin(report)} · Checked <RelativeTime value={report.checked_at} /></p>
@@ -841,6 +844,39 @@
       {/if}
     {/if}
   </AnalysisCard>
+{/snippet}
+
+{#snippet accountMemoryPanel()}
+  {#if host?.usage?.account_memory && Object.keys(host.usage.account_memory).length > 0}
+    <Panel
+      title="Account memory"
+      description="Cgroup measurements are recorded even when account admission is off. Ask the instance operator for shadow decisions and metrics."
+    >
+      {#each Object.entries(host.usage.account_memory) as [backend, account] (backend)}
+        {#each [account, ...(account.ancestors ?? [])] as reading (reading.cgroup)}
+          <p><strong>{backend}</strong>: <code>{reading.cgroup}</code></p>
+          <dl class="facts">
+            <dt>Limit / current</dt>
+            <dd>{reading.limit_mb} / {reading.current_mb} MiB</dd>
+            <dt>Anonymous / shared</dt>
+            <dd>{reading.anon_mb} / {reading.shmem_mb} MiB</dd>
+            <dt>File (active / inactive)</dt>
+            <dd>{reading.file_mb} ({reading.active_file_mb} / {reading.inactive_file_mb}) MiB</dd>
+            <dt>File (dirty / writeback)</dt>
+            <dd>{reading.file_dirty_mb} / {reading.file_writeback_mb} MiB</dd>
+            <dt>Slab (reclaimable / unreclaimable)</dt>
+            <dd>{reading.slab_reclaimable_mb} / {reading.slab_unreclaimable_mb} MiB</dd>
+            <dt>Events (high / max / OOM kill)</dt>
+            <dd>{reading.events_high} / {reading.events_max} / {reading.events_oom_kill}</dd>
+            <dt>Full pressure (10s / 60s)</dt>
+            <dd>{reading.pressure_full_avg10}% / {reading.pressure_full_avg60}%</dd>
+            <dt>Observed</dt>
+            <dd><RelativeTime value={reading.observed_at} plain /></dd>
+          </dl>
+        {/each}
+      {/each}
+    </Panel>
+  {/if}
 {/snippet}
 
 {#snippet updatePanel()}

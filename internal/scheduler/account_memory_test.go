@@ -1,6 +1,8 @@
 package scheduler
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,363 +13,289 @@ import (
 
 func accountHost(id string, limit, current int64) *store.Host {
 	h := nlAgent(id, "ci-nl-03", 58*gb)
-	h.Usage.AccountMemory = map[store.BackendKind]*store.AccountMemory{store.BackendDocker: {Cgroup: "/user.slice/user-1002.slice", LimitMB: limit, CurrentMB: current}}
+	h.Usage.AccountMemory = map[store.BackendKind]*store.AccountMemory{store.BackendDocker: {Cgroup: "/user.slice/user-1002.slice", LimitMB: limit, CurrentMB: current, ObservedAt: now}}
 	return h
 }
 
-func TestAccountAdmissionKeepsTheReserveAndCannotUseMachineOvercommit(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		limit, current int64
-		stale          bool
-		want           int
-	}{
-		{"exactly enough", 20 * gb, 6 * gb, false, 1},
-		{"one MiB short", 20 * gb, 6*gb + 1, false, 0},
-		{"at high", 20 * gb, 20 * gb, false, 0},
-		{"already above high", 20 * gb, 21 * gb, false, 0},
-		{"zero high", 0, 0, false, 0},
-		{"stale is not idle", 42 * gb, 0, true, 0},
-	} {
-		for _, measured := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/measured=%v", tc.name, measured), func(t *testing.T) {
-				p := limited("trusted", 1, 8*gb)
-				h := accountHost("trusted", tc.limit, tc.current)
-				if tc.stale {
-					h.Usage.SampledAt = now.Add(-store.HostUsageMaxAge)
-				}
-				hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, ledger{overcommitPercent: 175, cpuOvercommitPercent: 200, startChargePercent: 75, admitByMeasure: measured})
-				if got := len(hs.place(p, 1)); got != tc.want {
-					t.Fatalf("starts = %d, want %d", got, tc.want)
-				}
-				if tc.want == 0 && !strings.Contains(hs.why(p).what, "account") {
-					t.Fatalf("operator reason omits account: %s", hs.why(p).what)
-				}
-			})
-		}
-	}
+func accountLedger(mode string) ledger {
+	return ledger{accountMode: mode, overcommitPercent: 175, cpuOvercommitPercent: 200, startChargePercent: 100, machineLabel: "host"}
 }
 
-func TestAccountPendingChargesUseTheAccountTimestampAndRecordedStartCharge(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		state            store.RunnerState
-		created, started time.Duration
-		charges          map[string]Reservation
-		wantPending      int64
-	}{
-		{"provisioning before sample", store.RunnerProvisioning, -time.Minute, -time.Minute, nil, 12 * gb},
-		{"registering before sample", store.RunnerRegistering, -time.Minute, -time.Minute, nil, 12 * gb},
-		{"created since sample", store.RunnerBusy, time.Second, -time.Minute, nil, 12 * gb},
-		{"started since sample", store.RunnerBusy, -time.Minute, time.Second, nil, 12 * gb},
-		{"already sampled", store.RunnerBusy, -time.Minute, -time.Minute, nil, 0},
-		{"recorded history charge", store.RunnerRegistering, -time.Minute, -time.Minute, map[string]Reservation{"r": {MemoryMB: 14 * gb}}, 14 * gb},
-		{"missing record charges whole", store.RunnerRegistering, -time.Minute, -time.Minute, map[string]Reservation{}, 16 * gb},
-		{"record cannot lower current percentage", store.RunnerRegistering, -time.Minute, -time.Minute, map[string]Reservation{"r": {MemoryMB: 8 * gb}}, 12 * gb},
-		{"removed is not charged", store.RunnerRemoved, -time.Minute, time.Second, nil, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := limited("trusted", 1, 16*gb)
-			h := accountHost("trusted", 42*gb, 2*gb)
-			// This sibling's older machine sample must not make an already sampled
-			// account runner pending a second time.
-			sibling := nlAgent("pr", "ci-nl-03", 57*gb)
-			sibling.Usage.SampledAt = now.Add(-30 * time.Second)
-			r := busyOn("r", p, h)
-			r.State = tc.state
-			r.CreatedAt = now.Add(tc.created)
-			started := now.Add(tc.started)
-			r.ContainerStartedAt = &started
-			hs := newHostSetFrom([]*store.Host{h, sibling}, []*store.Pool{p}, map[string][]*store.Runner{p.ID: {r}}, now,
-				ledger{overcommitPercent: 175, startChargePercent: 75, machineLabel: "host", startCharges: tc.charges})
-			want := 42*gb - 2*gb - h.MemoryReserve() - tc.wantPending
-			if got := hs.accounts[h.ID][p.Backend][0].remaining; got != want {
-				t.Fatalf("account headroom = %d, want %d", got, want)
-			}
-		})
-	}
-}
-
-func TestSharedLimitingCgroupsSharePendingAndNewStartsOnlyOnTheirOwnMachine(t *testing.T) {
-	for _, tc := range []struct {
-		name, path, machine string
-		want                int
-	}{
-		{"shared ancestor", "/user.slice", "ci-nl-03", 1},
-		{"different accounts", "/user.slice/user-1003.slice", "ci-nl-03", 2},
-		{"different machines", "/user.slice", "ci-nl-04", 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := limited("trusted", 1, 16*gb)
-			a, b := accountHost("a", 32*gb, 0), accountHost("b", 32*gb, 0)
-			a.Usage.AccountMemory[store.BackendDocker].Cgroup = "/user.slice"
-			b.Usage.AccountMemory[store.BackendDocker].Cgroup = tc.path
-			b.Labels["host"] = tc.machine
-			a.Capacity, b.Capacity = 1, 1
-			hs := newHostSetFrom([]*store.Host{a, b}, []*store.Pool{p}, nil, now, ledger{overcommitPercent: 175, startChargePercent: 75, machineLabel: "host"})
-			if got := len(hs.place(p, 2)); got != tc.want {
-				t.Fatalf("starts = %d, want %d", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestNoAccountLimitRetainsTheExistingMachineAdmission(t *testing.T) {
-	for _, percent := range []int{100, 175} {
-		for _, charge := range []int{75, 100} {
-			for _, measured := range []bool{false, true} {
-				t.Run(fmt.Sprintf("overcommit=%d/charge=%d/measured=%v", percent, charge, measured), func(t *testing.T) {
-					p := limited("trusted", 1, 8*gb)
-					h := nlAgent("trusted", "", 58*gb)
-					hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, ledger{overcommitPercent: percent, startChargePercent: charge, admitByMeasure: measured})
-					if hs.accounts != nil {
-						t.Fatal("old agent acquired an account constraint")
-					}
-					for i := 0; i < 10; i++ {
-						before := hs.machineMemoryLeftAt(h, p, 8*gb)
-						if got := hs.memoryLeftAt(h, p, 8*gb); got != before {
-							t.Fatalf("headroom = %d, previous rule %d", got, before)
-						}
-						if len(hs.place(p, 1)) == 0 {
-							break
-						}
-					}
-				})
-			}
-		}
-	}
-}
-
-// The 1 Dec burst: one 60 GiB machine, three independent agent accounts, and
-// five trusted jobs started one minute apart while their use was still rising.
-// They later peaked at 16.0 + 13.7 + 10.5 + 6.4 + 3.8 GiB. The history booking
-// is about 75 GiB and fits the 175% machine ledger. Refresh the account sample
-// every minute and mark each runner busy, so an obsolete "still starting"
-// flag cannot make the replay pass accidentally.
-func TestTheCiNl03BurstCannotStartAllFiveJobsInOneAccount(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		account bool
-		want    int
-	}{
-		{"old agent reproduces five starts", false, 5},
-		{"42 GiB account stops the burst", true, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			typed := []int64{32 * gb, 24 * gb, 24 * gb, 16 * gb, 8 * gb}
-			historyPeaks := []int64{19660, 16 * gb, 13107, 8 * gb, 4 * gb}
-			eventualPeaks := []int64{16384, 14029, 10752, 6554, 3891}
-			var pools []*store.Pool
-			in := &BookingInputs{PoolRuns: map[string][]store.JobPeak{}, RunnerJobs: map[string]store.JobUsageKey{}}
-			history := map[store.JobUsageKey][]store.JobPeak{}
-			for i, mb := range typed {
-				p := limited(fmt.Sprintf("trusted-%d", i), 2, mb)
-				p.HostSelector = store.StringMap{"account": "trusted"}
-				pools = append(pools, p)
-				in.PoolRuns[p.ID] = peaksOf(5, historyPeaks[i])
-				history[key("job", p)] = peaksOf(5, historyPeaks[i])
-			}
-			trusted := accountHost("ci-nl-03-trusted", 42*gb, 0)
-			trusted.Capacity = 8
-			trusted.Labels["account"] = "trusted"
-			pr, emu := nlAgent("ci-nl-03-pr", "ci-nl-03", 58*gb), nlAgent("ci-nl-03-emu", "ci-nl-03", 58*gb)
-			pr.Capacity, emu.Capacity = 6, 2
-			if !tc.account {
-				trusted.Usage.AccountMemory = nil
-			}
-			byPool := map[string][]*store.Runner{}
-			charges := map[string]Reservation{}
-			b := newBooker(BookingHistory, 25, in, history, pools, nil)
-			var started int
-			var booked, peak int64
-			for i, p := range pools {
-				at := now.Add(time.Duration(i) * time.Minute)
-				// 512 MiB per running job at this point, still well below its peak.
-				current := int64(started) * 512
-				for _, h := range []*store.Host{trusted, pr, emu} {
-					h.Usage.SampledAt = at
-					h.LastHeartbeat = at
-					free := 60*gb - current
-					h.Usage.MemoryAvailableMB = &free
-				}
-				if tc.account {
-					trusted.Usage.AccountMemory[store.BackendDocker].CurrentMB = current
-				}
-				hs := newHostSetFrom([]*store.Host{trusted, pr, emu}, pools, byPool, at, ledger{
-					overcommitPercent: 175, cpuOvercommitPercent: 200, startChargePercent: 75, book: b, machineLabel: "host", startCharges: charges})
-				pl := hs.placeAvoiding(p, 1, nil)
-				if len(pl) == 0 {
-					continue
-				}
-				started++
-				booked += b.start(p, typed[i], nil)
-				peak += eventualPeaks[i]
-				r := busyOn(fmt.Sprintf("r%d", i), p, trusted)
-				r.CreatedAt = at
-				r.ContainerStartedAt = &at
-				r.MemoryBytes = 512 << 20
-				byPool[p.ID] = append(byPool[p.ID], r)
-				in.RunnerJobs[r.ID] = key("job", p)
-				charges[r.ID] = pl[0].charge
-			}
-			t.Logf("%d starts, %d MiB booked, eventual peaks %d MiB", started, booked, peak)
-			if started != tc.want {
-				t.Fatalf("starts = %d, want %d", started, tc.want)
-			}
-			if !tc.account && (booked < 74*gb || booked > 76*gb || peak <= 42*gb) {
-				t.Fatal("fixture no longer reproduces the unsafe account burst")
-			}
-		})
-	}
-}
-
-func TestAnAccountBlockedOldJobDoesNotReserveOtherAgentsAgainstYoungerWork(t *testing.T) {
-	for _, tc := range []struct{ current, size int64 }{{0, 40 * gb}, {35 * gb, 24 * gb}} {
-		t.Run(fmt.Sprintf("current=%d/size=%d", tc.current, tc.size), func(t *testing.T) {
-			big, small := limited("old", 2, tc.size), limited("young", 1, 8*gb)
-			big.HostSelector = store.StringMap{"account": "trusted"}
-			small.HostSelector = store.StringMap{"account": "pr"}
-			trusted, pr := accountHost("trusted", 42*gb, tc.current), accountHost("pr", 42*gb, 0)
-			trusted.Labels["account"], pr.Labels["account"] = "trusted", "pr"
-			pr.Usage.AccountMemory[store.BackendDocker].Cgroup = "/user.slice/user-1001.slice"
-			s := oldestFirstSnap([]*store.Pool{big, small}, nil, []*store.Job{queued("old", 10*time.Minute, "old"), queued("young", time.Minute, "young")}, []*store.Host{trusted, pr})
-			s.Policy.MemoryOvercommitPercent = 175
-			s.Policy.StartChargePercent = 75
-			s.Policy.MachineLabel = "host"
-			plan := Decide(s)
-			if c := createsFor(plan, big.ID); len(c) != 0 {
-				t.Fatalf("oversized old job started: %+v", c)
-			}
-			if c := createsFor(plan, small.ID); len(c) != 1 || c[0].HostID != pr.ID {
-				t.Fatalf("younger job blocked: %+v, holds %+v", c, plan.Holds)
-			}
-			for _, h := range plan.Holds {
-				if h.PoolID == big.ID {
-					t.Fatalf("account-blocked old job still holds machine room: %+v", h)
-				}
-			}
-			if reason := poolPlan(t, plan, big.ID).Reason; !strings.Contains(reason, "account") {
-				t.Fatalf("reason omits account: %s", reason)
-			}
-		})
-	}
-}
-
-func TestAccountAdmissionUsesTheMachineChecksHistoryAndStartChargeFloor(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		history bool
-		need    int64
-		want    int
-	}{
-		{"unknown jobs retain whole expected sizes", false, 0, 1},
-		{"pool history permits two charges and one growth to limit", true, 0, 2},
-		{"history need floors the charge", true, 16 * gb, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := limited("trusted", 1, 16*gb)
-			h := accountHost("trusted", 36*gb, 0)
-			var b *booker
-			if tc.history {
-				b = newBooker(BookingHistory, 25, &BookingInputs{PoolRuns: map[string][]store.JobPeak{p.ID: peaksOf(5, 4*gb)}}, nil, []*store.Pool{p}, nil)
-			}
-			hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, ledger{overcommitPercent: 175, startChargePercent: 75, book: b})
-			if tc.need > 0 {
-				hs.need = &Requirement{MemoryMB: tc.need}
-			}
-			if got := len(hs.place(p, 3)); got != tc.want {
-				t.Fatalf("starts = %d, want %d", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestReducedAndRaisedSizesCannotBypassAccountAdmission(t *testing.T) {
-	p := limited("trusted", 1, 16*gb)
-	p.Resources.MinMemoryMB = 8 * gb
-	h := accountHost("trusted", 18*gb, 0)
-	hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, ledger{overcommitPercent: 175, startChargePercent: 75})
-	placements := hs.placeAvoiding(p, 1, nil)
-	if len(placements) != 1 || placements[0].size == nil || placements[0].size.MemoryMB != 12*gb {
-		t.Fatalf("reduced placement = %+v, want 12 GiB", placements)
-	}
-	// Asking again at the size the history raise would create must read the
-	// account bound as well as the machine's booking and measurement.
-	hs = newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, ledger{overcommitPercent: 175, startChargePercent: 75})
-	if hs.memoryLeftAt(h, p, 16*gb) >= 16*gb {
-		t.Fatal("raised size passed account bound")
-	}
-}
-
-func TestEachBackendUsesItsOwnAccountButSharedCgroupsHaveOneBudget(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		process *store.AccountMemory
-		want    bool
-	}{
-		{"process backend unmeasured", nil, true},
-		{"different process cgroup", &store.AccountMemory{Cgroup: "/system.slice/agent.service", LimitMB: 32 * gb}, true},
-		{"same limiting ancestor", &store.AccountMemory{Cgroup: "/user.slice/user-1002.slice", LimitMB: 32 * gb}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			docker, process := limited("container", 1, 16*gb), limited("process", 1, 16*gb)
-			process.Backend = store.BackendProcess
-			h := accountHost("a", 32*gb, 0)
-			h.Backends = append(h.Backends, "process")
-			if tc.process != nil {
-				h.Usage.AccountMemory[store.BackendProcess] = tc.process
-			}
-			hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{docker, process}, nil, now, ledger{overcommitPercent: 175, startChargePercent: 75})
-			if len(hs.place(docker, 1)) != 1 {
-				t.Fatal("first container should fit")
-			}
-			if got := len(hs.place(process, 1)) == 1; got != tc.want {
-				t.Fatalf("process start = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestSeparateAccountsCannotJointlyExhaustAHigherSharedAncestor(t *testing.T) {
-	for _, reportParent := range []bool{false, true} {
-		t.Run(fmt.Sprintf("ancestor=%v", reportParent), func(t *testing.T) {
-			p := limited("trusted", 1, 24*gb)
-			a, b := accountHost("a", 42*gb, 0), accountHost("b", 42*gb, 0)
-			b.Usage.AccountMemory[store.BackendDocker].Cgroup = "/user.slice/user-1003.slice"
-			a.Capacity, b.Capacity = 1, 1
-			if reportParent {
-				for _, h := range []*store.Host{a, b} {
-					h.Usage.AccountMemory[store.BackendDocker].Ancestors = []store.AccountMemory{{Cgroup: "/user.slice", LimitMB: 48 * gb}}
-				}
-			}
-			hs := newHostSetFrom([]*store.Host{a, b}, []*store.Pool{p}, nil, now, ledger{overcommitPercent: 175, startChargePercent: 75, machineLabel: "host"})
-			want := 2
-			if reportParent {
-				want = 1
-			}
-			if got := len(hs.place(p, 2)); got != want {
-				t.Fatalf("starts = %d, want %d", got, want)
-			}
-			if reportParent && !strings.Contains(hs.why(p).what, "/user.slice") {
-				t.Fatalf("reason omits limiting ancestor: %s", hs.why(p).what)
-			}
-		})
-	}
-}
-
-func TestAccountPlacementReasonsStayTheSameWhenSeveralLimitsAreFull(t *testing.T) {
+func TestAccountBudgetIsIndependentOfMachineReserveAndExcludesCache(t *testing.T) {
 	p := limited("trusted", 1, 8*gb)
-	h := accountHost("trusted", 42*gb, 42*gb)
-	h.Usage.AccountMemory[store.BackendDocker].Ancestors = []store.AccountMemory{{Cgroup: "/user.slice", LimitMB: 48 * gb, CurrentMB: 48 * gb}}
-	var first string
-	for i := 0; i < 30; i++ {
-		hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, ledger{overcommitPercent: 175, startChargePercent: 75, machineLabel: "host"})
-		got := hs.why(p).what
-		if first == "" {
-			first = got
+	for _, tc := range []struct {
+		name                              string
+		limit, current, file, shmem, slab int64
+		stale                             bool
+		want                              int
+	}{
+		{"enough with its own margin", 20 * gb, 11 * gb, 0, 0, 0, false, 1},
+		{"one MiB short", 20 * gb, 20*gb - accountMargin(20*gb) - 8*gb + 1, 0, 0, 0, false, 0},
+		{"cached parent", 48 * gb, 46 * gb, 30 * gb, 0, 2 * gb, false, 1},
+		{"shared memory is not cache", 20 * gb, 20 * gb, 12 * gb, 12 * gb, 0, false, 0},
+		{"explicit zero limit", 0, 0, 0, 0, 0, false, 0},
+		{"stale", 42 * gb, 0, 0, 0, 0, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := accountHost("a", tc.limit, tc.current)
+			m := h.Usage.AccountMemory[p.Backend]
+			m.FileMB, m.ShmemMB, m.SlabReclaimableMB = tc.file, tc.shmem, tc.slab
+			if tc.stale {
+				m.ObservedAt = now.Add(-store.HostUsageMaxAge)
+			}
+			hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, accountLedger("enforce"))
+			if got := len(hs.place(p, 1)); got != tc.want {
+				t.Fatalf("starts %d, want %d", got, tc.want)
+			}
+			if tc.want == 0 && !strings.Contains(hs.shortOfMemory(h, p), "account") {
+				t.Fatal("reason omits account")
+			}
+		})
+	}
+}
+
+func TestLaggingAccountSamplesNeverCreditNewerRunnerUsage(t *testing.T) {
+	p := limited("trusted", 1, 24*gb)
+	for _, tc := range []struct {
+		name                    string
+		aggregate, working      int64
+		stats, created, started time.Duration
+		state                   store.RunnerState
+		wantPending             int64
+	}{
+		{"split frame", 1 * gb, 20 * gb, time.Second, -time.Minute, -time.Minute, store.RunnerBusy, 24 * gb},
+		{"coherent sample", 20 * gb, 20 * gb, 0, -time.Minute, -time.Minute, store.RunnerBusy, 4 * gb},
+		{"created after aggregate", 1 * gb, 20 * gb, time.Second, time.Second, time.Second, store.RunnerBusy, 24 * gb},
+		{"stale runner sample", 20 * gb, 20 * gb, -2 * time.Minute, -3 * time.Minute, -3 * time.Minute, store.RunnerBusy, 24 * gb},
+		{"still registering", 1 * gb, 1 * gb, 0, -time.Minute, -time.Minute, store.RunnerRegistering, 24 * gb},
+		{"credit cannot exceed aggregate", 1 * gb, 20 * gb, 0, -time.Minute, -time.Minute, store.RunnerBusy, 23 * gb},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := accountHost("a", 42*gb, tc.aggregate)
+			r := busyOn("r", p, h)
+			r.CreatedAt = now.Add(tc.created)
+			start := now.Add(tc.started)
+			r.ContainerStartedAt = &start
+			r.State = tc.state
+			r.MemoryBytes = tc.working << 20
+			r.ResourceSample = []byte(fmt.Sprintf(`{"sampled_at":%q,"working_set_bytes":%d}`, now.Add(tc.stats).Format(time.RFC3339Nano), r.MemoryBytes))
+			hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, map[string][]*store.Runner{p.ID: {r}}, now, accountLedger("enforce"))
+			b := hs.accounts[h.ID][p.Backend][0]
+			if b.pending != tc.wantPending {
+				t.Fatalf("pending %d, want %d", b.pending, tc.wantPending)
+			}
+			if len(hs.place(p, 1)) != 0 {
+				t.Fatal("24 GiB candidate admitted over the account")
+			}
+		})
+	}
+}
+
+func TestAccountExpectedPeaksAdmitSeveralIncidentStartsAcrossPasses(t *testing.T) {
+	// Recorded incident order, five starts in four minutes. Grants remain 24 GiB;
+	// history peaks total 50.4 GB, so admit several, but never all five together.
+	peaks := []int64{16000, 13700, 10500, 6400, 3800}
+	h := accountHost("a", 42*gb, 0)
+	var runners = map[string][]*store.Runner{}
+	var pools []*store.Pool
+	var admitted int
+	var sum int64
+	for i, peak := range peaks {
+		passNow := now.Add(time.Duration(i) * time.Minute)
+		h.LastHeartbeat = passNow
+		h.Usage.SampledAt = passNow
+		h.Usage.AccountMemory[store.BackendDocker].ObservedAt = passNow
+		for _, rows := range runners {
+			for _, r := range rows {
+				r.ResourceSample = []byte(fmt.Sprintf(`{"sampled_at":%q,"working_set_bytes":%d}`, passNow.Format(time.RFC3339Nano), r.MemoryBytes))
+			}
 		}
-		if got != first {
-			t.Fatalf("same snapshot changed reason from %q to %q", first, got)
+		p := limited(fmt.Sprintf("p%d", i), 1, 24*gb)
+		pools = append(pools, p)
+		b := newBooker(BookingHistory, 0, &BookingInputs{PoolRuns: map[string][]store.JobPeak{p.ID: peaksOf(5, peak)}}, nil, []*store.Pool{p}, nil)
+		// Model existing runners at their measured peaks with coherent samples.
+		for _, old := range pools[:len(pools)-1] {
+			b.typical[old.ID] = peaks[lenIndex(pools, old.ID)]
+		}
+		opts := accountLedger("enforce")
+		opts.accountBook = b
+		hs := newHostSetFrom([]*store.Host{h}, pools, runners, passNow, opts)
+		if len(hs.place(p, 1)) == 0 {
+			continue
+		}
+		admitted++
+		sum += peak
+		r := busyOn(fmt.Sprintf("r%d", i), p, h)
+		r.CreatedAt = now.Add(-time.Minute)
+		start := now.Add(-time.Minute)
+		r.ContainerStartedAt = &start
+		r.ResourceSample = []byte(fmt.Sprintf(`{"sampled_at":%q,"working_set_bytes":%d}`, now.Format(time.RFC3339Nano), peak<<20))
+		r.MemoryBytes = peak << 20
+		runners[p.ID] = append(runners[p.ID], r)
+		h.Usage.AccountMemory[p.Backend].CurrentMB = sum
+	}
+	if admitted <= 1 || admitted >= 5 || sum > 42*gb {
+		t.Fatalf("admitted %d, peaks %d MiB", admitted, sum)
+	}
+}
+func lenIndex(pools []*store.Pool, id string) int {
+	for i, p := range pools {
+		if p.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestAccountLimitsApplyWithUnknownMachineMemoryAndReducedSizes(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		for _, limit := range []int64{0, 10 * gb} {
+			p := limited("p", 1, 16*gb)
+			p.Resources.MinMemoryMB = 8 * gb
+			h := accountHost("a", limit, 0)
+			if unknown {
+				h.MemoryMB = 0
+				h.Usage.MemoryAvailableMB = nil
+			}
+			hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, accountLedger("enforce"))
+			got := hs.placeAvoiding(p, 1, nil)
+			if limit == 0 && len(got) != 0 {
+				t.Fatal("zero limit bypassed")
+			}
+			if limit > 0 && (len(got) != 1 || got[0].size == nil || got[0].size.MemoryMB > limit-accountMargin(limit)) {
+				t.Fatalf("reduced placement %+v", got)
+			}
+		}
+	}
+}
+
+func TestSharedAncestorsKeepOneBudgetAcrossSiblings(t *testing.T) {
+	p := limited("p", 1, 24*gb)
+	a, b := accountHost("a", 42*gb, 0), accountHost("b", 42*gb, 0)
+	a.Capacity, b.Capacity = 1, 1
+	b.Usage.AccountMemory[p.Backend].Cgroup = "/user.slice/user-1003.slice"
+	for _, h := range []*store.Host{a, b} {
+		h.Usage.AccountMemory[p.Backend].Ancestors = []store.AccountMemory{{Cgroup: "/user.slice", LimitMB: 48 * gb, ObservedAt: now}}
+	}
+	hs := newHostSetFrom([]*store.Host{a, b}, []*store.Pool{p}, nil, now, accountLedger("enforce"))
+	if len(hs.place(p, 2)) != 1 {
+		t.Fatal("shared parent was booked twice")
+	}
+}
+
+func TestAccountBlockedOldestKeepsTheOriginalMachineHold(t *testing.T) {
+	old, young := limited("old", 2, 40*gb), limited("young", 1, 8*gb)
+	old.HostSelector = store.StringMap{"account": "trusted"}
+	young.HostSelector = store.StringMap{"account": "pr"}
+	a, b := accountHost("trusted", 42*gb, 41*gb), accountHost("pr", 42*gb, 0)
+	a.Labels["account"], b.Labels["account"] = "trusted", "pr"
+	b.Usage.AccountMemory[store.BackendDocker].Cgroup = "/user.slice/user-1003.slice"
+	for _, h := range []*store.Host{a, b} {
+		v := int64(28 * gb)
+		h.Usage.MemoryAvailableMB = &v
+	}
+	s := oldestFirstSnap([]*store.Pool{old, young}, nil, []*store.Job{queued("old", 10*time.Minute, "old"), queued("young", time.Minute, "young")}, []*store.Host{a, b})
+	s.Policy.MemoryOvercommitPercent = 175
+	s.Policy.MachineLabel = "host"
+	baseline := Decide(s)
+	s.Policy.AccountMemory = "enforce"
+	plan := Decide(s)
+	left, _ := json.Marshal(baseline.Holds)
+	right, _ := json.Marshal(plan.Holds)
+	if !bytes.Equal(left, right) || len(createsFor(plan, young.ID)) != len(createsFor(baseline, young.ID)) {
+		t.Fatalf("hold changed: %s / %s", left, right)
+	}
+	// An independent machine must still run its own young job.
+	b.Labels["host"] = "another-machine"
+	if len(createsFor(Decide(s), young.ID)) != 1 {
+		t.Fatal("account shortage blocked another machine")
+	}
+}
+
+// Reuse the scheduler's oldest-first, history and sibling-machine fixtures.
+// The external origin replay also compiles this fixture matrix on adb085d8;
+// its canonical JSON is checked byte-for-byte (see certification evidence).
+func TestAccountOffAndShadowKeepPlacementBytes(t *testing.T) {
+	for _, oldest := range []bool{false, true} {
+		for _, admission := range []string{AdmissionBooked, AdmissionMeasured} {
+			for _, memory := range []int64{0, 28 * gb, 58 * gb} {
+				p, q := limited("p", 2, 24*gb), limited("q", 1, 8*gb)
+				a, b := accountHost("a", 0, 48*gb), accountHost("b", 0, 48*gb)
+				a.MemoryMB = memory
+				b.MemoryMB = memory
+				s := oldestFirstSnap([]*store.Pool{p, q}, nil, []*store.Job{queued("p", 10*time.Minute, "p"), queued("q", time.Minute, "q")}, []*store.Host{a, b})
+				s.Policy.OldestFirst = "off"
+				if oldest {
+					s.Policy.OldestFirst = "on"
+				}
+				s.Policy.MemoryOvercommitPercent = 175
+				s.Policy.MemoryAdmission = admission
+				s.Policy.MachineLabel = "host"
+				s.Booking = &BookingInputs{PoolRuns: map[string][]store.JobPeak{p.ID: peaksOf(8, 4*gb), q.ID: peaksOf(8, 2*gb)}}
+				s.Policy.MemoryBooking = BookingHistory
+				s.Policy.AccountMemory = "off"
+				off := Decide(s)
+				want, _ := json.Marshal(off)
+				if len(off.AccountChecks) != 0 {
+					t.Fatal("off evaluated the rule")
+				}
+				s.Policy.AccountMemory = "shadow"
+				shadow := Decide(s)
+				got, _ := json.Marshal(shadow)
+				if !bytes.Equal(want, got) {
+					t.Fatalf("shadow changed placement\n%s\n%s", want, got)
+				}
+				if len(shadow.AccountChecks) == 0 {
+					t.Fatal("shadow did not report a refusal")
+				}
+			}
+		}
+	}
+}
+
+func TestAccountChecksTheFinalHistorySizedGrantWithUnknownMachineMemory(t *testing.T) {
+	p := limited("p", 1, 0)
+	h := accountHost("a", 4*gb, 0)
+	h.MemoryMB = 0
+	h.Usage.MemoryAvailableMB = nil
+	for _, mode := range []string{"off", "shadow", "enforce"} {
+		hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, accountLedger(mode))
+		hs.need = &Requirement{MemoryMB: 8 * gb}
+		got := hs.placeAvoiding(p, 1, nil)
+		want := 1
+		if mode == "enforce" {
+			want = 0
+		}
+		if len(got) != want {
+			t.Fatalf("%s placed %+v", mode, got)
+		}
+	}
+}
+
+func TestAccountCandidateUsesWaitingJobPeaksInsteadOfTheirGrant(t *testing.T) {
+	p := limited("p", 1, 24*gb)
+	job := queued(p.ID, time.Minute, "known")
+	key := store.JobUsageKey{PoolID: p.ID, Repo: job.Repo, Workflow: job.Workflow, JobName: job.JobName}
+	b := newAccountBooker(&BookingInputs{PoolRuns: map[string][]store.JobPeak{p.ID: peaksOf(5, 4*gb)}}, map[store.JobUsageKey][]store.JobPeak{key: peaksOf(5, 12*gb)}, []*store.Pool{p}, map[string][]*store.Job{p.ID: {job}})
+	hs := newHostSetFrom([]*store.Host{accountHost("a", 42*gb, 0)}, []*store.Pool{p}, nil, now, ledger{accountMode: "enforce", accountBook: b, overcommitPercent: 175})
+	if got := hs.accountCharge(p, 24*gb); got != 12*gb {
+		t.Fatalf("candidate charge %d, want expected 12 GiB", got)
+	}
+}
+
+func TestKnownAccountNeverTreatsAnUnboundedUnknownSizeAsAFreeStart(t *testing.T) {
+	p := limited("p", 1, 0)
+	h := accountHost("a", 42*gb, 0)
+	h.MemoryMB = 0
+	h.Usage.MemoryAvailableMB = nil
+	for _, minimumCPU := range []float64{0, .5} {
+		p.Resources.MinCPUs = minimumCPU
+		hs := newHostSetFrom([]*store.Host{h}, []*store.Pool{p}, nil, now, accountLedger("enforce"))
+		if len(hs.place(p, 1)) != 0 {
+			t.Fatal("unknown grant bypassed known account budget")
+		}
+		if len(hs.accountChecks) == 0 || hs.accountChecks[0].ChargeKnown {
+			t.Fatal("unknown expected size was not diagnosed")
 		}
 	}
 }

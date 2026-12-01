@@ -1,22 +1,30 @@
 package scheduler
 
 import (
-	"github.com/eyupio/zoomies/internal/store"
+	"encoding/json"
 	"maps"
 	"slices"
+	"time"
+
+	"github.com/eyupio/zoomies/internal/store"
 )
 
-type accountBudget struct {
-	remaining, growthSum, growthMax int64
-	reading                         store.AccountMemory
+// AccountCheck is diagnostic only. Keeping it outside the placement JSON lets
+// shadow use the exact same ledger, scores, holds and actions as off.
+type AccountCheck struct {
+	Host                                                     string
+	Account                                                  string
+	Pool                                                     string
+	LimitMB, NonReclaimableMB, MarginMB, PendingMB, ChargeMB int64
+	MachineAdmitted                                          bool
+	ChargeKnown                                              bool
+	Fresh                                                    bool
 }
 
-func (hs *hostSet) accountCharge(typed int64) int64 {
-	var need int64
-	if hs.need != nil {
-		need = hs.need.MemoryMB
-	}
-	return startCharge(typed, need, hs.startChargePercent)
+type accountBudget struct {
+	remaining, used, pending, margin int64
+	reading                          store.AccountMemory
+	fresh                            bool
 }
 
 type accountMember struct {
@@ -25,20 +33,64 @@ type accountMember struct {
 	reading *store.AccountMemory
 }
 
-// seedAccounts keeps account measurements independent of the machine's. One
-// host may run container and process backends under different cgroups. Where
-// backends report the same limiting ancestor on the same machine, they share
-// the budget, including pending starts on every member of that group.
+func accountMargin(limit int64) int64 { return min((limit+99)/100, 256) }
+
+// Candidates can take any queued job. Use the heaviest known waiting peak,
+// just as booking uses the heaviest waiting job, without booking's headroom.
+func newAccountBooker(in *BookingInputs, history map[store.JobUsageKey][]store.JobPeak, pools []*store.Pool, demand map[string][]*store.Job) *booker {
+	b := newBooker(BookingHistory, 0, in, history, pools, demand)
+	if b == nil {
+		return nil
+	}
+	for _, p := range pools {
+		if p == nil {
+			continue
+		}
+		peak, known := b.typical[p.ID]
+		if !known {
+			continue
+		}
+		for _, j := range demand[p.ID] {
+			if j == nil {
+				continue
+			}
+			key := store.JobUsageKey{PoolID: p.ID, Repo: j.Repo, Workflow: j.Workflow, JobName: j.JobName}
+			if e, ok := expectedPeak(history[key], .9); ok {
+				peak = max(peak, e)
+			}
+		}
+		b.typical[p.ID] = peak
+	}
+	return b
+}
+
+// History sizing can raise an unspecified pool above its slot share after
+// selection. Assess that final size even when machine memory is unknown.
+func (hs *hostSet) accountSize(h *store.Host, p *store.Pool, typed int64) int64 {
+	if hs.need != nil && p.Resources.MemoryMB <= 0 {
+		typed = max(typed, hs.need.MemoryMB)
+	}
+	if target := hs.raiseTo(h, p); target > 0 {
+		typed = target
+	}
+	return typed
+}
+
+func (hs *hostSet) accountCharge(p *store.Pool, typed int64) int64 {
+	return hs.accountBook.typicalStart(p, typed, hs.need)
+}
+
+// Each limiting path on a labelled physical machine has one ledger, shared by
+// every reporting backend below it. Pick the least remaining sample, including
+// pending growth calculated against that sample's observation, never receipt.
 func (hs *hostSet) seedAccounts(pools []*store.Pool, runners map[string][]*store.Runner, machineLabel string) {
 	groups := map[string][]accountMember{}
+	hs.accounts = map[string]map[store.BackendKind][]*accountBudget{}
 	for _, h := range hs.hosts {
 		for _, kind := range slices.Sorted(maps.Keys(h.Usage.AccountMemory)) {
 			m := h.Usage.AccountMemory[kind]
 			if !m.Valid() {
 				continue
-			}
-			if hs.accounts == nil {
-				hs.accounts = map[string]map[store.BackendKind][]*accountBudget{}
 			}
 			if hs.accounts[h.ID] == nil {
 				hs.accounts[h.ID] = map[store.BackendKind][]*accountBudget{}
@@ -48,6 +100,8 @@ func (hs *hostSet) seedAccounts(pools []*store.Pool, runners map[string][]*store
 				readings = append(readings, &m.Ancestors[i])
 			}
 			for _, reading := range readings {
+				// A namespace root does not identify the same physical cgroup
+				// on another agent. Keep it local unless its path is known.
 				key := "host:" + h.ID
 				if machine := machineOf(h, machineLabel); machine != "" && reading.Cgroup != "/" {
 					key = "machine:" + machine
@@ -63,101 +117,94 @@ func (hs *hostSet) seedAccounts(pools []*store.Pool, runners map[string][]*store
 }
 
 func (hs *hostSet) seedAccount(members []accountMember, pools []*store.Pool, runners map[string][]*store.Runner) {
-	// Keep each host once even when two of its backends share a cgroup. Only
-	// runners of a backend actually in this cgroup count against its sample.
-	var hosts []*store.Host
 	allowed := map[string]map[store.BackendKind]bool{}
-	var reserve int64
-	for _, member := range members {
-		h := member.host
-		if allowed[h.ID] == nil {
-			hosts = append(hosts, h)
-			allowed[h.ID] = map[store.BackendKind]bool{}
+	hosts := map[string]*store.Host{}
+	for _, m := range members {
+		hosts[m.host.ID] = m.host
+		if allowed[m.host.ID] == nil {
+			allowed[m.host.ID] = map[store.BackendKind]bool{}
 		}
-		allowed[h.ID][member.kind] = true
-		reserve = max(reserve, h.MemoryReserve())
+		allowed[m.host.ID][m.kind] = true
 	}
-	selected := map[string][]*store.Runner{}
-	for _, p := range pools {
-		if p == nil {
-			continue
-		}
-		for _, r := range runners[p.ID] {
-			if r != nil && allowed[r.HostID][p.Backend] {
-				selected[p.ID] = append(selected[p.ID], r)
-			}
-		}
-	}
-	budget := &accountBudget{}
-	var sample *store.Host
+	var selected *accountBudget
 	for _, member := range members {
-		h := member.host
-		if !h.Usage.Fresh(hs.now) {
-			continue
-		}
-		full, charged := pendingAgainst(hosts, pools, selected, h, hs.startCharges, chargePercent(hs.startChargePercent))
-		pending := pendingDebit(Reservation{MemoryMB: full}, Reservation{MemoryMB: charged}, hs.startCharges != nil, chargePercent(hs.startChargePercent)).MemoryMB
 		m := member.reading
-		left := m.LimitMB - m.CurrentMB - reserve - pending
-		if sample == nil || left < budget.remaining {
-			budget.remaining, sample = left, h
-			budget.reading = *m
+		b := &accountBudget{reading: *m, used: m.NonReclaimableMB(), margin: accountMargin(m.LimitMB), fresh: m.Fresh(hs.now)}
+		// Stale data is not zero use. Enforcement waits for the next observation.
+		if b.fresh {
+			creditLeft := b.used
+			for _, p := range pools {
+				if p == nil {
+					continue
+				}
+				for _, r := range runners[p.ID] {
+					if r == nil || !r.State.Live() || !allowed[r.HostID][p.Backend] {
+						continue
+					}
+					expected, _ := hs.accountBook.expected(p, hosts[r.HostID], r)
+					credit := int64(0)
+					var stats struct {
+						SampledAt       *time.Time `json:"sampled_at"`
+						WorkingSetBytes int64      `json:"working_set_bytes"`
+					}
+					// Never subtract a later runner sample from an earlier aggregate.
+					// Missing lifecycle/sample times retain the full expected debit. Cap
+					// total credits at the aggregate so disagreeing reads over-count.
+					if json.Unmarshal(r.ResourceSample, &stats) == nil && stats.SampledAt != nil &&
+						!r.CreatedAt.IsZero() && !stats.SampledAt.Before(r.CreatedAt) &&
+						r.ContainerStartedAt != nil && !stats.SampledAt.Before(*r.ContainerStartedAt) &&
+						!stats.SampledAt.After(m.ObservedAt) && m.ObservedAt.Sub(*stats.SampledAt) < store.HostUsageMaxAge &&
+						r.State != store.RunnerProvisioning && r.State != store.RunnerRegistering {
+						credit = min(max(stats.WorkingSetBytes, 0)>>20, expected, creditLeft)
+					}
+					creditLeft -= credit
+					b.pending += max(expected-credit, 0)
+				}
+			}
+			b.remaining = m.LimitMB - b.margin - b.used - b.pending
+		}
+		if selected == nil || b.remaining < selected.remaining {
+			selected = b
 		}
 	}
-	if sample == nil {
-		for _, member := range members {
-			hs.accounts[member.host.ID][member.kind] = append(hs.accounts[member.host.ID][member.kind], &accountBudget{reading: *member.reading})
-		}
-		return
-	}
-	// Reuse measured machine admission's expected peaks and growth to limit,
-	// judged against the account's sample, never a sibling machine sample.
-	samples := map[string]*store.Host{}
-	for _, h := range hosts {
-		samples[h.ID] = sample
-	}
-	totals := bookingTotals(hosts, pools, selected, hs.book, hs.startCharges, chargePercent(hs.startChargePercent), samples)
-	for _, h := range hosts {
-		budget.growthSum += totals[h.ID].ExpectedGrowthMB
-		budget.growthMax = max(budget.growthMax, totals[h.ID].LimitGrowthMB)
-	}
-	for _, member := range members {
-		if member.host.Usage.Fresh(hs.now) {
-			hs.accounts[member.host.ID][member.kind] = append(hs.accounts[member.host.ID][member.kind], budget)
-		} else {
-			hs.accounts[member.host.ID][member.kind] = append(hs.accounts[member.host.ID][member.kind], &accountBudget{reading: *member.reading})
-		}
-	}
-}
-
-// accountRequired includes the same growth guard as measured machine
-// admission, without its booked-rule exception: the account's throttle
-// threshold is a physical boundary, even when the machine ledger has room.
-func (hs *hostSet) accountRequired(p *store.Pool, typed int64, budget *accountBudget) int64 {
-	charge := hs.accountCharge(typed)
-	expected, toLimit := hs.startGrowth(p, typed, charge)
-	return charge + budget.growthSum + expected + max(budget.growthMax, toLimit)
-}
-
-func (hs *hostSet) growAccount(h *store.Host, p *store.Pool, typed, charge int64) {
-	for _, budget := range hs.accounts[h.ID][p.Backend] {
-		expected, toLimit := hs.startGrowth(p, typed, charge)
-		budget.growthSum += expected
-		budget.growthMax = max(budget.growthMax, toLimit)
-	}
-}
-
-func (hs *hostSet) debitAccount(id string, kind store.BackendKind, charge int64) {
-	for _, budget := range hs.accounts[id][kind] {
-		budget.remaining -= charge
+	for _, m := range members {
+		hs.accounts[m.host.ID][m.kind] = append(hs.accounts[m.host.ID][m.kind], selected)
 	}
 }
 
 func (hs *hostSet) accountShortage(h *store.Host, p *store.Pool, typed int64) *accountBudget {
-	for _, budget := range hs.accounts[h.ID][p.Backend] {
-		if budget.remaining < hs.accountRequired(p, typed, budget) {
-			return budget
+	for _, b := range hs.accounts[h.ID][p.Backend] {
+		if charge := hs.accountCharge(p, typed); !b.fresh || charge <= 0 || b.remaining < charge {
+			return b
 		}
 	}
 	return nil
+}
+
+func (hs *hostSet) accountAdmits(h *store.Host, p *store.Pool, typed int64, machine bool) bool {
+	if hs.accountMode != "shadow" && hs.accountMode != "enforce" {
+		return true
+	}
+	refused := false
+	for _, b := range hs.accounts[h.ID][p.Backend] {
+		charge := hs.accountCharge(p, typed)
+		if b.fresh && charge > 0 && b.remaining >= charge {
+			continue
+		}
+		refused = true
+		hs.accountChecks = append(hs.accountChecks, AccountCheck{Host: h.ID, Account: b.reading.Cgroup, Pool: p.ID, LimitMB: b.reading.LimitMB,
+			NonReclaimableMB: b.used, MarginMB: b.margin, PendingMB: b.pending, ChargeMB: charge, MachineAdmitted: machine, ChargeKnown: charge > 0, Fresh: b.fresh})
+	}
+	return !refused || hs.accountMode != "enforce"
+}
+
+func (hs *hostSet) debitAccount(h *store.Host, p *store.Pool, typed int64) {
+	if hs.accountMode != "shadow" && hs.accountMode != "enforce" {
+		return
+	}
+	charge := hs.accountCharge(p, typed)
+	for _, b := range hs.accounts[h.ID][p.Backend] {
+		b.remaining -= charge
+		b.pending += charge
+	}
 }

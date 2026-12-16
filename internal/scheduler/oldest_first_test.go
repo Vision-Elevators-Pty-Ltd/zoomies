@@ -365,3 +365,18 @@ func TestOldestFirstPreservesTheLowerTiersTurn(t *testing.T) {
 		t.Fatalf("want one turn per tier with the overdue PR first, got %+v", plan.Actions)
 	}
 }
+
+// An older merge job must not reserve the last slot before #1619 gets
+// to give the lower tier its turn. Otherwise every pass repeats that order.
+func TestOldestFirstSharesTheLastSlotAcrossPriorities(t *testing.T) {
+	high, low := limited("merge", 2, 24*gb), limited("pr", 2, 24*gb)
+	high.Priority = 10
+	jobs := []*store.Job{queued("merge1", time.Minute, "merge"), queued("pr1", 30*time.Second, "pr")}
+	s := oldestFirstSnap([]*store.Pool{high, low}, nil, jobs, []*store.Host{fullHost("host_a", 0)})
+	s.Policy.MaxCreatesPerTick = 2
+	s.Policy.Interval = 30 * time.Second
+	plan := Decide(s)
+	if len(plan.Actions) != 1 || plan.Actions[0].PoolID != low.ID {
+		t.Fatalf("want the overdue lower tier to get the last slot, got %+v", plan.Actions)
+	}
+}

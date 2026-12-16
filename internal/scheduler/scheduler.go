@@ -1009,12 +1009,12 @@ func (t *tick) allocate(pools []*store.Pool, plans []PoolPlan, runners map[strin
 		byID[plans[i].PoolID] = &plans[i]
 	}
 
-	// The share across tiers is granted before any tier is served, so that
-	// what is left is what priority then decides.
+	// Grant the overdue tier share before reserving capacity. Otherwise
+	// the higher tier can hold the last free slot on every pass.
+	shared, floor := t.shareAcrossTiers(tiers, byID, runners, demand)
 	if t.policy.oldestFirst() {
 		t.reserveOldest(tiers, byID, runners, demand)
 	}
-	shared, floor := t.shareAcrossTiers(tiers, byID, runners, demand)
 	for start := 0; start < len(tiers); {
 		end := start + 1
 		for end < len(tiers) && tiers[end].Priority == tiers[start].Priority {

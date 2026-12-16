@@ -79,7 +79,8 @@
   }
   .sm {
     height: var(--z-space-4);
-    padding: 0 var(--z-space-1) 0 var(--z-space-2);
+    /* The curve of a pill meets the dot sooner than a corner did. */
+    padding: 0 var(--z-space-2);
     font-size: var(--z-text-2xs);
   }
   .badge[data-tone='accent'] {

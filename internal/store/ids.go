@@ -30,6 +30,8 @@ const (
 	// PrefixAssistantConversation names one person's saved chat with Eli.
 	PrefixAssistantConversation    = "asc"
 	PrefixEliRepair                = "erf"
+	PrefixEliRepairWatch           = "erw"
+	PrefixEliRepairWatchRepository = "erwr"
 	PrefixEliOpportunity           = "eop"
 	PrefixOptimisationPreview      = "opv"
 	PrefixOptimisationCachePreview = "opc"

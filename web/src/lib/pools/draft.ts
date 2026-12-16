@@ -99,6 +99,13 @@ export interface PoolDraft {
   daemon_cpu_share: string;
   daemon_memory_share: string;
   /**
+   * Whether a fixed size is the docker-in-docker pair's, divided between the
+   * runner and the sidecar by the shares above, rather than given to each in
+   * full. Set through the API or `zoomies pools` for now; the editor has no
+   * control for it, and carries it so that saving a pool does not drop it.
+   */
+  pair_size: boolean;
+  /**
    * Whether a docker-in-docker pair with a fixed size is held to it between its
    * two containers, and charged it once, rather than each given the whole of
    * it. There is no control for it yet; it is carried so that saving a pool
@@ -120,6 +127,7 @@ export interface PoolDraft {
   docker_wait: string;
   cache_enabled: boolean;
   cache_tools: boolean;
+  cache_service: boolean;
   cache_scope: 'pool' | 'repository';
   cache_size_limit: string;
   cache_source: string;
@@ -200,6 +208,7 @@ export function emptyDraft(): PoolDraft {
     min_memory_mb: '',
     daemon_cpu_share: '',
     daemon_memory_share: '',
+    pair_size: false,
     dind_shared_limit: false,
     split_chosen: false,
     disk_gb: '',
@@ -210,6 +219,7 @@ export function emptyDraft(): PoolDraft {
     docker_wait: '',
     cache_enabled: false,
     cache_tools: false,
+    cache_service: false,
     cache_scope: 'pool',
     cache_size_limit: '',
     cache_source: '',
@@ -280,6 +290,7 @@ export function draftFromPool(pool: Pool): PoolDraft {
     daemon_memory_share: fromNumber(
       resources.daemon_memory_share_percent ?? resources.daemon_share_percent,
     ),
+    pair_size: resources.pair_size === true,
     dind_shared_limit: resources.dind_shared_limit ?? false,
     split_chosen: true,
     disk_gb: fromNumber(resources.disk_gb),
@@ -290,6 +301,7 @@ export function draftFromPool(pool: Pool): PoolDraft {
     docker_wait: pool.runner_settings?.docker_wait ?? '',
     cache_enabled: pool.cache?.enabled === true,
     cache_tools: pool.cache?.tools === true,
+    cache_service: pool.cache?.service === true,
     cache_scope: pool.cache?.scope ?? 'pool',
     cache_size_limit: fromNumber(pool.cache?.size_limit),
     cache_source: pool.cache?.source ?? '',
@@ -402,10 +414,13 @@ export function toPoolBody(draft: PoolDraft, options: { complete?: boolean } = {
   const minMemory = toInteger(draft.min_memory_mb);
   if (minCpus !== undefined && minCpus > 0) resources.min_cpus = minCpus;
   if (minMemory !== undefined && minMemory > 0) resources.min_memory_mb = minMemory;
-  // How a host-sized slot is divided between the runner and its Docker
-  // sidecar. It means nothing for a fixed size (both containers get the whole
-  // figure), so it is not sent there, and empty is the even split.
-  if (draft.backend === 'docker' && draft.docker_mode === 'dind' && !fixed) {
+  // How a slot is divided between the runner and its Docker sidecar: a
+  // host-sized one, or a fixed size that is the pair's (pair_size). A fixed
+  // size that is not gives both containers the whole figure, so the shares
+  // mean nothing there and are not sent. Empty is the even split.
+  const pairSize = hasSidecar && fixed && draft.pair_size;
+  if (pairSize) resources.pair_size = true;
+  if (hasSidecar && (!fixed || pairSize)) {
     // Each share is sent on its own, and an even one is left out: absent is the
     // even split, so the stored pool stays as small as what was said.
     const cpuShare = toInteger(draft.daemon_cpu_share);
@@ -477,6 +492,12 @@ export function toPoolBody(draft: PoolDraft, options: { complete?: boolean } = {
       tools:
         draft.cache_enabled &&
         draft.cache_tools &&
+        (draft.backend === 'docker' || draft.backend === 'podman'),
+      // The cache service listens on a container network, so it is for a
+      // container runner with the cache on; anything else the server refuses.
+      service:
+        draft.cache_enabled &&
+        draft.cache_service &&
         (draft.backend === 'docker' || draft.backend === 'podman'),
       scope: draft.cache_scope,
       size_limit: toInteger(draft.cache_size_limit) ?? 0,

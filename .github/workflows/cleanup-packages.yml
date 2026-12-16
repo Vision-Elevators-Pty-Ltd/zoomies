@@ -1,6 +1,6 @@
 name: Cleanup Old Container Images
 
-# CI and release workflows publish five GHCR package families. Moving tags such
+# CI and release workflows publish six GHCR package families. Moving tags such
 # as dev, main and latest are updated in place, and cache layers and replaced
 # indexes leave untagged package versions behind.
 #
@@ -70,7 +70,7 @@ jobs:
       contents: read
       packages: write
     name: Cleanup ${{ matrix.package }}
-    runs-on: ubuntu-latest
+    runs-on: zoomies-linux-x64
     timeout-minutes: 60 # the longest successful run seen was 19 minutes
     strategy:
       fail-fast: false
@@ -78,6 +78,7 @@ jobs:
         package:
           - zoomies
           - zoomies-agent
+          - zoomies-git
           - zoomies-runner
           - zoomies-runner-docker
           - zoomies-runner-full

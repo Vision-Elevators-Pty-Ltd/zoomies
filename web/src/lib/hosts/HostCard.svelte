@@ -9,6 +9,8 @@
 -->
 <script lang="ts">
   import { navigate } from '$lib/router';
+  import { fleet } from '$lib/state/fleet.svelte';
+  import { diskProblemFor } from './disk';
   import { healthSummary } from './health';
   import { cardLine, diskIsLow, diskLink } from './health-card';
   import { slotsOf } from './slots';
@@ -30,6 +32,7 @@
   import { formatMegabytes, formatNumber, onClockTick, toMillis } from '$lib/format';
   import { hostStatus, throttled } from '$lib/status';
   import { cpuLabel, memoryLabel } from '$lib/pools/sizing';
+  import { startsAtOnce } from '$lib/insights/hostSeries';
   import { autoPoolLine, classWord, hostTagRows, overrideNote, pendingMove } from './tags';
   import { isPinned, prioritySourceWords } from './priority';
   import Badge from '$lib/components/Badge.svelte';
@@ -41,15 +44,17 @@
   import Tooltip from '$lib/components/Tooltip.svelte';
   import UtilisationBar from '$lib/components/UtilisationBar.svelte';
   import BackendList from './BackendList.svelte';
+  import RegistryMirrorLine from './RegistryMirrorLine.svelte';
   import HostMemoryPool from './HostMemoryPool.svelte';
   import HostUpdateRow from './HostUpdateRow.svelte';
   import HostVitals from './HostVitals.svelte';
+  import HostCacheStorage from './HostCacheStorage.svelte';
   import ResourceBar from './ResourceBar.svelte';
   import { backendTrouble } from './backends';
   import { committedNotice } from './committed';
   import { bookedMemoryRow } from './booking';
   import { byHandLink, hostUpdateWords, skewFact } from './update';
-  import { hostVitals } from './vitals';
+  import { hostVitals, stealShown } from './vitals';
 
   interface Props {
     host: Host;
@@ -107,9 +112,8 @@
     class: className = '',
   }: Props = $props();
 
-  const status = $derived(
-    hostStatus({ healthy: host.healthy, cordoned: host.cordoned, throttle: host.throttle }),
-  );
+  const diskProblem = $derived(diskProblemFor(host, fleet.problems));
+  const status = $derived(hostStatus(host, Boolean(diskProblem)));
   // Whether the controller has stepped this host down. The slots line, the
   // bar and the menu all follow it; the sentence itself is the controller's.
   const isThrottled = $derived(throttled(host.throttle));
@@ -398,12 +402,14 @@
   }
 
   /** Amber by the doctor's own rule, so the card and the Warning row agree. */
-  const diskLow = $derived(diskIsLow(host.disk_free_mb ?? 0, host.disk_total_mb ?? 0));
+  const diskLow = $derived(
+    Boolean(diskProblem) || diskIsLow(host.disk_free_mb ?? 0, host.disk_total_mb ?? 0),
+  );
   const diskHref = $derived(diskLink(host, health));
 
   // The three figures a closed card keeps in view, worked out the way the
   // capacity map works them out, so the chart and the card cannot disagree.
-  const vitals = $derived(hostVitals(host, now));
+  const vitals = $derived(hostVitals(host, now, diskProblem));
   // A host with nothing to run a job in has its reason in the Backends block, so
   // for that host the block stays out of the fold. One that merely lacks a second
   // backend (Docker without Podman) is the ordinary case and folds with the rest.
@@ -618,6 +624,12 @@
        card, so that a row of cards leaves the same space for it whether or not
        any card has something to say. -->
   <div class="alerts">
+    {#if diskProblem}
+      <p class="health bad" data-testid="host-disk-blocked">
+        {diskProblem.detail}
+        <a href="/hosts/{host.id}#disk-admission">Disk requirements and next steps</a>
+      </p>
+    {/if}
     {#if host.healthy === false}
       <p class="health bad">
         No heartbeat since <RelativeTime value={host.last_heartbeat} plain />. The agent is not
@@ -655,8 +667,10 @@
       <p class="cordoned throttled">{host.throttle_reason}</p>
     {:else if host.admission_reason}
       <p class="cordoned">{host.admission_reason}. Running jobs continue.</p>
-    {:else if host.usage_fresh && (host.usage?.cpu_percent ?? 0) >= 85}
-      <p class="cordoned">CPU is busy. New runners start one at a time while pressure clears.</p>
+    {:else if vitals.items.find((item) => item.key === 'cpu')?.tight}
+      <p class="cordoned">
+        CPU is busy. The scheduler places {startsAtOnce(host)} here while pressure clears.
+      </p>
     {/if}
 
     {#if recovering}
@@ -750,6 +764,7 @@
 
   <div class="vitals-slot">
     <HostVitals {vitals} name={host.name || host.id || ''} />
+    <HostCacheStorage {host} />
   </div>
 
   <!--
@@ -857,6 +872,17 @@
           {#if host.usage_fresh && host.usage}
             {#if host.usage.cpu_percent !== undefined}
               <span class="tabular">CPU usage {round(host.usage.cpu_percent)}%</span>
+            {/if}
+            {#if stealShown(host.usage.steal_percent) !== null}
+              <!-- CPU usage counts this time as busy, so a host being starved by its
+                 hypervisor would read as one hard at work without a word about it. -->
+              <Tooltip
+                bare
+                text="The share of CPU time the hypervisor kept from this virtual machine. CPU usage counts it as busy."
+                ><button type="button" class="tabular help-term"
+                  >steal {round(host.usage.steal_percent ?? 0)}%</button
+                ></Tooltip
+              >
             {/if}
             {#if host.usage.memory_available_mb !== undefined}
               <span class="tabular"
@@ -997,6 +1023,13 @@
 
       {#if !noBackend}
         {@render backendsBlock()}
+      {/if}
+
+      {#if host.registry_mirror}
+        <section class="block" aria-label="Registry mirror on {host.name || host.id}">
+          <h4>Registry mirror</h4>
+          <RegistryMirrorLine mirror={host.registry_mirror} />
+        </section>
       {/if}
 
       <section class="block" aria-label="Tags on {host.name || host.id}">
@@ -1394,9 +1427,7 @@
   }
   h4 {
     margin: 0;
-    font-size: var(--z-text-2xs);
-    text-transform: uppercase;
-    letter-spacing: var(--z-tracking-wide);
+    font-size: var(--z-text-xs);
     color: var(--z-text-muted);
     font-weight: var(--z-weight-medium);
   }

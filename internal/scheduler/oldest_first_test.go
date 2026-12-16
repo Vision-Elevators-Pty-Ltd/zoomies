@@ -352,3 +352,58 @@ func TestOnlyTheOldestJobThatFitsNowhereIsReservedFor(t *testing.T) {
 		t.Errorf("younger creates = %+v, want one on the host not reserved", c)
 	}
 }
+
+func TestOldestFirstPreservesTheLowerTiersTurn(t *testing.T) {
+	high, low := limited("merge", 2, 4*gb), limited("pr", 2, 4*gb)
+	high.Priority = 10
+	jobs := []*store.Job{queued("merge1", time.Minute, "merge"), queued("merge2", time.Minute, "merge"), queued("pr1", 30*time.Second, "pr")}
+	s := oldestFirstSnap([]*store.Pool{high, low}, nil, jobs, []*store.Host{fullHost("host_a", 0)})
+	s.Policy.MaxCreatesPerTick = 2
+	s.Policy.Interval = 30 * time.Second
+	plan := Decide(s)
+	if len(plan.Actions) != 2 || plan.Actions[0].PoolID != low.ID || plan.Actions[1].PoolID != high.ID {
+		t.Fatalf("want one turn per tier with the overdue PR first, got %+v", plan.Actions)
+	}
+}
+
+// An older merge job must not reserve the last slot before #1619 gets
+// to give the lower tier its turn. Otherwise every pass repeats that order.
+func TestOldestFirstSharesTheLastSlotAcrossPriorities(t *testing.T) {
+	high, low := limited("merge", 2, 24*gb), limited("pr", 2, 24*gb)
+	high.Priority = 10
+	jobs := []*store.Job{queued("merge1", time.Minute, "merge"), queued("pr1", 30*time.Second, "pr")}
+	s := oldestFirstSnap([]*store.Pool{high, low}, nil, jobs, []*store.Host{fullHost("host_a", 0)})
+	s.Policy.MaxCreatesPerTick = 2
+	s.Policy.Interval = 30 * time.Second
+	plan := Decide(s)
+	if len(plan.Actions) != 1 || plan.Actions[0].PoolID != low.ID {
+		t.Fatalf("want the overdue lower tier to get the last slot, got %+v", plan.Actions)
+	}
+}
+
+// Even while a higher priority tier is waiting, shareAcrossTiers must keep
+// same-tier oldest-first holds intact so a younger small job cannot jump an
+// older heavy job held on a full host.
+func TestOldestFirstKeepsSameTierOrderDuringTierShare(t *testing.T) {
+	release := limited("release", 2, 24*gb)
+	release.Priority = 20
+	heavy := limited("heavy", 2, 24*gb)
+	light := limited("light", 2, 4*gb)
+	filler := limited("filler", 4, 20*gb)
+	h := fullHost("host_a", 1)
+	// Existing busy 20 GB runner leaves 12 GB free on the 32 GB host:
+	// enough for light (4 GB), not enough for heavy (24 GB) or release (24 GB).
+	busy := []*store.Runner{busyAt("run_busy", filler, h.ID)}
+	jobs := []*store.Job{
+		queued("rel1", 5*time.Minute, "release"),
+		queued("heavy1", 4*time.Minute, "heavy"),
+		queued("light1", 2*time.Minute, "light"),
+	}
+	s := oldestFirstSnap([]*store.Pool{release, heavy, light, filler}, busy, jobs, []*store.Host{h})
+	s.Policy.MaxCreatesPerTick = 2
+	s.Policy.Interval = 30 * time.Second
+	plan := Decide(s)
+	if got := createsFor(plan, light.ID); len(got) != 0 {
+		t.Fatalf("younger same-tier light job jumped older held heavy job during tier share: %+v", plan.Actions)
+	}
+}

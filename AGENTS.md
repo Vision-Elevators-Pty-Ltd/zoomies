@@ -42,7 +42,7 @@ it writes a placeholder, before any plain Go command (`go build`, `go vet`,
 themselves, and never over a real UI build. CI does the same thing as its first
 step.
 
-Go 1.27.1 or later (`go.mod` sets the floor; CI builds with 1.27.2), Node 22 or
+Go 1.27.4 or later (`go.mod` sets the floor; CI builds with 1.27.4), Node 22 or
 later. Node is a build-time dependency only; the shipped binary is
 self-contained and static (`CGO_ENABLED=0`, pure-Go SQLite).
 
@@ -68,6 +68,8 @@ review.
 | `internal/updates/channel` | The impure half of `internal/updates`: finds the update folder, writes a request into it and reads what the helper left. It is the only place the service touches that folder, and it never creates it (the installer does, with the service account's ownership). |
 | `internal/api` | Transport only. A handler reads a request, asks the controller / auth / store, and renders the shape `api/openapi.yaml` promises. It has no opinions about the fleet. The resource views themselves (`HostView`, `PoolView`, …) are `internal/controller/views.go` types the handlers alias, because the event stream renders the same JSON and is fed from the controller. |
 | `internal/provider` | The infrastructure-provider contract, a fake that obeys it, and `RunContractTests`, the conformance suite every provider passes. It may import `internal/store`'s domain types and `config.Finding` and **nothing else**; two tests enforce that, and that it names nothing provider-specific. Renting a machine is not placing a runner: this is separate from `internal/backend` on purpose. |
+| `internal/cacheservice` | **Stdlib only.** The host-local Actions cache protocol (`actions/cache`) and nothing about the fleet: no store, no config, no controller, no clock of its own. The agent decides where and when it runs. `purity_test.go` enforces the imports. Every failure it cannot answer is a miss, never a failed build. |
+| `internal/registrymirror` | **Stdlib only.** The read side of the container registry protocol as a pull-through mirror for one registry's public images, and nothing about the fleet: no store, no config, no controller. Upstream is always anonymous, so a private image cannot be kept, and every failure it cannot answer is something `dockerd` falls back from. `purity_test.go` enforces the imports. Not wired into the agent yet (ZF-246, slice 2). It is not `internal/registry`, which only reads what a tag points at. |
 | `internal/provider/proxmox` | The first provider. The Proxmox VE API is hand-rolled `net/http` for the same reason the Docker one is. |
 | `internal/controller` | Wiring: the reconcile loop, the machine loop, webhook ingest, the agent task queue, the log relay, and every payload the event stream carries (`views.go`, `derived.go`). The machine loop is **not** part of `Reconcile`: a clone takes minutes and `reconcileMu` is held for a whole scheduling pass. |
 | `internal/config` | `zoomies.yaml` + `ZOOMIES_*` overrides, and the validator. |
@@ -97,9 +99,17 @@ Other invariants worth knowing before you edit:
   `healthy`, no `free`) repaints the host wrong. Publish through the
   controller's `publish*`/`Publish*` helpers, which render the view; never put a
   store row on the bus. `stats`, `problems.updated` and each host's view are
-  computed after every pass and sent only when they change, so a new kind of
-  problem (or a host whose slots or heartbeat moved with no row written)
-  needs no publish call of its own.
+  computed by the pass and the housekeeping tick and sent only when they change,
+  so a new kind of problem (or a host whose slots or heartbeat moved with no row
+  written) needs no publish call of its own. They are paced (`publishDerivedPaced`
+  leaves them alone for five seconds at least, longer when they are dear, and a
+  pass it turns away sets a timer that nudges the scheduler when the gap is over)
+  and each is worked out only if some subscriber asked for its kind
+  (`Bus.Wants`); what an operator just did calls `publishDerived`, which is
+  neither, or nudges with `NudgeOperator` (as every handler that edits something
+  does, and `UpdateConfig`), which skips the pacing once. A handler that edits
+  something and calls plain `Nudge` leaves the problems bell and the tiles
+  standing still for the rest of the gap.
 Read the scoped guidance when working in these directories:
 
 * [`internal/store/AGENTS.md`](internal/store/AGENTS.md): one writer, the runner state machine, sentinel errors, IDs.
@@ -183,6 +193,8 @@ internal/backend    Docker, Podman and bare-process runner backends
 internal/auth       identity, RBAC, tokens, audit, OIDC
 internal/api        REST, SSE, metrics, and the embedded UI
 internal/provider   the infrastructure-provider contract, its fake, and Proxmox
+internal/cacheservice the Actions cache protocol, served from a host's own disk
+internal/registrymirror a read-only pull-through mirror for a registry's public images, kept on a host's own disk
 internal/registry   what a container registry says a tag points at, for the digest-pinning generators
 internal/controller the reconcile loop, the machine loop and the agent task queue
 internal/agent      the runner-executing half
@@ -202,6 +214,7 @@ internal/analysis   evidence-backed findings computed from explicit snapshots
 internal/assistant  the model-provider contract behind the assistant, and its adapters
 internal/catalog    the one machine-readable list of problem codes and Kennel Club checks
 internal/cliconfig  ~/.config/zoomies/cli.yaml: where the CLI finds its controller
+internal/conflictresolve  asks a model to resolve the text conflicts a merge worker found; edits only those files
 internal/docs       tests that hold the documentation to the code it describes; no source of its own
 internal/hosttune   host health and tuning: detection that never writes, and approved changes
 internal/kennel     pure evaluation of what is wrong with a repository's workflows
@@ -212,10 +225,14 @@ internal/optimisation  reviewable proposals computed from evidence handed in; re
 internal/provenance keeps third-party names out of the tree
 internal/proxmoxsetup  connecting a Proxmox host: its own principal, binary, service and state
 internal/prrepair   bounds what the model may edit when it proposes a pull request
+internal/gitmerge   the bounded, isolated three-way merge for Eli conflict repair
+internal/gitbare    a bare repository built from a commit's archive, so a controller without Git can hand the worker one
+internal/gitfetch   the three pinned commits fetched into that repository, with the tree check and the cleanup
 internal/qr         the smallest QR encoder that serves the two-step verification picture
 internal/redact     strips credentials and commit emails from text bound for a model
 internal/releasekey the release signing key: Ed25519 verification of a release's checksums
 internal/toolscan   reads workflows for the toolchains their jobs install
+internal/terminalui terminal presentation: the CLI home, paw indicator and command progress
 internal/version    build metadata stamped in at link time
 internal/wsl        keeps an agent alive inside a WSL2 distro
 web/                the Svelte 5 UI
@@ -274,6 +291,15 @@ Before using prepared repository context, read `.zoomies/AI_CONTEXT.md`. It expl
 <!-- zoomies-ai-context:end -->
 
 ## Agent skills
+
+### Eli Repair implementation
+
+Before changing Eli PR repairs, read
+[`roadmap/eli-repair-implementation-handoff.md`](roadmap/eli-repair-implementation-handoff.md).
+Every PR for this work must update that file in the same PR: record the actual
+scope, implementation status, validation results, PR link and next unfinished
+step. Keep planned capabilities distinct from shipped ones. A new session must
+be able to continue from the file without the chat history.
 
 ### Issue tracker
 

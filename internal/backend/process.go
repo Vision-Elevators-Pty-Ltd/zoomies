@@ -68,7 +68,7 @@ var listenerPath = "bin/Runner.Listener" + exeSuffix
 // the digests in runner_digests.go are its digests: bump all of them together
 // (.github/workflows/runner-version.yml does), or the process backend will
 // refuse to install the version it defaults to.
-const DefaultRunnerVersion = "2.338.1"
+const DefaultRunnerVersion = "2.338.2"
 
 // defaultRunnerDownloadURL is where actions/runner releases live.
 const defaultRunnerDownloadURL = "https://github.com/actions/runner/releases/download"
@@ -361,6 +361,24 @@ func (b *ProcessBackend) configure(ctx context.Context, dir string, spec Spec, e
 	return nil
 }
 
+// startAttempts and startBackoff bound the retry around exec. A start the
+// kernel refuses for a reason that is over by the next attempt (ETXTBSY from
+// a create in this agent still writing the very file it cloned, EAGAIN from a
+// host briefly at its process limit) must not be reported as a runner that
+// could not be started. Anything else is believed on the first attempt.
+const (
+	startAttempts = 6
+	startBackoff  = 100 * time.Millisecond
+)
+
+// transientStartError reports whether a refused start is worth another attempt.
+func transientStartError(err error) bool {
+	return errors.Is(err, syscall.ETXTBSY) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EINTR) ||
+		errors.Is(err, syscall.EBUSY)
+}
+
 // start launches the listener detached and records enough on disk for a future
 // agent process to find it again.
 func (b *ProcessBackend) start(dir string, args, env []string, spec Spec, version string) error {
@@ -376,15 +394,36 @@ func (b *ProcessBackend) start(dir string, args, env []string, spec Spec, versio
 
 	// The command deliberately does not carry a context: the runner must outlive
 	// the create call, and the agent's own shutdown must not kill a job.
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = dir
-	cmd.Env = env
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	detachRunner(cmd)
-	if err := cmd.Start(); err != nil {
+	// Each attempt builds its own command: an exec.Cmd cannot be started
+	// twice, and the refusal above leaves the log file it was handed intact.
+	newCmd := func() *exec.Cmd {
+		c := exec.Command(bin, args...)
+		c.Dir = dir
+		c.Env = env
+		c.Stdout = logFile
+		c.Stderr = logFile
+		detachRunner(c)
+		return c
+	}
+	var cmd *exec.Cmd
+	var startErr error
+	for attempt := range startAttempts {
+		if attempt > 0 {
+			time.Sleep(startBackoff)
+		}
+		cmd = newCmd()
+		if startErr = cmd.Start(); startErr == nil {
+			break
+		}
+		if !transientStartError(startErr) {
+			break
+		}
+		b.log.Warn("the runner start was refused; trying again",
+			"dir", dir, "attempt", attempt+1, "error", startErr)
+	}
+	if startErr != nil {
 		_ = logFile.Close()
-		return fmt.Errorf("backend: starting the runner in %s: %w", dir, err)
+		return fmt.Errorf("backend: starting the runner in %s: %w", dir, startErr)
 	}
 	adoptRunner(cmd)
 
@@ -631,6 +670,8 @@ func (b *ProcessBackend) Logs(ctx context.Context, h Handle, opts LogOptions) (i
 func (b *ProcessBackend) Stop(ctx context.Context, h Handle, timeout time.Duration) error {
 	dir := string(h)
 	pid := readPID(dir)
+	// A dead leader cannot be identified, and its number may already belong to
+	// another group, so whatever it left behind is not signalled from here.
 	if pid <= 0 || !processAlive(pid) {
 		return nil
 	}
@@ -663,7 +704,11 @@ func (b *ProcessBackend) Stop(ctx context.Context, h Handle, timeout time.Durati
 		b.log.Warn("could not interrupt the runner; killing it", "dir", dir, "pid", pid, "error", err)
 		return b.kill(ctx, proc, dir)
 	}
-	if waitFor(ctx, func() bool { return !processAlive(pid) }, timeout, 200*time.Millisecond) {
+	// The group, not the listener alone. A listener that exits on the
+	// interrupt can leave the worker running the job behind it, and for a
+	// runner adopted after an agent restart nothing reaps the listener, so
+	// nothing else ends that worker before its directory is deleted under it.
+	if waitFor(ctx, func() bool { return !runnerGroupAlive(pid) }, timeout, 200*time.Millisecond) {
 		return nil
 	}
 
@@ -680,9 +725,13 @@ const killGrace = 5 * time.Second
 
 func (b *ProcessBackend) kill(ctx context.Context, proc *os.Process, dir string) error {
 	if !processAlive(proc.Pid) {
-		return nil
-	}
-	{
+		// Stop verified this leader before it exited, and a group with a
+		// member in it keeps its number from being handed out again, so what
+		// is left in the group is still the runner's and is killed below.
+		if !runnerGroupAlive(proc.Pid) {
+			return nil
+		}
+	} else {
 		meta, err := readMeta(dir)
 		if err != nil {
 			return err
@@ -705,8 +754,13 @@ func (b *ProcessBackend) kill(ctx context.Context, proc *os.Process, dir string)
 	// to delete the directory it is running in -- which fails, or worse
 	// half-succeeds, while the process still has files open there. The SIGINT
 	// path above already waits; this one has to as well.
-	if !waitFor(ctx, func() bool { return !processAlive(proc.Pid) }, killGrace, 20*time.Millisecond) {
-		b.log.Warn("a killed runner is still there", "dir", dir, "pid", proc.Pid, "waited", killGrace)
+	//
+	// It stays a warning. A killed process still counts as a member of its
+	// group until something reaps it, and where nothing does (an agent that is
+	// PID 1 in a container) an error here would keep every such runner's
+	// directory for good, over a process that holds no file open in it.
+	if !waitFor(ctx, func() bool { return !runnerGroupAlive(proc.Pid) }, killGrace, 20*time.Millisecond) {
+		b.log.Warn("something in a killed runner's process group is still there", "dir", dir, "pid", proc.Pid, "waited", killGrace)
 	}
 	return nil
 }

@@ -59,9 +59,11 @@ with live summaries and browser-local expansion preferences. History remains
 this fleet's activity, with its own labelled range, even when other runners are
 included in job counts. A fragment link opens its destination before scrolling.
 The full events feed expands in place, retaining the controller's reason strings.
-On a Mission Control phone, Jobs, Queue and Workflows keep the search in view
-and fold the rest of their filters behind a summary, so the records come before
-the controls; Filters and Fleet context expand without clearing the URL filters.
+On a phone, Jobs, Queue and Workflows keep the search in view and fold the rest
+of their filters behind a summary, whatever the visual style, so the records
+come before the controls. Workflows folds its facet menus on a wide page too,
+leaving the search and the date range in view. Filters and Fleet context expand
+without clearing the URL filters.
 
 A grid with no saved phone-layout choice starts as Cards in Mission Control
 and Rows in Classic. A saved per-grid view wins over a saved global view, and
@@ -453,11 +455,10 @@ Four weights exist and the table names them rather than numbers, because the
 numbers are Inter Variable's axis positions and are not round: `--z-weight-normal`
 450, `--z-weight-medium` 500, `--z-weight-semibold` 550, `--z-weight-bold` 640.
 
-Tracking is set for uppercase and for display sizes, and left alone in between:
-`--z-tracking-wide` (0.04em) for the uppercase micro-labels above table headers
-and drawer sections, `--z-tracking-wider` (0.08em) for the widely spaced brand
-lockups in the footer, nav and About panel, and `--z-tracking-tight` (-0.01em)
-for headings at `--z-text-2xl` and above, which set too loose at their default.
+Labels and micro-labels use sentence case. `--z-tracking-wide` (0.01em)
+and `--z-tracking-wider` (0.02em) give small labels and brand lockups restrained
+spacing. `--z-tracking-tight` (-0.01em) is for headings at `--z-text-2xl` and
+above, which set too loose at their default.
 A quiet link's hover underline sits `--z-underline-offset` (0.15em) below the
 text, clear of the descenders.
 
@@ -512,9 +513,11 @@ Page gutters are `--z-space-6`, card padding `--z-space-5`, table cell padding
 
 ### 1.4 Radii, borders and geometry
 
-`--z-radius-sm` 4 (badges, inputs) · `--z-radius-md` 8 (buttons, cards) ·
-`--z-radius-lg` 12 (dialogs, panels) · `--z-radius-xl` 28 (the stage on the pages
-before sign in) · `--z-radius-full` 9999 (dots, pills).
+`--z-radius-sm` 4 (checkboxes, radio boxes, status badges and chips) ·
+`--z-radius-md` 8 (buttons, icon controls, text fields, selects, textareas and
+boxes inside a card) · `--z-radius-lg` 12 (dialogs, panels, the terminal and the
+facts panel) · `--z-radius-xl` 14 (the stage on the pages before sign in, and
+the card beside it) · `--z-radius-full` 9999 (dots and circular indicators).
 
 Borders come in three weights and the choice between them is meaning, not
 taste. `--z-border-width` (1px) is the hairline that separates things belonging
@@ -546,6 +549,32 @@ actually put in one; a confirmation, a form, a table:
 `--z-width-dialog-sm|md|lg` (400/560/820) and `--z-width-drawer-sm|md|lg`
 (360/520/760). A public page, before anybody has signed in, is cut to
 `--z-width-public` (1120px), which its header, its stage and its footer share.
+
+The command centre has measures of its own, each used by more than one rule.
+`--z-command-ring` (9.25rem) is the hero ring's diameter, sized to be read from
+across a room. `--z-command-ring-phone` is three quarters of it, the ring
+below the phone breakpoint and the loading shape that stands in its place;
+`--z-command-ring-stroke` (0.625rem) is the width of its arc and its track.
+`--z-command-tile-height` (3.5rem) is every runner tile and free cell in a host
+lane, whatever it holds, so a lane's grid keeps its shape when a runner comes or
+goes and only the tile's colour and mark change. `--z-command-rail` (20rem) is
+the rail's width at desktop, which the deck also measures from, since the deck
+is laid beside the rail rather than in its grid so that each scrolls alone.
+`--z-tour-pager` (3.5rem) is the room a toured list (the deck, and a table in
+full-screen focus) keeps clear at its foot, and the length its last lines fade
+over, so the pager that floats there never covers a lane or a row.
+
+A host with nothing running on it is one line in the deck (its name, its note,
+its CPU and the free slots as a chip), so a quiet fleet is a short list and the
+working hosts are the tall ones. A fleet still taller than the deck is toured a
+page at a time, ten seconds a page, since nobody scrolls a wall: a page begins
+at the top of a lane, the foot fades instead of cutting a lane, and a pager
+says which hosts are on show and fills as the page's time runs out. The tour
+holds while the pointer or keyboard focus is on the deck or the pager and while
+its Pause is pressed, and under reduced motion a page is swapped rather than
+slid. The paging is `lib/tour` (`stops.ts` pure, `tour.svelte.ts` the running
+half) and the pager is `TourPager`; a table's focus view uses the same three in
+full screen, see *The list pages*.
 
 ### 1.5 Elevation
 
@@ -675,51 +704,94 @@ figures. A band takes one of four cuts, Slim, Compact, Standard or Expanded,
 chosen per page from the band itself or in Appearance; a size pressed on a band
 asks where it lands (this page, pages picked one at a time, or every page), so
 one deliberate answer serves every page that needs it. Each is switched off per
-page in Appearance (a list of hidden pages, so a band added later is on), and a
-phone never shows one. A band's dog is off by default, giving the sentence the
+page in Appearance (a list of hidden pages, so a band added later is on). A
+phone draws a band only to carry its picture, slim: the sentence, then the
+picture at the full width, with the figures in their own panel under it and the
+cut and the dismiss left to Appearance; a band with no picture, or with its
+picture switched off, is hidden on a phone as it always was, so the rows stay on
+the first screen. Below 1000px, a tablet included, a picture takes a row of its
+own under the sentence instead of standing beside it. A band's dog is off by default, giving the sentence the
 whole band, and can be switched on or drawn at a chosen size in Appearance (Auto
 follows the band's own size; Small, Medium and Large pin it); pressing the dog
 opens the same panel, with the same question about where. The choices follow
 the signed-in account, with the browser as the fallback. A figure a band carries
 is a way into the evidence it counts: pressing it narrows the list on this page
 and takes the reader to it, or opens the page that holds the list at that list,
-with the filter in the address. The wrong-address page uses the same stage with
-the dog.
+with the filter in the address. The Overview's band also carries the week as a
+punch card beside its sentence, where the dog stands when it is shown: seven
+rows of twenty-four squares, blue by how many jobs finished in the hour, an
+hour with failures punched through as the matrix draws one, the hours still to
+come faint, and the current hour outlined. It is the activity matrix's 7d range
+at a glance, in the stage's white and blue and nothing else; an hour of it
+hovered says the hour and its figures in the shared tooltip, as the matrix's
+squares do, and an hour of it pressed opens History with that hour selected. Every cut carries it, since the figures
+give even Slim the height for seven rows. The Hosts and Runners bands carry the
+same fourteen slots from two sides as a slot map: a row per host, a square per
+slot, solid while held, half-shade while starting, empty when free, dashed on a
+host no heartbeat has come from, and on Runners coloured by what the runner is
+doing (idle faint, draining hollow). Each row is a link to its host, and past
+seven hosts the rest are a count. Pools draws each enabled pool as a bar, busy
+over live against its ceiling with the floor as a tick, the one at its ceiling
+first and edged in white; Queue draws the last hour as two sparklines, waiting
+and running, from the minute samples the fleet trend reads, with the newest
+point the band's own figures; Usage draws the chosen range's execution hours as
+one column per interval of the report the page already holds. Jobs draws today
+alone as the punch card's one row, larger, and an hour pressed narrows the list
+to the jobs that finished in it, which is how the square counts them; Providers draws a square per machine a provider may own against its
+ceiling, owned solid, on the way half-shade, leaving faint, headroom hollow and
+one that needs review punched through; Installations draws each App's remaining
+API quota as a bar, lowest first, edged in white below the tenth the band's own
+figure counts as low; Kennel Club draws one square per repository, worst first,
+the named ones with their findings and the rest by state; Workflows draws the
+work in flight by repository, a square per job. Every picture on a stage keeps
+the same grammar, white and the brand's blue with a hole or an outline where a colour
+would otherwise carry it, so an operator who has read one can read them all.
+Like the dog, a picture can be switched off in Appearance, per page under Page
+bands or for every page at once, and the choice follows the account. The
+wrong-address page uses the same stage with the dog.
 
 Persistent left navigation, collapsible to icons only (persisted). Order is
 fixed, because muscle memory is the point:
 
 1. **Overview**: fleet health at a glance
-2. **Pools**: what runners to make
-3. **Runners**: what runners exist right now
-4. **Queue**: what is waiting for a runner, and why
-5. **Workflows**: what has run, one row per workflow run, each opening to the
+2. **Command centre**: the whole fleet on one screen, live, for a second
+   monitor or a wall. It is an immersive page at `/command`: it draws its own
+   bar (the wordmark, its name, the clock, Refresh, Full screen and Exit) in
+   place of the navigation, the top bar and the footer, and keeps the palette,
+   the problems drawer, the shortcut sheet and every shortcut. Exit returns to
+   the page it was opened from, or the Overview; `Esc` leaves full screen, then
+   closes an open overlay, then exits. It is not on the phone's bottom bar, only
+   in the menu More opens.
+3. **Pools**: what runners to make
+4. **Runners**: what runners exist right now
+5. **Queue**: what is waiting for a runner, and why
+6. **Workflows**: what has run, one row per workflow run, each opening to the
    jobs inside it. The job-level list is one step down, at `/jobs`: it is not
    in the navigation, but every link that names a job (the problems drawer's,
    the Overview's) lands there, and the two pages share their filters.
-6. **Usage**: runner-hours and job activity by pool, repository or workflow
-7. **Hosts**: where runners can go
-8. **Providers**: the infrastructure that machines are rented from
-9. **Installations**: GitHub App connections
-10. **Eli repairs**: review failed PR offers, follow what is running and what
+7. **Usage**: runner-hours and job activity by pool, repository or workflow
+8. **Hosts**: where runners can go
+9. **Providers**: the infrastructure that machines are rented from
+10. **Installations**: GitHub App connections
+11. **Eli repairs**: review failed PR offers, follow what is running and what
     happened, and set up the accounts and repositories behind them. It is one
     entry for four pages under `/repairs`: the hub, a failure at `/repairs/new`,
     one repair at `/repairs/<id>` and setup at `/repairs/setup`. The entry is lit
     on all four.
-11. **Migrate repositories**: move repositories off GitHub's runners onto this
+12. **Migrate repositories**: move repositories off GitHub's runners onto this
     fleet. The navigation shortens it to *Migrate*, because a nav label has to
     fit beside an icon in a 232px column; every other place that names the page
     (its heading, the palette, the shortcut sheet, the browser title) uses the
     full name.
-12. **Kennel Club**: which repositories could hurt the fleet or stop its CI
+13. **Kennel Club**: which repositories could hurt the fleet or stop its CI
     ([Kennel Club](kennel-club.md)). It is a section of pages, like Settings:
     *Standards* (the Overview and the list of Repositories, and each
     repository's own page) and, under *For assistants*, **AI Context**,
     preparing repositories for AI coding assistants, where explicit source access
     is separate from fleet permissions. AI Context has no section of its own, and
     `/ai-context` still reaches it.
-13. **Audit**: who did what
-14. **Settings**: a section of pages rather than one page: your account and
+14. **Audit**: who did what
+15. **Settings**: a section of pages rather than one page: your account and
     appearance; users and API tokens; the configuration, backups, updates and about.
     Each has an address of its own (`/settings/users`), the section's own rail
     lists them beside the page, and `/settings` alone goes to the first of
@@ -728,7 +800,8 @@ fixed, because muscle memory is the point:
     a phone the list leads with that identity as the card that opens Account.
 
 The sidebar reads the same order under four headings (*Fleet*, *Infrastructure*,
-*GitHub* and *Administration*, with the Overview standing alone at the top and
+*GitHub* and *Administration*, with the Overview and the command centre standing
+alone at the top and
 Administration pinned to the foot) so an entry is found by its neighbourhood
 rather than read for from the top. Collapsed, the headings become hairlines
 and nothing moves. The headings change nothing about the order or the `g`
@@ -799,14 +872,43 @@ The one page that has to earn the second monitor.
   The key runs under both, where it explains the squares rather than floating
   at the right with the white space in front of it. The component lives in
   `lib/insights/` because the Usage page draws its range with the same one.
+  The band's punch card is this grid's 7d range drawn small beside the hero's
+  sentence; an hour pressed there lands here, on that hour, so the two are one
+  view at two sizes rather than two views.
 * **Four live figures in the band**: queued jobs, running jobs, live runners and
   median queue wait. Running jobs is this fleet's busy runners, the rows the
   Runners page counts and the link opens; with other runners in scope it counts
   every job GitHub reports, and opens the Jobs page instead. Each figure is a
   way into the records it counts, as every band's figures are; the wait carries
   its p95 and the live figure the slots it fills.
-* **Per-pool utilisation bars**: busy / live, with the pool's min and max marked
-  so an operator can see a pool pinned at its ceiling.
+* **The body is a list of panels.** Under the band, the page is one grid drawn
+  from `web/src/lib/overview/panels.ts` in its order: the problems, the pools,
+  the failures, the running jobs beside the events, then History and the
+  diagnostics. A full panel spans both columns; a main panel and the side panel
+  after it share a row, two thirds and one third, each filling it; a phone is
+  one column in the same order. Every panel carries its icon in a tinted tile
+  beside its title (`Panel`'s `icon`), so the page has one card head and no
+  panel draws its own. The route lays nothing by hand, which is what lets the
+  arrangement be the operator's: **Arrange**, in the page header, puts a
+  toolbar over every card with a grip to drag it by, Move up, Move down and
+  Hide, a Show row in the place of each hidden panel, and a bar at the top with
+  how many are hidden, Reset layout and Done. A move changes the order only;
+  each panel keeps its column, so the jobs and the events share a row wherever
+  they stand together. The layout is kept with the account under `panels` in
+  the preference document (the browser's copy when nobody is signed in), read
+  as forgivingly as the bands: a panel a build no longer has is dropped, one it
+  gained is drawn in its default place, and the registry's own rules (the first
+  run hides the problems and the failures) still win over a layout. Appearance
+  lists the same panels as switches under **Overview panels**, with Reset
+  layout; the order is changed on the page itself, where the cards can be seen
+  moving.
+* **A card per pool**, as the mock draws it: the name, the floor and ceiling,
+  the state as a pill, Runners and Waiting as a pair of facts, and the busy
+  bar with the pool's min and max marked. A pool at its ceiling with work
+  waiting is marked three ways still: the card's pending edge, the badge, and
+  the waiting figure saying "and nowhere to run". Six cards at most; the rest
+  are "and N more pools", a link to the Pools page, so a large fleet's Overview
+  stays one screen.
 * **Recent events**, a reverse-chronological list of what has happened to the
   fleet, whatever kind of thing it was: the scheduler's decisions in its own
   words (*"scaled `linux-x64` 2 → 4: 3 jobs queued > 30s"*), how each job
@@ -829,7 +931,7 @@ The one page that has to earn the second monitor.
   else answers that, GitHub records both as *failure*.
 
   **Which kinds it carries is the operator's choice**, one switch per category
-  on *Settings → Events*, grouped under four headings and kept in the browser
+  on *Settings → Event feed*, grouped under four headings and kept in the browser
   like the theme. Two rules make
   that safe: the panel says how many kinds are switched off rather than
   quietly omitting them, and a category never reports a frame that carries no
@@ -847,13 +949,24 @@ The one page that has to earn the second monitor.
   first. How the last jobs ended was a second panel across the bottom of the
   page and is now part of the feed: two reverse-chronological lists on one
   page, each with its own idea of what belonged on it, was one list too many.
-* **Problems summary**: one line saying how many things need a person, worst
-  severity first, with a *Review* button that opens the problems drawer.
-  **When everything is fine it is a single quiet line, not an empty box and not
-  a green celebration.** It is a line rather than a list on purpose: the panels
-  above are what the page is for, and a configuration warning somebody chose
-  deliberately must not push the pools and the running jobs below the fold
-  every day.
+* **Needs attention**: a section shut by default whose header says what it
+  holds (how many of each severity, worst first, and the worst problem by
+  name, cut short at the line with the whole sentence in a tooltip), so the
+  page says what is wrong before anything is opened. Open, it is the worst
+  three problems as rows, each with its severity pill, the controller's fix,
+  an *Open* button to the thing it is about and the drawer's own dismiss menu
+  (snooze for a while, snooze every problem of this kind, dismiss until
+  resolved), so a decision made here means what it means in the drawer and is
+  listed there as dismissed. The header also carries *Dismiss all*, the same
+  menu as the drawer's header (snooze everything listed for 15 minutes, 1, 4
+  or 24 hours, or dismiss it all until resolved), whether the card is shut or
+  open; pressing it does not toggle the card. The card's own line ("and N more", or "Open the
+  drawer") opens the problems drawer for the rest; everything past three stays
+  the drawer's. Whether the section is open is remembered like the other
+  sections' choices. **When everything is fine it is a single quiet line, not an
+  empty box and not a green celebration.** A phone keeps the one-line summary
+  with its *Review* button, as before, under the slim band that carries the
+  week.
 * **Recent failures**: unresolved failures nobody has acknowledged, newest first, with the
   count in the panel's header and each row naming the repository, the workflow,
   the job and the step or fault it stopped at. A row opens the job's own drawer,
@@ -861,7 +974,8 @@ The one page that has to earn the second monitor.
   toast carrying the undo and the drawer able to put it back. It is a panel
   rather than a line like the problems summary, because each entry is a
   separate job with a separate thing to do about it and each leaves when
-  somebody acknowledges it or a newer run replaces it. Background GitHub checks
+  somebody acknowledges it, a newer run replaces it or its branch moves to
+  another commit. Background GitHub checks
   also remove fixed, superseded and closed PR failures; cancelled or skipped
   results are not proof of a fix. An unavailable GitHub read never resolves a
   failure. Opening a stale repair link explains what changed and offers the
@@ -901,6 +1015,107 @@ from hiding a real fault:
 Dismissed entries stay listed at the bottom of the drawer, dated, and can be
 restored one at a time or all at once.
 
+### The list pages
+
+A page whose body is a list (Runners, Queue, Pools, Audit, Jobs and
+Workflows) is, under its band, one card: the page's own
+icon in a tile, a count in small capitals over the title ("11 known, 9 live",
+absent until the stats have arrived), the search field and the menus opposite,
+the primary filter as `FilterChips` in a row of their own, and the grid bare
+inside, so the page shows one frame. The chips read and write the same query
+parameter the filter always had, so a pasted address and a band figure's link
+land where they did; their counts are the fleet's, so a pool or host filter
+takes them away rather than let them disagree with the rows. Everything that
+is context rather than the list (the Runners page's scope line, lifecycle and
+last day's activity) is folded under the card in one *Fleet context*
+disclosure, as the Overview folds its History, and a wide column the mock
+leaves out (Age and CPU on Runners, Labels on Jobs and Queue, the Backend,
+Platform, Idle timeout, Lifetime and Docker settings on Pools) is hidden by default and
+a click away in Columns, with a saved layout winning as it always has. The
+Pools chips are Enabled and Disabled, counted from the fleet's pools, one in
+force at a time as the `status` parameter always was; the size-class panel
+stays above the card, because it opens by itself when a change waits on an
+operator and a fold under the list would hide that. The Audit chips are the
+kinds of thing acted on, gathered from the rows the page has shown plus the
+one a pasted address names, uncounted because kinds are no endpoint of their
+own, and its eyebrow is how many events the filters leave, from the page the
+grid last fetched, absent over an error or an empty result. The Audit chips
+read a press through `pickOne` beside `FilterChips`: the chip that changed, or
+none. The Jobs chips are the page's status views (Needs attention, Running,
+Queued, Failed, Our failures, Finished), pressed one at a time with the All
+view as the All chip, each with its hint in the shared tooltip; Running and
+Queued carry the band's figures while nothing else narrows the rows, and a
+filter no view describes (two states at once, an outcome facet) leaves every
+chip unpressed, All included, as the row of buttons did. On a phone the row
+is one line that scrolls, because the page's rule is records first. Jobs keeps
+Labels a click away in Columns rather than on by default: for a job no pool
+claims the labels in the row are why, and the Unmatched state and the drawer
+say so without a column of every job's labels narrowing the ones an operator
+reads. Workflows draws the same chips over its runs with no counts at all,
+because the band's figures count jobs and its rows are runs, so no figure the
+page has would be true of them. A run's queue wait, which is its first job's
+wait, is also a click away rather than a default: the band already says how
+many jobs are waiting, and the per-job figure is on Jobs. The
+Queue's chips are the four provisioning statuses, counted from the list's own
+counts, with Ready, Run now and Paused pressed by default and Removed a press
+away; the job filters it shares with the Jobs page (`JobFilters`: the search,
+the menus, the date range and the fold a phone gives them) stay in their bar
+above the card, and only the controls that are the page's alone, the branch
+field, the saved views, Reset and the hint on how filters combine, sit opposite
+its title.
+
+Every list card's grid also has a **Focus** view: a link beside Columns, with
+the shared tooltip "Show only this table, full page", and `f` from the keyboard.
+It is `?focus=<grid id>` on the page's own address (the id, because a page can
+hold more than one grid), kept with the page's other query state, so it can be
+pasted, reloaded and reached with Back and Forward, and **Exit focus** is a link
+to the same address without that one parameter. The shell swaps the sidebar,
+the top bar, the phone's bottom bar and the footer for a slim bar (the page's
+name, the live indicator, `RefreshButton`, **Full screen** where
+`fullscreen.supported` says the browser allows it, with the command centre's
+wake lock, and Exit focus), and the grid's card fills the rest: its toolbar, its
+rows with the heading row held at the top while they scroll, and its
+pagination. The card's head does not come with it: the title, the search, the
+menus and the chips choose what the list shows, which is done on the whole
+page, and on a tablet they took half the screen from the rows. They are marked
+`data-focus-head` (a `Panel`'s header and chips row, a `FilterBar`'s controls)
+and hidden as a direct child of the card or of a kept element. It is the same
+page instance in the same
+route, so filters, sort, the column layout, the selection and any drawer or
+dialog carry across both ways. Nothing per page makes this work: the grid marks
+the elements between its card and `<main>` (`data-focus-path`), the card
+(`data-focus-unit`) and its own ancestors (`data-focus-fill`), and `app.css`
+hides every other child of the path while the root carries
+`data-table-focus`. A `Panel` says `data-grid-card` so a bare grid can find its card,
+and `data-focus-keep` keeps an element beside the card: `Dialog` and `Drawer`, so
+an overlay a page opens is not hidden with the page, and everything that narrows
+or explains the rows from outside the card, because a narrowed list with no sign
+of why is worse than a busier screen. That is `FilterBar`'s "filters in
+effect" row on every list page (one line, each filter removable, and nothing at
+all when none is on; a filter the card's own chips say, the Jobs and Workflows
+view and the Queue's status, is a chip there in focus only, `focusOnly`, since
+on the whole page the pressed chip already says it), the
+unmatched-jobs note, the Queue's selection across pages and the Kennel
+repositories' scope line; a kept element is a direct child of the path. The
+marks are counted (`FocusMarks` in `lib/table-focus.ts`), so on a page with two
+grids, Back from one's focus to the other's never takes off a mark the second
+still holds. Entering or leaving focus is announced as "Runners table, focus
+view" and "Runners, whole page", not as a page load; the keyboard lands on the
+bar's heading going in and on the Focus link coming out. A pasted or reloaded
+focus address keeps the chrome away from the first paint. `Esc` leaves the
+browser's full screen first, then closes the topmost overlay, then leaves focus.
+Focus in full screen is a table on a wall, so there, and only there, the rows
+are toured as the command centre's hosts are: a page of whole rows at a time
+under the held heading row, ten seconds each, the foot fading and a
+`TourPager` over it ("Runners 51 to 68 of 240"); after the last rows of the
+list's page the next page is fetched, and after the last page the first. It
+holds for the pointer, the keyboard's focus and Pause, and for anything in
+hand: a selection, an open row, the column chooser, a drawer or dialog. Out of
+full screen, and on a phone, the table stays still.
+On a phone the bar's controls are `--z-control-touch` tall and the rows flow,
+so the page under the bar scrolls them instead of a frame a few cards tall. The assistant steps aside in full screen, as on the
+command centre, and the component gallery, which has no shell, offers no Focus.
+
 ---
 
 ## 3. Component inventory
@@ -916,11 +1131,11 @@ rather than on the day it is written. Svelte 5 runes (`$state`, `$derived`,
 
 | Component | Notes |
 | --- | --- |
-| `Button` | variants: `primary`, `secondary`, `ghost`, `danger`; sizes `sm`, `md`, and `lg` for the sign-in form alone; `loading` swaps the label for a spinner without changing width. `help` is a sentence in the shared tooltip; `reason`, with `disabled`, says why it cannot be used and keeps it reachable (see *Help*) |
-| `IconButton` | square, always has an `aria-label`, which is also the heading of its tooltip. `help`, `keys` and `reason` add a sentence, the keys that do the same and why it is unavailable |
-| `Input`, `Textarea`, `Select`, `Switch`, `Checkbox`, `RadioGroup` | all support `error` and `hint`; the error is announced with `aria-describedby`. `Input` has the same three sizes as `Button` |
+| `Button` | every variant uses the medium radius; `primary` is Runner Blue under Zoomies Black (7.3:1), so the darkened accent is kept for links, the active entry and focus; variants: `primary`, `secondary`, `ghost`, `danger`; sizes `sm`, `md`, and `lg` for the sign-in form alone; `loading` swaps the label for a spinner without changing width. `help` is a sentence in the shared tooltip; `reason`, with `disabled`, says why it cannot be used and keeps it reachable (see *Help*) |
+| `IconButton` | uses the medium radius, always has an `aria-label`, which is also the heading of its tooltip. `help`, `keys` and `reason` add a sentence, the keys that do the same and why it is unavailable |
+| `Input`, `Textarea`, `Select`, `Switch`, `Checkbox`, `RadioGroup` | all support `error` and `hint`; the error is announced with `aria-describedby`. `Input` has the same three sizes as `Button`; a text field, a select and a textarea share the medium radius with their buttons |
 | `Field` | label + control + hint + error; the only way form controls are laid out |
-| `Badge` | status pill: colour **and** shape from the state map |
+| `Badge` | status badge with the small radius: colour **and** shape from the state map |
 | `StatusDot` | the shape half of the state encoding, reusable inline |
 | `Tooltip` | the one hover and focus help, on one bubble (`TooltipBubble`) and one set of timing rules (`lib/tooltip.ts`); never the only place information lives. Plain help is a `title` heading, a `text` sentence, a `reason` and the `keys` that do the same thing; `text` is also what assistive technology gets, linked to the control with `aria-describedby`. An optional `content` snippet draws a richer card for sighted readers, with `text` as its one-sentence copy. What it wraps has to be something a keyboard reaches, or focus opens nothing; a card that carries figures also opens on a tap, which has no hover. See *Help* |
 | `Segmented` | one choice among a few as one control, `aria-pressed` on the one in force: the activity matrix's ranges, the fleet trend's windows, the usage chart's two measures |
@@ -932,7 +1147,9 @@ rather than on the day it is written. Svelte 5 runes (`$state`, `$derived`,
 | `Toast` | bottom-right, `aria-live="polite"` (`assertive` for errors), auto-dismiss except on error |
 | `Skeleton` | **the only loading affordance for content.** Spinners are for in-flight *actions* only |
 | `EmptyState` | icon + one sentence of what this is + the action that fills it; a `visual` snippet replaces the icon disc where artwork is wanted, as the not-found page does with the mark |
-| `CopyButton` | wraps any ID; announces "copied" to screen readers |
+| `CopyButton` | wraps any ID; announces "copied" to screen readers; uses the medium radius even when it is the icon alone |
+| `Terminal` | a command the operator runs somewhere else, in the window they will run it in: a bar with a title, the command in the mono face on the dark stage, a `facts` slot the full width of the command beneath it, then the copy control and a line of fine print; a long command wraps inside it. `AddHostFlow`, `HostDoctorCommand` and `RunsOnPreview` draw it |
+| `Facts` | a block of facts about one thing on the dark stage: a definition list in two columns, one on a phone, with a value in the mono face or with its status pill after it. The version selected for a new host is the first to use it |
 | `RelativeTime` | "4m ago", the exact local time and the ISO timestamp in the tooltip, updates itself |
 | `Duration` | humanised, tabular numerals |
 | `Sparkline` | inline SVG, no chart library, `role="img"` with a text summary |
@@ -945,9 +1162,11 @@ rather than on the day it is written. Svelte 5 runes (`$state`, `$derived`,
 
 | Component | Notes |
 | --- | --- |
-| `DataGrid` | TanStack Table core + our own markup. Server-side pagination, sorting and filtering; column show/hide, width and order persisted per grid; a column's `help` makes its heading a dotted-underline button that opens a sentence; sticky header; row selection with a bulk action bar; full keyboard navigation (`↑ ↓` rows, `Enter` opens, `Space` selects, `Shift+↑/↓` range). Defaults fit the frame; an explicitly widened layout scrolls inside its own frame, see *Tables use the space they need* |
+| `DataGrid` | TanStack Table core + our own markup. Server-side pagination, sorting and filtering; column show/hide, width and order persisted per grid; a column's `help` makes its heading a dotted-underline button that opens a sentence; sticky header; row selection with a bulk action bar; full keyboard navigation (`↑ ↓` rows, `Enter` opens, `Space` selects, `Shift+↑/↓` range). Defaults fit the frame, and columns that leave part of it empty share the rest out among those nobody sized; an explicitly widened layout scrolls inside its own frame, see *Tables use the space they need*. `bare` drops its own border, radius and background for a grid drawn inside a `Panel`, so a list card is one frame. `fill={false}` keeps its columns at their own widths. Every grid has a Focus view, see *The list pages* |
 | `RowActions` | a row's actions as buttons rather than a menu, as an ARIA toolbar: one tab stop per row, `← →` along it, and every button's name carries what it acts on |
 | `FilterBar` | chips for active filters, each individually removable, plus a clear-all |
+| `FilterChips` | a list's primary filter as a row of compact chips: All, then one per value with its count when the count is true of the rows under it; more than one in force at once, each saying so with `aria-pressed`, a tick and the weight of its words, never by colour alone; a chip may carry a `hint` in the shared tooltip, a row may be drawn with nothing pressed (`none`) when the filter in force is one no chip can say, and at a phone's width the row is one line that scrolls sideways, on every list alike, so a row of seven never wraps to three lines before the first record. The Runners page's states are the first |
+| `Panel` | a titled card: a heading, an optional `icon` in a tinted tile, an optional `eyebrow` in small capitals above the heading (a count or a scope), a `description` under it, `actions` opposite, an optional `toolbar` row between the head and the body for a list's filter chips, and `flush` for a body that draws its own rows. The Overview's cards and the list card are all this |
 | `PageHeader` | title, subtitle, breadcrumb, primary action, and the refresh button where the page passes `onrefresh` |
 | `RefreshButton` | the one refresh: registers the page's handler so the button, `R` and the palette all run it; turning icon while it works |
 | `MetricTile` | number, label, delta, sparkline |
@@ -959,7 +1178,7 @@ rather than on the day it is written. Svelte 5 runes (`$state`, `$derived`,
 | `MemoryBar` | `lib/runners/`. A runner's memory as one bar: guaranteed, lent, swap (hatched, so it cannot be mistaken for the solid fill where colour is lost) and a tick at the ceiling. `aria-hidden`: the figures beside it carry the meaning |
 | `RunnerTimeline` | `lib/runners/`. One row per state with how long the runner stayed there, reconstructed from the four timestamps a runner row carries -- and it says so, rather than letting an operator read it as an audit trail |
 | `Wizard` | a flow of steps that is genuinely a sequence; the AI Context setup, the provider form, the migration; on a phone its footer stays pinned above the bottom bar. The provider form also sets `jumpable`, so each stage in the list but the current one is a button that goes straight to it; the current stage is plain text with `aria-current` on its list item, because a button that did nothing would be a dead tab stop. A pool is not one: see [the pool editor](#the-pool-editor) |
-| `PublicFrame`, `SplitPage`, `BrandStage`, `ThemeSwitch` | `lib/public/`. The frame every page before sign in shares. `PublicFrame` is the header (paw and wordmark, with the appearance switch drawn at the right but read after the page, so a person who came to sign in is on the first field), the page, and a Zoomies Black footer panel with the build, the links and the credit, all on `--z-width-public`. `SplitPage` is the stage beside the column a person acts in, and a strip above it on a phone. `BrandStage` is the rounded panel holding the dog, an eyebrow, a headline (a string or its lines, optionally with a line in the runner blue), a blue rule and a sentence; `wide` makes it a band with its headline as the page's h1, as on the status page. A band makes its dog a control with `artAction`, which opens the panel that resizes or removes it; the stage itself still has no opinion about what that panel does. `ThemeSwitch` is the three-way appearance choice as icons in a pill, with a native `title` and not the shared tooltip, because the status page that uses it is held to a few kilobytes. None of them imports the preference store or the API client, so the status page can; the dog is drawn by `LogoArt`, which is told its backdrop, where `Logo` asks the operator's preference |
+| `PublicFrame`, `SplitPage`, `BrandStage`, `ThemeSwitch` | `lib/public/`. The frame every page before sign in shares. `PublicFrame` is the header (paw and wordmark, with the appearance switch drawn at the right but read after the page, so a person who came to sign in is on the first field), the page, and a Zoomies Black footer panel with the build, the links and the credit, all on `--z-width-public`. `SplitPage` is the stage beside the column a person acts in, and a strip above it on a phone. `BrandStage` is the rounded panel holding the dog, an eyebrow, a headline (a string or its lines, optionally with a line in the runner blue), a blue rule and a sentence; `wide` makes it a band with its headline as the page's h1, as on the status page. A band makes its dog a control with `artAction`, which opens the panel that resizes or removes it; the stage itself still has no opinion about what that panel does. `ThemeSwitch` is the three-way appearance choice as icons in a control with the medium radius, with a native `title` and not the shared tooltip, because the status page that uses it is held to a few kilobytes. None of them imports the preference store or the API client, so the status page can; the dog is drawn by `LogoArt`, which is told its backdrop, where `Logo` asks the operator's preference |
 
 ### The log viewer
 
@@ -1023,7 +1242,8 @@ So the control is one control, in one place, everywhere it means anything:
 
 * `PageHeader` renders it, first in the actions row, ahead of the page's own
   actions. It is a `secondary` button, never the primary one; the primary
-  action changes the fleet, not the view of it.
+  action changes the fleet, not the view of it. An immersive page, which has
+  no `PageHeader`, draws `RefreshButton` in its own bar, first of its controls.
 * A page declares what refreshing means for it by passing `onrefresh`, and
   `RefreshButton` registers that with `lib/state/refresh.svelte.ts`, which is
   also what the `R` shortcut and the palette entry run. The button and the key
@@ -1169,9 +1389,11 @@ total is zero.
 
 Everything reachable, in a sensible order, with a visible focus ring
 (`2px` `--z-accent`, `2px` offset, never removed). `Cmd/Ctrl+K` palette,
-`g` then `o/p/r/q/w/j/u/h/v/i/m/k/a/s` to jump between sections (`j` is the Jobs
-list, one step down from Workflows), `/` focuses the current page's search, `R` refreshes it, `?` opens the shortcut sheet, `Esc` closes the
-topmost layer, and a tooltip is the first thing it closes. While a dialog, drawer, menu or the palette is open, `Esc` is
+`g` then `o/d/p/r/q/w/j/u/h/v/i/m/k/c/a/s` to jump between sections (`d` is the
+command centre, `j` is the Jobs list, one step down from Workflows, and `c` is
+AI Context), `/` focuses the current page's search, `R` refreshes it, `?` opens the shortcut sheet, `f` shows only
+the page's table, full page, or comes back from it (see *The list pages*),
+`Esc` closes the topmost layer, and a tooltip is the first thing it closes. While a dialog, drawer, menu or the palette is open, `Esc` is
 the only one of these the shell answers; the rest belong to the overlay, so a
 `g r` typed into a confirmation cannot navigate away from the thing being
 confirmed. Tab stays inside the innermost open overlay, and everything outside
@@ -1192,6 +1414,17 @@ There are three kinds of content, and one bubble under all of them:
 | Plain help | an optional heading, one sentence, an optional reason and the keys that do the same thing | the sidebar, icon buttons, row actions and menu items, `Badge`, `RelativeTime`, truncated values, grid headings |
 | Rich card | a `content` snippet with a layout of its own; `text` stays its one-sentence copy | the runner state card, the memory badges, the host memory ledger, the lifecycle flow, pool risks, field help, setting sources, backup badges |
 | Data card | a rich card that is not interactive and opens with no wait | the activity matrix |
+| Structured card | `detail`: a title and a short list of label and value rows, drawn as a heading and a `<dl>` in the wide bubble, every value as text; with no `text`, the card read as sentences is the description | the command centre's tiles, lanes, figures, rail rows and ticker |
+
+Reach for the structured card when the help is a handful of facts about one
+thing (a runner, a host, a job) rather than a sentence, and keep it to what is
+known: a row whose value is unknown is left out, never drawn empty. The item
+stays one link or one button with no control in the card, and the rows come
+from a pure function a unit test reads (`lib/command/tips.ts` for the command
+centre). A card that reads a clock is given as a function, which only the open
+bubble calls, with a short steady `text` as its description, so a page of them
+does no work for bubbles nobody has opened and no description ticks.
+`attachTip` takes the same `detail`.
 
 The heading is shown only for a control that does not show its own name: an icon
 button's label, a collapsed sidebar entry's page. When there is a heading the
@@ -1317,13 +1550,29 @@ other side and carries a comment saying so.
 
 ### Tables use the space they need
 
-Tables begin at content-relevant widths rather than stretching a short state,
-date or action column merely to fill the frame. When those useful widths fit,
-unused room remains at the end of the table instead of being hidden inside its
-columns. When the defaults need more room they still divide the frame, and the
-narrow-desktop priorities keep the page readable without a page-level
-scrollbar. `web/tests/tables.spec.ts` checks the page itself at 1440, 1180,
-1179, 768, 412 and 360 pixels.
+A grid fills the width it is given. Its columns begin at the useful widths
+they declare, and when those add up to less than the frame the spare is shared
+out, in proportion, among the columns the operator has not sized by hand; when
+every column that could take it has been sized, the last flexible one takes it
+all. The tick and the actions column never grow, because a control column wider
+than its controls is empty space beside a checkbox. The shared-out width is
+worked out when the grid is drawn (`shareWidth` in
+`web/src/lib/actions/shareWidth.ts`, read by a unit test) and is never stored,
+so the saved layout is only what the operator chose, and a window resize, the
+sidebar collapsing or a column shown, hidden or resized shares it again. A strip
+of nothing down the right of a list read as a page that had not finished
+drawing, and every grid here is a working list; a page that wants a short grid
+left at its own widths passes `fill={false}`. The hand-written record tables
+below keep the older rule: they begin at the width their content measures, and
+unused room remains at the end of the table rather than stretching a short
+state or date column across the frame. When the defaults need more room they
+still divide the frame, and the narrow-desktop priorities keep the page
+readable without a page-level scrollbar. `web/tests/tables.spec.ts` checks the
+page itself at 1440, 1180, 1179, 768, 412 and 360 pixels, and
+`web/tests/column-layout.spec.ts` that a grid at 1920 reaches its frame's right
+edge, before and after a column is dragged narrower. A grid in its focus view
+(see *The list pages*) fills its frame the same way; the frame is simply the
+page.
 
 Five things make it fit, in this order:
 
@@ -1527,7 +1776,8 @@ never from a design file or a retouched page. `make screenshots` builds, boots
 a controller with the demo fleet (`ZOOMIES_SEED_DEMO`) and authentication on,
 signs in as a freshly bootstrapped administrator, and photographs every page in
 both themes at 1440×900 on a 2× display, plus the sign-in page from a browser
-that was never given the session, and the Overview on a phone. The
+that was never given the session, and the Overview and the command centre on a
+phone. The
 files are lossless WebP. The script is `web/tests/support/screenshots.mjs`,
 and it needs Pillow (`pip install pillow`) to encode them.
 
@@ -1544,9 +1794,10 @@ refreshes `design/theme-review/gallery/`; see the README beside those files.
 
 ### Eli's contextual assistant
 
-Every user can open Eli from the circular dog button on any page. Drag the
-identity in the panel header to move it, or focus it and use arrow keys (Shift
-for larger steps). The panel stays within the viewport when moved or resized;
+Every user can open Eli from the Ask Eli button in the top bar. The command
+centre, which has no top bar, keeps the circular dog button on a desktop and
+puts the same button in its own bar on a phone. Drag the identity in the panel
+header to move it, or focus it and use arrow keys (Shift for larger steps). The panel stays within the viewport when moved or resized;
 left and right placement reset its position. Thinking is the avatar's own dog icon
 and two paw prints on a short track, and nothing else moves: each of its six
 routines (zoomies, fetch, sniffing, pouncing, a happy wiggle and chasing circles)
@@ -1572,8 +1823,8 @@ provider. Installation provider management retains its administrator gate.
 
 `web/src/lib/assistant/AskEli.svelte` is the shared contextual action. It wears
 the avatar's own tint (`--z-accent` on `--z-accent-subtle`, ringed by
-`--z-accent-border`), so the button on a page and the dog in the corner are
-plainly the same way to reach Eli, and it wiggles once when a page first shows
+`--z-accent-border`), so the button on a page and the Ask Eli button in the top
+bar are plainly the same way to reach Eli, and it wiggles once when a page first shows
 it and again under the pointer so a person who has never noticed it does; a list
 of them arrives on three staggered beats rather than in unison, and reduced
 motion stops all of it. Supply an

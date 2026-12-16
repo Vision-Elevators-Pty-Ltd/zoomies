@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
@@ -225,6 +226,14 @@ type Info struct {
 	// not say, which includes every backend that is not a container runtime.
 	CPUs     int   `json:"cpus,omitempty"`
 	MemoryMB int64 `json:"memory_mb,omitempty"`
+	// OS and Arch are the platform the runtime runs containers on, as it
+	// reported them (its OSType, and its architecture as amd64 or arm64). They
+	// are what a container runner really is, which need not be the agent's own
+	// platform: Docker Desktop on a Mac runs Linux containers. Empty where the
+	// daemon did not say, which includes every backend that is not a
+	// container runtime.
+	OS   string `json:"os,omitempty"`
+	Arch string `json:"arch,omitempty"`
 	// Limits is whether the daemon can apply a CPU quota, a memory limit and
 	// a pids limit. A daemon that cannot apply a quota refuses the container
 	// outright rather than ignoring the request, so the controller reads this
@@ -303,6 +312,11 @@ type Spec struct {
 	DaemonSharePercent       int `json:"daemon_share_percent,omitempty"`
 	DaemonCPUSharePercent    int `json:"daemon_cpu_share_percent,omitempty"`
 	DaemonMemorySharePercent int `json:"daemon_memory_share_percent,omitempty"`
+	// PairSize says the typed CPUs and memory are the size of the runner and its
+	// daemon together, divided by the shares above rather than given whole to
+	// both (pairLimits). An agent that predates it gives both halves the whole
+	// figure, as it always has.
+	PairSize bool `json:"pair_size,omitempty"`
 	// DinDSharedLimit puts a docker-in-docker runner and its sidecar under one
 	// parent cgroup holding the pair's size between them (see
 	// store.Resources.DinDSharedLimit). An agent that predates it gives each
@@ -444,6 +458,19 @@ type Backend interface {
 	// List returns every workload this backend owns, including ones the agent
 	// has forgotten about. The agent uses it to reap orphans after a restart.
 	List(ctx context.Context) ([]Workload, error)
+}
+
+// MergeWorkerRunner is implemented by a container backend that can run the
+// bounded Git worker image against a prepared workspace.
+//
+// The workspace is mounted at /work. It holds request.json, which names the
+// repository at /work/repository and its three pinned commits, and the worker
+// writes its one answer to answer.json beside it. The backend creates, waits
+// for and removes the container; the caller owns the workspace and everything
+// in it. A backend that cannot run a container does not implement this, and the
+// agent reports the merge as unsupported rather than pretending it ran.
+type MergeWorkerRunner interface {
+	RunMergeWorker(ctx context.Context, image, workspace string) ([]byte, error)
 }
 
 // WorkerProber inspects the runner workload without executing a command in it.
@@ -614,6 +641,22 @@ func NewRegistry(bs ...Backend) *Registry {
 			r.backends[b.Kind()] = b
 		}
 	}
+	var peers []*DockerBackend
+	kinds := r.Kinds()
+	sort.Slice(kinds, func(i, j int) bool { return kinds[i] < kinds[j] })
+	seen := map[*DockerBackend]bool{}
+	for _, kind := range kinds {
+		if c, ok := r.backends[kind].(interface{ cacheBackend() *DockerBackend }); ok {
+			b := c.cacheBackend()
+			if !seen[b] {
+				peers = append(peers, b)
+				seen[b] = true
+			}
+		}
+	}
+	for _, b := range peers {
+		b.cachePeers = peers
+	}
 	return r
 }
 
@@ -624,6 +667,58 @@ func (r *Registry) Get(k store.BackendKind) (Backend, error) {
 		return nil, fmt.Errorf("%w: %s", ErrUnavailable, k)
 	}
 	return b, nil
+}
+
+// Close stops what the backends run on the host for their runners, which a
+// runner does not need to survive an agent restart: a backend that runs
+// nothing of its own has nothing to stop. It never touches a runner.
+func (r *Registry) Close() {
+	if r == nil {
+		return
+	}
+	for _, b := range r.backends {
+		if c, ok := b.(interface{ Close() }); ok {
+			c.Close()
+		}
+	}
+}
+
+// CacheStats reports what the backends' cache services have done, by pool. A
+// backend that runs none contributes nothing, and a host that runs none returns
+// nil, which a heartbeat leaves out. A pool is on one backend, so rows are not
+// merged; if one were on two, the controller sums them.
+func (r *Registry) CacheStats() []CacheStats {
+	if r == nil {
+		return nil
+	}
+	var out []CacheStats
+	for _, b := range r.backends {
+		if cs, ok := b.(CacheStatser); ok {
+			out = append(out, cs.CacheStats()...)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PoolID < out[j].PoolID })
+	return out
+}
+
+// RegistryMirrorReport reports what this host's registry mirror has done, holds
+// and has wrong with it, or nil when no backend has one on, which a heartbeat
+// leaves out. A host has one mirror: only the Docker backend runs sidecars, so
+// only its mirror is ever on, and the first one that reports is the one sent.
+func (r *Registry) RegistryMirrorReport() *RegistryMirrorReport {
+	if r == nil {
+		return nil
+	}
+	kinds := r.Kinds()
+	sort.Slice(kinds, func(i, j int) bool { return kinds[i] < kinds[j] })
+	for _, k := range kinds {
+		if rp, ok := r.backends[k].(RegistryMirrorReporter); ok {
+			if rep := rp.RegistryMirrorReport(); rep != nil {
+				return rep
+			}
+		}
+	}
+	return nil
 }
 
 // Kinds returns the registered backend kinds.

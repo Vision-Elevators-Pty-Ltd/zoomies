@@ -91,6 +91,69 @@ test('the sidecar shares are sent only for a host-sized Docker-in-Docker pool, e
   }
 });
 
+// pair_size is set through the API or the CLI, and the editor has no control
+// for it. The API replaces a pool's resources whole on a save, so a draft that
+// did not carry it would drop it the first time anyone saved the pool from the
+// page, whatever they were editing, and its runners would go back to being
+// given the whole figure in both containers and charged twice.
+test("a fixed pool that is the pair's size keeps pair_size and its shares through a save", () => {
+  const pool = {
+    backend: 'docker',
+    docker_mode: 'dind',
+    sizing: 'fixed',
+    resources: {
+      cpus: 4,
+      memory_mb: 8192,
+      pair_size: true,
+      daemon_cpu_share_percent: 70,
+      daemon_memory_share_percent: 35,
+    },
+  } as Pool;
+  const draft = draftFromPool(pool);
+  assert.equal(draft.pair_size, true);
+  assert.equal(draft.sizing, 'fixed');
+  const body = toPoolBody({
+    ...draft,
+    name: 'zoomies-dind',
+    installation_id: 'ins_1',
+    labels: ['x'],
+  });
+  assert.equal(body.resources?.pair_size, true);
+  assert.equal(body.resources?.cpus, 4);
+  assert.equal(body.resources?.memory_mb, 8192);
+  assert.equal(body.resources?.daemon_cpu_share_percent, 70);
+  assert.equal(body.resources?.daemon_memory_share_percent, 35);
+});
+
+test('pair_size is sent only for a fixed Docker-in-Docker pool', () => {
+  assert.equal(draftFromPool({ resources: {} } as Pool).pair_size, false);
+  for (const over of [
+    { docker_mode: 'dind' as const, sizing: 'automatic' as const },
+    { docker_mode: 'none' as const, sizing: 'fixed' as const, cpus: '2', memory_mb: '4096' },
+    {
+      docker_mode: 'dind' as const,
+      sizing: 'fixed' as const,
+      cpus: '2',
+      memory_mb: '4096',
+      backend: 'podman' as const,
+    },
+  ]) {
+    const body = toPoolBody(valid({ pair_size: true, daemon_cpu_share: '70', ...over }));
+    assert.equal(body.resources?.pair_size, undefined, JSON.stringify(over));
+  }
+  const notPair = toPoolBody(
+    valid({
+      docker_mode: 'dind',
+      sizing: 'fixed',
+      cpus: '2',
+      memory_mb: '4096',
+      daemon_cpu_share: '70',
+    }),
+  );
+  assert.equal(notPair.resources?.pair_size, undefined);
+  assert.equal(notPair.resources?.daemon_cpu_share_percent, undefined);
+});
+
 // A PATCH reads an absent key as "leave it alone", so on an edit an emptied
 // field has to be sent empty -- otherwise clearing the image is a change the
 // server never hears about while the toast says it was saved.
@@ -189,7 +252,13 @@ test('a draft made from a pool and sent back says what the pool said', () => {
     ephemeral: true,
     host_selector: { arch: 'amd64' },
     runner_settings: { provision_timeout: '45m' },
-    cache: { enabled: true, scope: 'pool', source: '/var/cache/zoomies', tools: false },
+    cache: {
+      enabled: true,
+      scope: 'pool',
+      source: '/var/cache/zoomies',
+      tools: false,
+      service: false,
+    },
     cpu_burst: { mode: 'off', size_for_ceiling: false },
     memory_burst: { mode: 'automatic', max_memory_mb: 24576, spill_mb: 2048 },
   } as Pool;
@@ -488,4 +557,24 @@ test('the sidecar image is sent only for a pool that runs a sidecar', () => {
   });
   assert.equal(none.dind_image, '');
   assert.equal('dind_image' in toPoolBody(valid({ docker_mode: 'none', dind_image: 'x' })), false);
+});
+
+test('the cache service is sent only for a container runner with the cache on', () => {
+  const base = draftFromPool({
+    id: 'pool_1',
+    name: 'p',
+    backend: 'docker',
+    cache: { enabled: true, scope: 'pool', tools: false, service: true },
+  } as Pool);
+  assert.equal(base.cache_service, true);
+  assert.equal(toPoolBody(base, { complete: true }).cache?.service, true);
+  // The server refuses these two, so the draft never sends them.
+  assert.equal(
+    toPoolBody({ ...base, cache_enabled: false }, { complete: true }).cache?.service,
+    false,
+  );
+  assert.equal(
+    toPoolBody({ ...base, backend: 'process' }, { complete: true }).cache?.service,
+    false,
+  );
 });

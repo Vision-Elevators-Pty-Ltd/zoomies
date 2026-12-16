@@ -376,6 +376,16 @@
         description="What setup-python, setup-node, setup-go and setup-java download is kept in the host's shared folder for the next runner, within the same boundary. A job that can write to it can replace a tool the next job runs."
         onchange={() => touch('cache.tools')}
       />
+      <!--
+        What an action saves, a later job restores, so this one says that too.
+        It needs no change to a workflow, which is the point of it.
+      -->
+      <Checkbox
+        bind:checked={draft.cache_service}
+        label="Serve the Actions cache from the host"
+        description="actions/cache and the setup-* actions' own caches are kept on the host instead of in GitHub's service, with no change to any workflow; artifacts still go to GitHub, and so does an image build's type=gha layer cache unless the pool sets ZOOMIES_CACHE_SERVICE_BUILDX. A job that can write to it can plant an entry the next job restores, so keep untrusted pull requests on a pool of their own. A host that cannot run it leaves the runner on GitHub's cache."
+        onchange={() => touch('cache.service')}
+      />
     {/if}
     <div class="pair">
       <Field
@@ -420,7 +430,7 @@
     <Field
       label="Cache size limit"
       error={errors['cache.size_limit']}
-      hint="Kept by evicting whole entries, least recently used first, between one runner and the next."
+      hint="One limit on each host for this pool's package, tool and Actions service caches together. The oldest entries go when nothing is using the cache, so running jobs can take it over the limit for a while. Zero leaves packages and tools unlimited; the Actions service cache then keeps to 10 GiB."
     >
       {#snippet children({ id, describedBy })}
         <QuantityField
@@ -446,9 +456,9 @@
           <p class="callout-title">More cache than the smallest host can spare</p>
           <p>
             {room?.smallest_disk_host} has {formatMegabytes(room?.smallest_disk_mb ?? 0)} free behind
-            its work directory, and this cache may grow to {gbLabel(cacheLimitGb)}. Eviction happens
-            between one runner and the next, so the disk fills first, and a host at or below its
-            disk reserve takes no runner of any pool, not just this one.
+            its work directory, and this cache may grow to {gbLabel(cacheLimitGb)}. Entries are
+            evicted only when nothing is using the cache, so the disk fills first, and a host at or
+            below its disk reserve takes no runner of any pool, not just this one.
           </p>
         </div>
       </div>

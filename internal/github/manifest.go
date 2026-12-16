@@ -137,21 +137,35 @@ func Manifest(o ManifestOptions) ([]byte, error) {
 		redirect = o.SetupURL
 	}
 
+	perms := manifestPermissions(o)
+
+	// workflow_job queues jobs, and every other delivery would be parsed and
+	// dropped. issue_comment carries a maintainer's /eli fix request, and GitHub
+	// refuses a manifest that subscribes to it without Issues access ("Default
+	// events are not supported by permissions: issue_comment"), which would stop
+	// an App being created at all. Pull requests access does not count, although
+	// the event also covers comments on pull requests: GitHub's webhook reference
+	// asks for at least read-level access to the Issues permission, and a
+	// manifest holding pull_requests:write without it is refused.
+	// manifestPermissions adds Issues read wherever Pull requests is asked for,
+	// so the event is subscribed exactly when Issues is held.
+	events := []string{"workflow_job"}
+	if perms["issues"] != "" {
+		events = append(events, "issue_comment")
+	}
+
 	m := manifest{
 		Name: name,
 		URL:  o.URL,
 		// No secret is sent: GitHub generates one for a manifest-created App
 		// and returns it through the conversion, which Zoomies then seals.
-		HookAttributes: hookAttributes{URL: o.WebhookURL, Active: true},
-		RedirectURL:    redirect,
-		SetupURL:       o.SetupURL,
-		Description:    "Self-hosted runner fleet managed by Zoomies.",
-		Public:         o.Public,
-		// workflow_job queues jobs; issue_comment carries a maintainer's /eli
-		// fix request. Those are the only two Zoomies acts on, and every other
-		// delivery would be parsed and dropped.
-		DefaultEvents:      []string{"workflow_job", "issue_comment"},
-		DefaultPermissions: manifestPermissions(o),
+		HookAttributes:     hookAttributes{URL: o.WebhookURL, Active: true},
+		RedirectURL:        redirect,
+		SetupURL:           o.SetupURL,
+		Description:        "Self-hosted runner fleet managed by Zoomies.",
+		Public:             o.Public,
+		DefaultEvents:      events,
+		DefaultPermissions: perms,
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -214,6 +228,13 @@ func manifestPermissions(o ManifestOptions) map[string]string {
 		p["contents"] = "write"
 		p["pull_requests"] = "write"
 		p["workflows"] = "write"
+	}
+	if p["pull_requests"] != "" {
+		// Read access to Issues is what GitHub requires before it delivers
+		// issue_comment, the event that carries a /eli request on the pull
+		// requests this App can already open. Read only: nothing here writes an
+		// issue.
+		p["issues"] = "read"
 	}
 	if o.KennelFiles && p["contents"] == "" {
 		// Write, which the migration wizard holds, includes read, so only an App
@@ -298,7 +319,17 @@ func ExchangeManifestCode(ctx context.Context, apiBaseURL, code string) (*Manife
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
-	client := &http.Client{Timeout: defaultHTTPTimeout}
+	// Redirects are refused: the single-use code sits in the URL path and the
+	// answer carries the App's private key and secrets, so following one would
+	// hand both to whatever address the hop chose. GitHub's manifest conversion
+	// endpoint has no business redirecting; a redirect here is a proxy, a
+	// misconfiguration or something worse, and worth stopping on.
+	client := &http.Client{
+		Timeout: defaultHTTPTimeout,
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			return fmt.Errorf("the manifest exchange was redirected to %s, which is not followed: give the controller GitHub's own api base url", req.URL.Host)
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("github: exchange manifest code: cannot reach %s: %w", base, err)

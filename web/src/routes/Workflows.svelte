@@ -21,9 +21,10 @@
 -->
 <script lang="ts">
   import PageBand from '$lib/bands/PageBand.svelte';
+  import BandInFlight from '$lib/bands/BandInFlight.svelte';
   import { workflowsLine } from '$lib/bands/lines';
   import Tooltip from '$lib/components/Tooltip.svelte';
-  import { CircleX } from '@lucide/svelte';
+  import { CircleX, Workflow } from '@lucide/svelte';
   import {
     cancelWorkflowRun,
     controlWorkflowRunProvisioning,
@@ -32,7 +33,7 @@
   } from '$lib/api/client';
   import type { Job, WorkflowRun } from '$lib/api/types';
   import { events } from '$lib/api/sse';
-  import { NO_VALUE, formatDuration, formatNumber } from '$lib/format';
+  import { NO_VALUE, formatDuration, formatNumber, pluralise } from '$lib/format';
   import { session } from '$lib/state/session.svelte';
   import { fleet } from '$lib/state/fleet.svelte';
   import { toasts } from '$lib/state/toasts.svelte';
@@ -51,14 +52,15 @@
   import ActivityStatus from '$lib/jobs/ActivityStatus.svelte';
   import { workflowActivity } from '$lib/jobs/activity-status';
   import { prefs } from '$lib/state/prefs.svelte';
-  import { visualStyle } from '$lib/state/ui-style.svelte';
   import { viewport } from '$lib/state/viewport.svelte';
-  import { endOfDay, startOfDay } from '$lib/jobs/DateRange.svelte';
+  import { endOfDay, endOfMoment, startOfDay, startOfMoment } from '$lib/jobs/DateRange.svelte';
   import { jobFilterState } from '$lib/jobs/filter-state.svelte';
   import GitHubLink from '$lib/jobs/GitHubLink.svelte';
   import JobDrawer from '$lib/jobs/JobDrawer.svelte';
   import JobFilters from '$lib/jobs/JobFilters.svelte';
-  import JobViewFilter from '$lib/jobs/JobViewFilter.svelte';
+  import FilterChips from '$lib/components/FilterChips.svelte';
+  import Panel from '$lib/components/Panel.svelte';
+  import { jobViewChips, pickView, viewSaid, viewSelection } from '$lib/jobs/view-chips';
   import LevelSwitch from '$lib/workflows/LevelSwitch.svelte';
   import RunJobs from '$lib/workflows/RunJobs.svelte';
   import {
@@ -78,8 +80,9 @@
   const { patch, clearFilters, setView } = filterState;
   // The search stays in view and the rest of the filters fold behind a summary,
   // as on Jobs: on a phone the controls otherwise filled the screen and the
-  // runs themselves were entirely below the fold.
-  const compact = $derived(visualStyle.choice === 'mission-control' && viewport.phone);
+  // runs themselves were entirely below the fold. The viewport decides, not the
+  // visual style: Classic has the same small screen.
+  const compact = $derived(viewport.phone);
 
   /* -- facets and live rows -------------------------------------------------- */
 
@@ -185,6 +188,8 @@
         cancelling: inHand ? false : undefined,
         since: startOfDay(filters.since),
         until: endOfDay(filters.until),
+        completed_since: startOfMoment(filters.completed_since),
+        completed_until: endOfMoment(filters.completed_until),
         unmatched: filters.unmatched ? true : undefined,
         failed: filters.failed ? true : undefined,
         faulted: filters.faulted ? true : undefined,
@@ -197,7 +202,23 @@
       },
       signal,
     );
+    if (!signal.aborted) total = page.total;
     return { items: page.items ?? [], total: page.total };
+  }
+  // How many runs the view and the filters leave, from the page the grid last
+  // fetched, for the card's eyebrow; absent until the first page has said, and
+  // cleared over an error, where a figure would be the last filter's.
+  let total = $state<number | undefined>();
+  async function fetchCounted(
+    query: GridQuery,
+    signal: AbortSignal,
+  ): Promise<GridPage<WorkflowRun>> {
+    try {
+      return await fetchRuns(query, signal);
+    } catch (error) {
+      if (!signal.aborted) total = undefined;
+      throw error;
+    }
   }
 
   let selected = $state<Job | null>(null);
@@ -397,7 +418,7 @@
       id: 'state',
       header: 'State',
       sortable: true,
-      width: '12rem',
+      width: '10rem',
       hideable: false,
       value: (run) => workflowActivity(run, false).status.label,
       cell: stateCell,
@@ -415,14 +436,22 @@
       id: 'repo',
       header: 'Repository',
       sortable: true,
+      width: '9rem',
       value: (run) => run.repo ?? '',
       cell: repoCell,
     },
-    { id: 'workflow', header: 'Workflow', sortable: true, value: (run) => run.workflow ?? '' },
+    {
+      id: 'workflow',
+      header: 'Workflow',
+      sortable: true,
+      width: '9rem',
+      value: (run) => run.workflow ?? '',
+    },
     {
       id: 'branch',
       header: 'Branch',
       priority: 'wide',
+      hiddenByDefault: true,
       value: (run) => run.head_branch ?? '',
       cell: branchCell,
     },
@@ -430,16 +459,20 @@
       id: 'jobs',
       header: 'Jobs',
       sortable: true,
-      width: '14rem',
+      width: '10rem',
       value: (run) => `${formatNumber(run.jobs?.total ?? 0)}: ${jobsSummary(run)}`,
       cell: jobsCell,
     },
     {
+      // A run's queue wait is its first job's wait, and the band already says
+      // how many jobs are waiting; the per-job figure lives on Jobs and in the
+      // run's own detail.
       id: 'queue_wait',
       header: 'Queue wait',
       sortable: true,
       align: 'end',
       width: '8rem',
+      hiddenByDefault: true,
       value: (run) => formatDuration(run.queue_wait_ms),
       cell: queueWaitCell,
     },
@@ -620,24 +653,32 @@
   <RunJobs {run} onopen={open} />
 {/snippet}
 
-<PageHeader
-  title="Workflows"
-  subtitle={filters.all
-    ? 'Every workflow run GitHub has told Zoomies about, whatever ran it, and the jobs inside each.'
-    : 'The workflow runs this fleet claims, runs or is waiting to run, and the jobs inside each.'}
-  onrefresh={refreshPage}
-/>
-<PageBand page="workflows" line={bandLine} />
+<PageHeader title="Workflows" onrefresh={refreshPage} />
+<PageBand page="workflows" line={bandLine}>
+  <!-- The sentence counts the jobs in flight; the rows say whose they are. -->
+  {#snippet aside()}
+    {#if fleet.loaded}<BandInFlight />{/if}
+  {/snippet}
+</PageBand>
+
+{#snippet viewChips()}
+  {@const pressed = viewSelection(view)}
+  <FilterChips
+    label="Filter jobs by status"
+    options={jobViewChips(undefined, false)}
+    selected={pressed.selected}
+    none={pressed.none}
+    onchange={(next) => setView(pickView(view, next))}
+  />
+{/snippet}
 
 <div class="content">
-  <div class="toolbar">
-    <JobViewFilter value={view} onchange={setView} />
-    <LevelSwitch level="runs" />
-  </div>
-
   <JobFilters
     {compact}
+    foldFacets
+    stateFacet={view === ''}
     statusChips={view === ''}
+    said={viewSaid(view, setView)}
     value={filters}
     {facets}
     pools={fleet.pools}
@@ -646,38 +687,59 @@
     onclear={clearFilters}
   />
 
-  <DataGrid
-    gridId="workflows"
-    label="Workflow runs"
-    {columns}
-    fetcher={fetchRuns}
-    {rowId}
-    {filters}
-    defaultSort="queued_at"
-    defaultOrder="desc"
-    noun="runs"
-    {liveKey}
-    expanded={runJobs}
-    expandHeader="Jobs"
-    {emptyTitle}
-    {emptyDescription}
+  <!--
+    The list card: the workflows' tile, how many runs the view leaves over the
+    title, the level switch opposite, and the status views as chips where the
+    row of buttons was, pressed one at a time. The chips carry no counts here:
+    the band's figures count jobs and these rows are runs, so no figure the
+    page has is true of them. The grid is bare inside, so the page shows one
+    frame.
+  -->
+  <Panel
+    title="All runs"
+    icon={Workflow}
+    eyebrow={total ? pluralise(total, 'run') : undefined}
+    flush
+    class="list-card"
   >
-    {#snippet emptyAction()}
-      {#if narrowed}
-        <Button variant="secondary" onclick={clearFilters}>Clear filters</Button>
-      {:else if view !== '' && view !== 'all'}
-        <Button variant="secondary" onclick={() => setView('all')}>Show every status</Button>
-      {:else if !filters.unmatched}
-        {#if filters.all}
-          <Button variant="secondary" href="/installations">Check webhook delivery</Button>
-        {:else}
-          <Button variant="secondary" onclick={() => patch({ all: true })}>
-            Include other runners
-          </Button>
-        {/if}
-      {/if}
+    {#snippet actions()}
+      <LevelSwitch level="runs" />
     {/snippet}
-  </DataGrid>
+    <DataGrid
+      gridId="workflows"
+      toolbar={viewChips}
+      label="Workflow runs"
+      {columns}
+      fetcher={fetchCounted}
+      {rowId}
+      {filters}
+      defaultSort="queued_at"
+      defaultOrder="desc"
+      noun="runs"
+      bare
+      {liveKey}
+      expanded={runJobs}
+      expandHeader="Jobs"
+      {emptyTitle}
+      {emptyDescription}
+    >
+      {#snippet emptyAction()}
+        {#if narrowed}
+          <Button variant="secondary" onclick={clearFilters}>Clear filters</Button>
+        {:else if view !== '' && view !== 'all'}
+          <Button variant="secondary" onclick={() => setView('all')}>Show every status</Button>
+        {:else if !filters.unmatched}
+          {#if filters.all}
+            <Button variant="secondary" href="/installations">Check webhook delivery</Button>
+          {:else}
+            <Button variant="secondary" onclick={() => patch({ all: true })}>
+              Include other runners
+            </Button>
+          {/if}
+        {/if}
+      {/snippet}
+    </DataGrid>
+  </Panel>
 </div>
 
 <JobDrawer bind:open={drawerOpen} job={selected} onclose={() => (selected = null)} />
@@ -720,13 +782,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--z-space-4);
-  }
-  .toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--z-space-3);
   }
   .state,
   .run {

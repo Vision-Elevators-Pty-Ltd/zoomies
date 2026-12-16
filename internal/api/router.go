@@ -258,6 +258,9 @@ func (s *Server) apiRoutes() chi.Router {
 			// What a pool that says nothing is. The size a runner gets is a
 			// fleet setting now, so a form has to ask rather than assume.
 			r.With(s.require(auth.ActionPoolsRead)).Get("/defaults", s.handlePoolDefaults)
+			// Whether a smaller runner size would give the hosts more slots, from
+			// what this fleet measured of itself. It reads only.
+			r.With(s.require(auth.ActionPoolsRead)).Get("/performance", s.handlePoolPerformance)
 			// Moving pools between instances, as a file. Export is a read, so
 			// whoever can see the pools can keep a copy; import creates and edits,
 			// so it needs what creating and editing need.
@@ -369,6 +372,17 @@ func (s *Server) apiRoutes() chi.Router {
 			r.With(s.require(auth.ActionJobsAcknowledge)).Delete("/{id}/acknowledge", s.handleReopenJobAttention)
 		})
 
+		// The machine the controller itself runs on, for a controller whose agents are
+		// all elsewhere and which has no host of its own to read it from. It is the
+		// process operator's: the machine is not the fleet's to watch.
+		r.With(s.require(auth.ActionControllerRead)).Get("/controller/machine", s.handleControllerMachine)
+
+		// Where the controller's own time goes. It is the figures the metrics
+		// endpoint publishes, read back, with the machine reading above beside
+		// them, so it is held to the same reader as that reading. The CPU profile
+		// is an administrator's.
+		r.With(s.require(auth.ActionControllerRead)).Get("/controller/load", s.handleControllerLoad)
+
 		// Hosts and enrolment.
 		r.Route("/hosts", func(r chi.Router) {
 			r.With(s.require(auth.ActionHostsRead)).Get("/", s.handleListHosts)
@@ -388,6 +402,7 @@ func (s *Server) apiRoutes() chi.Router {
 			r.With(s.require(auth.ActionHostsCheck)).Post("/{id}/health-check", s.handleCheckHost)
 			// Admin and not operator: it replaces the binary of an agent that runs as root.
 			r.With(s.require(auth.ActionHostsUpdate)).Post("/{id}/update", s.handleRequestHostUpdate)
+			r.With(s.require(auth.ActionHostsHousekeeping)).Post("/{id}/image-housekeeping", s.handleImageHousekeeping)
 			r.With(s.require(auth.ActionHostsAccept)).Put("/{id}/check-acceptances", s.handleAcceptHostCheck)
 			r.With(s.require(auth.ActionHostsAccept)).Delete("/{id}/check-acceptances/{check_id}", s.handleRevokeHostCheck)
 			r.With(s.require(auth.ActionHostsDelete)).Delete("/{id}", s.handleDeleteHost)
@@ -485,6 +500,18 @@ func (s *Server) apiRoutes() chi.Router {
 		r.With(s.require(auth.ActionAssistantWrite)).Put("/assistant/repairs/policy", s.handleSetEliPolicy)
 		r.With(s.require(auth.ActionAssistantRead)).Get("/assistant/repairs/automatic", s.handleEliAutomatic)
 		r.With(s.require(auth.ActionAssistantWrite)).Post("/assistant/repairs/automatic/stop", s.handleStopEliAutomatic)
+		// Durable watches: one pull request, or a repository-wide decision to
+		// follow its open pull requests. The repository routes come before the
+		// per-PR ones so the static segment is unambiguous.
+		r.With(s.require(auth.ActionAssistantRead)).Get("/assistant/repairs/watches/repositories", s.handleEliWatchRepositories)
+		r.With(s.require(auth.ActionAssistantWrite)).Post("/assistant/repairs/watches/repositories", s.handleAdmitEliWatchRepository)
+		r.With(s.require(auth.ActionAssistantWrite)).Post("/assistant/repairs/watches/repositories/{id}/pause", s.handlePauseEliWatchRepository)
+		r.With(s.require(auth.ActionAssistantWrite)).Post("/assistant/repairs/watches/repositories/{id}/resume", s.handleResumeEliWatchRepository)
+		r.With(s.require(auth.ActionAssistantRead)).Get("/assistant/repairs/watches", s.handleEliWatches)
+		r.With(s.require(auth.ActionAssistantWrite)).Post("/assistant/repairs/watches", s.handleAdmitEliWatch)
+		r.With(s.require(auth.ActionAssistantWrite)).Post("/assistant/repairs/watches/{id}/pause", s.handlePauseEliWatch)
+		r.With(s.require(auth.ActionAssistantWrite)).Post("/assistant/repairs/watches/{id}/resume", s.handleResumeEliWatch)
+		r.With(s.require(auth.ActionAssistantWrite)).Post("/assistant/repairs/watches/{id}/stop", s.handleStopEliWatch)
 		r.With(s.require(auth.ActionUsersWrite)).Put("/assistant/repairs/identity", s.handleSetEliIdentity)
 		r.With(s.require(auth.ActionAssistantOwn)).Get("/assistant/repairs/{id}", s.handleGetEliRepair)
 		r.With(s.require(auth.ActionAssistantChat)).Post("/assistant/chat", s.handleAssistantChat)
@@ -626,9 +653,16 @@ func (s *Server) apiRoutes() chi.Router {
 		r.With(s.require(auth.ActionBackupsRestore)).Post("/transfers/preparation", s.handlePrepareTransfer)
 		r.With(s.require(auth.ActionBackupsRestore)).Delete("/transfers/preparation", s.handleCancelTransfer)
 
+		// What is in the state directory. It lists the copies of the database
+		// that sit beside it by name, which is what the backups list shows, so
+		// it is read with that list's permission and no other.
+		r.With(s.require(auth.ActionBackupsRead)).Get("/storage", s.handleGetStorage)
+
 		// Backups. Reading one is reading the whole database, and restoring
-		// one replaces the fleet, so every route here is admin and the two
-		// halves are separate actions. The upload is mounted on the root
+		// one replaces the fleet, so every route here needs the platform role
+		// (a backup is the database under the key this host holds, which is
+		// the process operator's and not the fleet administrator's) and the
+		// two halves are separate actions. The upload is mounted on the root
 		// router, above, because it needs a body limit of its own.
 		r.Route("/backups", func(r chi.Router) {
 			r.With(s.require(auth.ActionBackupsRead)).Get("/", s.handleListBackups)
@@ -672,6 +706,9 @@ func (s *Server) apiRoutes() chi.Router {
 		// Diagnostics: the whole instance in one document, for a bug report.
 		// It is admin because it contains the settings section, which is.
 		r.With(s.require(auth.ActionDiagnosticsRead)).Get("/diagnostics/bundle", s.handleDiagnosticsBundle)
+		// And where its CPU is going, as a profile, for the question the
+		// metrics cannot answer. Taken on request and never left running.
+		r.With(s.require(auth.ActionDiagnosticsRead)).Get("/diagnostics/cpu-profile", s.handleDiagnosticsCPUProfile)
 
 		r.With(s.require(auth.ActionSettingsRead)).Get("/settings", s.handleGetSettings)
 		r.With(s.require(auth.ActionSettingsWrite)).Patch("/settings", s.handleUpdateSettings)
@@ -706,6 +743,12 @@ func (s *Server) agentRoutes() chi.Router {
 		// No body limit: this one is a runner's whole output, streamed for as
 		// long as the job runs.
 		r.Post(strings.TrimPrefix(agent.PathLogs, "/api/v1/agent")+"/{stream_id}", s.handleAgentLogs)
+		// A merge repository is fetched by the agent that was told to merge it,
+		// and its one answer is posted back. The body is a gzipped tarball on the
+		// way out, so the GET is not JSON; the answer is bounded by the worker's
+		// own response budget rather than the ordinary JSON one.
+		r.With(s.agentBudget).Get(strings.TrimPrefix(agent.PathMerge, "/api/v1/agent")+"/{merge_id}", s.handleAgentMergePull)
+		r.With(s.agentBudget).Post(strings.TrimPrefix(agent.PathMerge, "/api/v1/agent")+"/{merge_id}", s.handleAgentMergeAnswer)
 	})
 	return r
 }
@@ -762,16 +805,25 @@ func (s *Server) recoverPanics(next http.Handler) http.Handler {
 	})
 }
 
-// accessLog records one line per request at debug.
+// accessLog records one line per request at debug, and counts and times the
+// request for /metrics.
 //
 // Debug rather than info because a live UI makes a request per interaction and
 // an SSE reconnect per network blip; at info this would drown everything else
-// an operator is trying to read.
+// an operator is trying to read. That is also why the metrics are here: the log
+// is off by default, so a controller that is busy with requests could not
+// otherwise say which ones.
 func (s *Server) accessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
+
+		// After the handler, because the route that served a request is only
+		// known once it has been through the router. A stream is counted when
+		// it ends, which is the first moment there is a status to count.
+		pattern := routePattern(r)
+		s.ctrl.ObserveRequest(routeGroup(pattern, r.URL.Path), rec.status, time.Since(started), longLivedRoutes[pattern])
 
 		info := infoFrom(r.Context())
 		who := "anonymous"

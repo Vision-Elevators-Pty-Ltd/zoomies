@@ -142,6 +142,12 @@ func (f *AppFactory) For(ctx context.Context, inst *store.Installation, privateK
 		return nil, err
 	}
 	c := newAppClient(asApp, asInstallation, inst.Target, inst.TargetType, inst.InstallationID, WebURLForAPI(apiBase))
+	// The installation client is what the API requests are made with, and the
+	// bare one is the same base transport without the token wrapper: a redirect
+	// to storage is fetched by it, so the token cannot travel there.
+	c.http = &http.Client{Transport: instTransport, Timeout: f.http.Timeout}
+	c.archiveHTTP = &http.Client{Transport: base, Timeout: f.http.Timeout}
+	c.personal = inst.Personal()
 	c.enableConditionalReads(f.etags, apiBase+"|"+strconv.FormatInt(inst.InstallationID, 10))
 	return c, nil
 }
@@ -186,12 +192,29 @@ type appClient struct {
 	// asInstallation, so a client built without it still works.
 	conditional    *gh.Client
 	installationID int64
+	// http is the transport the installation token travels on, and archiveHTTP
+	// is the same base transport with no token and redirects followed. They are
+	// separate on purpose: the archive endpoint redirects to a storage host, and
+	// the second request must not carry a credential there.
+	http        *http.Client
+	archiveHTTP *http.Client
 
 	target string
 	kind   store.TargetType
 	owner  string
 	repo   string
 	webURL string
+
+	// personal says the target is a personal account covered as a whole.
+	// GitHub has no account-wide runners for a person, so every runner call
+	// then works on one repository at a time; see personal.go.
+	personal bool
+	// runnerRepos remembers which repository each runner of a personal account
+	// is registered on, by GitHub's runner ID, so that a delete does not have
+	// to search every repository for it.
+	// It is held by pointer because a client is copied to narrow what one
+	// call may do, and every copy has to remember the same runners.
+	runnerRepos *runnerRepoIndex
 }
 
 func newAppClient(asApp, asInstallation *gh.Client, target string, kind store.TargetType, installationID int64, webBase string) *appClient {
@@ -205,6 +228,7 @@ func newAppClient(asApp, asInstallation *gh.Client, target string, kind store.Ta
 		owner:          owner,
 		repo:           repo,
 		webURL:         strings.TrimRight(webBase, "/") + "/" + target,
+		runnerRepos:    &runnerRepoIndex{byID: map[int64]string{}},
 	}
 }
 
@@ -238,9 +262,14 @@ func (c *appClient) Target() (string, store.TargetType) { return c.target, c.kin
 // WebURL returns the browser URL for the target.
 func (c *appClient) WebURL() string { return c.webURL }
 
-// isOrg reports whether the org-scoped half of each Actions endpoint pair
-// applies.
+// isOrg reports whether the target is an account as a whole, an organisation
+// or a person, rather than one repository.
 func (c *appClient) isOrg() bool { return c.kind == store.TargetOrg }
+
+// orgRunners reports whether the org-scoped half of each runner endpoint pair
+// applies. It does not for a personal account: GitHub answers those endpoints
+// with a 404 for a person, who has no runners of their own.
+func (c *appClient) orgRunners() bool { return c.isOrg() && !c.personal }
 
 // Probe verifies the credentials end to end: the private key signs a JWT, the
 // App exists, the installation exists, and the installation token it mints can
@@ -274,11 +303,34 @@ func (c *appClient) Probe(ctx context.Context) (*AppInfo, error) {
 	if len(inst.Events) > 0 {
 		info.Events = inst.Events
 	}
+	info.AccountType = accountTypeOf(inst.GetTargetType())
 
-	if _, err := c.ListRunners(ctx); err != nil {
+	// What GitHub says the account is decides where the runners are read from,
+	// not what this client was built believing: the first probe of an
+	// installation is how Zoomies learns it at all, and an organisation's
+	// endpoint asked about a person answers a bare 404 that reads like a
+	// missing permission and is not one.
+	if c.isOrg() && info.AccountType == store.AccountUser {
+		if err := c.probePersonalRunners(ctx); err != nil {
+			return nil, err
+		}
+		return info, nil
+	}
+	if _, err := c.listTargetRunners(ctx); err != nil {
 		return nil, err
 	}
 	return info, nil
+}
+
+// accountTypeOf maps GitHub's target_type on an installation onto ours.
+func accountTypeOf(kind string) store.AccountType {
+	switch {
+	case strings.EqualFold(kind, "User"):
+		return store.AccountUser
+	case strings.EqualFold(kind, "Organization"):
+		return store.AccountOrganization
+	}
+	return store.AccountUnknown
 }
 
 // MissingRequirements lists, in words an operator can act on, what this App is
@@ -293,7 +345,9 @@ func (a *AppInfo) MissingRequirements(kind store.TargetType) []string {
 		}
 		out = append(out, fmt.Sprintf("permission %q (%s) is %s", label, level, describeLevel(got)))
 	}
-	if kind == store.TargetOrg {
+	// A personal account has no organisation permissions to grant: its runners
+	// are its repositories', so it needs what a repository target needs.
+	if kind == store.TargetOrg && a.AccountType != store.AccountUser {
 		need("organization_self_hosted_runners", "write", "Self-hosted runners")
 	} else {
 		need("administration", "write", "Administration")
@@ -377,6 +431,9 @@ func (c *appClient) CreateJITConfig(ctx context.Context, req JITRequest) (*JITCo
 		return nil, fmt.Errorf("github: create jit config for %q: GitHub requires at least one "+
 			"custom label: give the pool a label such as \"self-hosted\"", req.Name)
 	}
+	if len(labels) > MaxJITLabels {
+		return nil, fmt.Errorf("github: create jit config for %q: %d labels, and GitHub accepts at most %d", req.Name, len(labels), MaxJITLabels)
+	}
 	group := req.RunnerGroupID
 	if group == 0 {
 		group = 1 // "Default", the only group every target is guaranteed to have.
@@ -397,9 +454,19 @@ func (c *appClient) CreateJITConfig(ctx context.Context, req JITRequest) (*JITCo
 		resp *gh.Response
 		err  error
 	)
-	if c.isOrg() {
+	switch {
+	case c.personal:
+		repo, rerr := c.personalRepo(req.Repo)
+		if rerr != nil {
+			return nil, fmt.Errorf("github: create jit config for %s: %w", req.Name, rerr)
+		}
+		cfg, resp, err = c.asInstallation.Actions.GenerateRepoJITConfig(ctx, c.owner, repo, body)
+		if err == nil {
+			c.rememberRunnerRepo(cfg.GetRunner().GetID(), c.owner+"/"+repo)
+		}
+	case c.isOrg():
 		cfg, resp, err = c.asInstallation.Actions.GenerateOrgJITConfig(ctx, c.owner, body)
-	} else {
+	default:
 		cfg, resp, err = c.asInstallation.Actions.GenerateRepoJITConfig(ctx, c.owner, c.repo, body)
 	}
 	if err != nil {
@@ -423,6 +490,9 @@ func (c *appClient) CreateRegistrationToken(ctx context.Context) (*RegistrationT
 		resp *gh.Response
 		err  error
 	)
+	if c.personal {
+		return nil, c.errNoAccountToken("a registration token")
+	}
 	if c.isOrg() {
 		tok, resp, err = c.asInstallation.Actions.CreateOrganizationRegistrationToken(ctx, c.owner)
 	} else {
@@ -441,6 +511,9 @@ func (c *appClient) CreateRemoveToken(ctx context.Context) (*RegistrationToken, 
 		resp *gh.Response
 		err  error
 	)
+	if c.personal {
+		return nil, c.errNoAccountToken("a removal token")
+	}
 	if c.isOrg() {
 		tok, resp, err = c.asInstallation.Actions.CreateOrganizationRemoveToken(ctx, c.owner)
 	} else {
@@ -474,26 +547,59 @@ type runnersPage struct {
 	} `json:"runners"`
 }
 
-// ListRunners returns every self-hosted runner registered on the target.
+// ListRunners returns every self-hosted runner registered on the target. For
+// a personal account that is every runner on every repository the installation
+// covers, because there is nowhere else one can be.
 func (c *appClient) ListRunners(ctx context.Context) ([]Runner, error) {
-	base := "orgs/" + c.owner + "/actions/runners"
-	if !c.isOrg() {
-		base = "repos/" + c.owner + "/" + c.repo + "/actions/runners"
+	if c.personal {
+		return c.listPersonalRunners(ctx)
+	}
+	return c.listTargetRunners(ctx)
+}
+
+// listTargetRunners lists the runners registered on the target itself: the
+// organisation's, or the one repository's.
+func (c *appClient) listTargetRunners(ctx context.Context) ([]Runner, error) {
+	if c.isOrg() {
+		out, err := c.listRunnersAt(ctx, "orgs/"+c.owner+"/actions/runners", "")
+		if errors.Is(err, ErrNotFound) {
+			// A missing permission is a 403. A 404 means there is no such
+			// organisation for this installation, and the usual reason is
+			// that the name belongs to a person, which the next credential
+			// check finds out and corrects.
+			err = fmt.Errorf("%w; GitHub has no organisation %s that this App installation can reach: "+
+				"if %s is a personal account, verify the installation on the Installations page so that Zoomies learns it and "+
+				"registers runners on its repositories; otherwise check that the App is installed on %s",
+				err, c.owner, c.owner, c.owner)
+		}
+		return out, err
+	}
+	return c.listRunnersAt(ctx, "repos/"+c.owner+"/"+c.repo+"/actions/runners", "")
+}
+
+// listRunnersAt reads every page of one runner listing. repo is recorded on
+// each runner found, and is empty for a listing that is not a personal
+// account's repository.
+func (c *appClient) listRunnersAt(ctx context.Context, base, repo string) ([]Runner, error) {
+	where := c.target
+	if repo != "" {
+		where = repo
 	}
 	var out []Runner
 	for page := 1; ; {
 		u := fmt.Sprintf("%s?per_page=%d&page=%d", base, pollPerPage, page)
 		req, err := c.asInstallation.NewRequest(ctx, http.MethodGet, u, nil)
 		if err != nil {
-			return nil, errorf("list runners on "+c.target, err)
+			return nil, errorf("list runners on "+where, err)
 		}
 		var body runnersPage
 		resp, err := c.readClient().Do(req, &body)
 		if err != nil {
-			return nil, c.fail("list runners on "+c.target, resp, err)
+			return nil, c.fail("list runners on "+where, resp, err)
 		}
 		for _, r := range body.Runners {
 			runner := Runner{
+				Repo:      repo,
 				ID:        r.ID,
 				Name:      r.Name,
 				OS:        r.OS,
@@ -520,9 +626,28 @@ func (c *appClient) DeleteRunner(ctx context.Context, id int64) error {
 		resp *gh.Response
 		err  error
 	)
-	if c.isOrg() {
+	switch {
+	case c.personal:
+		repo, found, ferr := c.runnerRepo(ctx, id)
+		if ferr != nil {
+			return ferr
+		}
+		if !found {
+			// No repository of the account holds it, so it is already gone.
+			return nil
+		}
+		_, name, _ := SplitTarget(repo)
+		resp, err = c.asInstallation.Actions.RemoveRunner(ctx, c.owner, name, id)
+		// An ephemeral runner removes itself when its job ends, so the usual
+		// answer here is that GitHub no longer knows it. That is as gone as
+		// one this call removed; forgetting only on success kept an entry for
+		// every job the account ever ran.
+		if e := classify(resp, err); e == nil || errors.Is(e, ErrNotFound) {
+			c.forgetRunnerRepo(id)
+		}
+	case c.isOrg():
 		resp, err = c.asInstallation.Actions.RemoveOrganizationRunner(ctx, c.owner, id)
-	} else {
+	default:
 		resp, err = c.asInstallation.Actions.RemoveRunner(ctx, c.owner, c.repo, id)
 	}
 	e := classify(resp, err)
@@ -535,11 +660,44 @@ func (c *appClient) DeleteRunner(ctx context.Context, id int64) error {
 	return c.decorate(fmt.Sprintf("delete runner %d", id), e)
 }
 
+// RemoveRunnerLabels takes every custom label off a registration. go-github has
+// no call for it, so it is the REST endpoint as GitHub documents it, under the
+// same target DeleteRunner resolves.
+func (c *appClient) RemoveRunnerLabels(ctx context.Context, id int64) error {
+	var path string
+	switch {
+	case c.personal:
+		repo, found, err := c.runnerRepo(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		_, name, _ := SplitTarget(repo)
+		path = fmt.Sprintf("repos/%s/%s/actions/runners/%d/labels", c.owner, name, id)
+	case c.isOrg():
+		path = fmt.Sprintf("orgs/%s/actions/runners/%d/labels", c.owner, id)
+	default:
+		path = fmt.Sprintf("repos/%s/%s/actions/runners/%d/labels", c.owner, c.repo, id)
+	}
+	req, err := c.asInstallation.NewRequest(ctx, http.MethodDelete, path, nil)
+	if err != nil {
+		return errorf("remove runner labels", err)
+	}
+	resp, err := c.asInstallation.Do(req, nil)
+	e := classify(resp, err)
+	if e == nil || errors.Is(e, ErrNotFound) {
+		return nil
+	}
+	return c.decorate(fmt.Sprintf("remove the labels of runner %d", id), e)
+}
+
 // ListRunnerGroups returns the target's runner groups. Repositories do not
 // have them -- groups are an organisation concept -- so a repo target reports
 // none rather than failing, which lets the pool form show an empty picker.
 func (c *appClient) ListRunnerGroups(ctx context.Context) ([]RunnerGroup, error) {
-	if !c.isOrg() {
+	if !c.orgRunners() {
 		return nil, nil
 	}
 	opts := &gh.ListOrgRunnerGroupOptions{ListOptions: gh.ListOptions{PerPage: pollPerPage}}
@@ -572,6 +730,9 @@ func (c *appClient) ListRunnerGroups(ctx context.Context) ([]RunnerGroup, error)
 
 // CreateRunnerGroup creates a group under an organisation installation.
 func (c *appClient) CreateRunnerGroup(ctx context.Context, in RunnerGroupCreate) (*RunnerGroup, error) {
+	if c.personal {
+		return nil, fmt.Errorf("github: runner groups belong to an organisation, and %s is a personal account", c.target)
+	}
 	if !c.isOrg() {
 		return nil, fmt.Errorf("github: runner groups belong to an organisation, and %s is a repository", c.target)
 	}
@@ -761,10 +922,14 @@ func (c *appClient) queuedJobsForRun(ctx context.Context, owner, repo string, ru
 // is already in progress the first time a sweep sees it, and a listing that
 // dropped it would leave the runner under it looking free for the whole build.
 // They cost no request -- they are on the page this sweep already paid for.
+//
+// A job is read the way GetWorkflowJob reads it, through jobAction: one GitHub
+// still calls in_progress after writing its conclusion is over, and listed as
+// running it would take its runner busy again for a sweep.
 func queuedJobsOnPage(full string, run *gh.WorkflowRun, jobs []*gh.WorkflowJob) []QueuedJob {
 	var out []QueuedJob
 	for _, j := range jobs {
-		status := store.JobState(j.GetStatus())
+		status := store.JobState(jobAction(j))
 		if status != store.JobQueued && status != store.JobInProgress {
 			continue
 		}
@@ -832,7 +997,7 @@ func (c *appClient) decorate(op string, e error) error {
 // missing. "403" on its own sends operators to the wrong settings page.
 func (c *appClient) permissionHint() string {
 	perm := `"Administration" (administration) read and write`
-	if c.isOrg() {
+	if c.orgRunners() {
 		perm = `"Self-hosted runners" (organization_self_hosted_runners) read and write`
 	}
 	return fmt.Sprintf("check the App installation on %s: it needs %s, \"Actions\" (actions) read, "+
@@ -996,12 +1161,28 @@ func (c *appClient) GetWorkflowJob(ctx context.Context, repo string, id int64) (
 		return nil, c.fail("read workflow job", resp, err)
 	}
 	body, err := json.Marshal(map[string]any{
-		"action": job.GetStatus(), "repository": map[string]string{"full_name": repo}, "workflow_job": job,
+		"action": jobAction(job), "repository": map[string]string{"full_name": repo}, "workflow_job": job,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return ParseWorkflowJob(body)
+}
+
+// jobAction is the delivery action a job read back from GitHub stands for.
+//
+// It is the job's status, except when GitHub has already written the job's
+// conclusion or its completion time: GitHub's record of a job can go on saying
+// in_progress after it has finished, beside a conclusion and a completion time,
+// and stays that way. Read as in progress, such a job was never completed here,
+// and every recovery sweep linked it again to the reusable runner that had run
+// it, which then counted as busy for good. A conclusion is only ever written
+// once the job is over, so it is the better witness of the two.
+func jobAction(job *gh.WorkflowJob) string {
+	if job.GetConclusion() != "" || job.CompletedAt != nil {
+		return string(store.JobCompleted)
+	}
+	return job.GetStatus()
 }
 
 // GetWorkflowRun is the run-level authority for cancellation. workflow_job
@@ -1021,6 +1202,8 @@ func (c *appClient) GetWorkflowRun(ctx context.Context, repo string, runID int64
 		Conclusion: run.GetConclusion(),
 		RunNumber:  int64(run.GetRunNumber()),
 		Event:      run.GetEvent(),
+		HeadBranch: run.GetHeadBranch(),
+		HeadSHA:    run.GetHeadSHA(),
 		Path:       run.GetPath(),
 	}, nil
 }

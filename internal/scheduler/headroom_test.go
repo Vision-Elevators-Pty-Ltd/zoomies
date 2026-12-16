@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,78 @@ func TestBusyCPUAllowsOnlyOneStartUntilItRegisters(t *testing.T) {
 	}
 }
 
+// scheduler.starts_under_pressure says how many runners a host under CPU
+// pressure may have starting at once: one by default, as above, and more on a
+// host its operator knows can carry them. Runners still starting count against
+// it, so a pass with some already starting places only the rest.
+func TestBusyCPUAllowsAsManyStartsAsTheSettingSays(t *testing.T) {
+	p := limited("build", 1, 1024)
+	h := withUsage(sized("host_a", 8, 16, 32768, 100000), 90, 28000)
+	for _, n := range []int{0, 1, 2, 3} {
+		t.Run(fmt.Sprintf("starts=%d", n), func(t *testing.T) {
+			want := max(n, 1)
+			hs := newHostSet([]*store.Host{h}, []*store.Pool{p}, nil, now).startingAtOnce(n)
+			if got := hs.place(p, 4); len(got) != want {
+				t.Fatalf("placed %d under pressure, want %d", len(got), want)
+			}
+			var starting []*store.Runner
+			for i := range want - 1 {
+				starting = append(starting, testRunner(fmt.Sprintf("pending-%d", i), p, store.RunnerProvisioning, time.Second))
+			}
+			hs = newHostSet([]*store.Host{h}, []*store.Pool{p}, map[string][]*store.Runner{p.ID: starting}, now).startingAtOnce(n)
+			if got := hs.place(p, 4); len(got) != 1 {
+				t.Fatalf("placed %d with %d already starting, want the one left", len(got), len(starting))
+			}
+		})
+	}
+}
+
+// A host that takes no other runner because it is starting as many as it may
+// says how many that is: "one at a time" on a host that may start two sent the
+// operator to a setting they had already changed.
+func TestAHostStartingAllItMayUnderPressureSaysHowMany(t *testing.T) {
+	p := limited("build", 1, 1024)
+	h := withUsage(sized("host_a", 8, 16, 32768, 100000), 90, 28000)
+	for _, tc := range []struct {
+		n    int
+		want string
+	}{
+		{1, "starting one runner at a time while CPU is busy"},
+		{2, "starting 2 runners at a time while CPU is busy"},
+	} {
+		t.Run(fmt.Sprintf("starts=%d", tc.n), func(t *testing.T) {
+			var starting []*store.Runner
+			for i := range tc.n {
+				starting = append(starting, testRunner(fmt.Sprintf("pending-%d", i), p, store.RunnerProvisioning, time.Second))
+			}
+			hs := newHostSet([]*store.Host{h}, []*store.Pool{p}, map[string][]*store.Runner{p.ID: starting}, now).startingAtOnce(tc.n)
+			if got := hs.why(p).what; !strings.Contains(got, tc.want) {
+				t.Fatalf("why = %q, want it to say %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Decide reads the setting from the policy.
+func TestDecideStartsAsManyAsThePolicyAllowsUnderPressure(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		t.Run(fmt.Sprintf("starts=%d", n), func(t *testing.T) {
+			p := limited("build", 1, 1024)
+			h := withUsage(sized("host_a", 8, 16, 32768, 100000), 90, 28000)
+			var jobs []*store.Job
+			for i := range 4 {
+				jobs = append(jobs, queued(fmt.Sprintf("j%d", i), time.Minute, p.Labels...))
+			}
+			s := snap([]*store.Pool{p}, nil, jobs, []*store.Host{h})
+			s.Policy.StartsUnderPressure = n
+			plan := Decide(s)
+			if got := countOf(plan.Actions, ActionCreate); got != n {
+				t.Fatalf("creates under pressure = %d, want %d", got, n)
+			}
+		})
+	}
+}
+
 func TestStaleAndMissingUsageRetainReservationGuards(t *testing.T) {
 	p := limited("build", 2, 4096)
 	h := withUsage(sized("host_a", 8, 8, 16384, 100000), 99, 0)
@@ -219,5 +292,24 @@ func TestAnIdleHostStillRefusesAStatedSizeItHasNotGotFree(t *testing.T) {
 	hs := newHostSet([]*store.Host{h}, []*store.Pool{p}, nil, now)
 	if got := hs.place(p, 1); len(got) != 0 {
 		t.Fatalf("placed on %v; an 8 GB runner does not fit in 6 GB free, whatever the host is otherwise doing", got)
+	}
+}
+
+// The admission reason names the release line the hold was judged by, not a
+// fixed 85%, and paced starts begin at the line the measurement carries.
+func TestCPUHoldReasonAndPacedStartsFollowTheSettings(t *testing.T) {
+	h := sized("a", 4, 16, 32768, 100000)
+	cpu := 75.0
+	h.Usage = store.HostUsage{CPUPercent: &cpu, SampledAt: now, CPUHeld: true,
+		CPU: store.CPUThresholds{HoldPercent: 80, ReleasePercent: 70, PacedPercent: 72}}
+	if got := HostAdmissionReason(h, now); !strings.Contains(got, "below 70%") {
+		t.Fatalf("reason %q does not name the 70%% release line", got)
+	}
+	if !hostUnderCPUPressure(h, now) {
+		t.Fatal("75% CPU against a 72% paced line did not pace starts")
+	}
+	h.Usage.CPU = store.CPUThresholds{}
+	if hostUnderCPUPressure(h, now) {
+		t.Fatal("75% CPU paced starts under the default 85% line")
 	}
 }

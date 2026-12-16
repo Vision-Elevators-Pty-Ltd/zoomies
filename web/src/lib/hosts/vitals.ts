@@ -11,9 +11,9 @@
  *
  * Route-only, like health-card.ts: the card is the only caller.
  */
-import type { Host, HostSample } from '$lib/api/types';
+import type { Host, HostSample, Problem } from '$lib/api/types';
 import { NO_VALUE, formatMegabytes, formatNumber } from '$lib/format';
-import { PRESSURE, liveSample, metricValue } from '$lib/insights/hostSeries';
+import { PRESSURE, liveSample, metricValue, startsAtOnce } from '$lib/insights/hostSeries';
 import { throttled } from '$lib/status';
 import { DISK_LOW_FLOOR_MB, DISK_LOW_PERCENT, diskIsLow } from './health-card';
 
@@ -108,6 +108,24 @@ function reasonOf(key: VitalKey, host: Host, silent: boolean): string {
     : 'This agent has not reported available memory.';
 }
 
+/**
+ * Steal is worth a word on a host's card only once it is more than a
+ * measurement's noise: a physical machine reports a measured zero, and a
+ * hypervisor with room reports a point or two.
+ */
+export const STEAL_SHOWN_PERCENT = 5;
+
+/**
+ * The share of CPU time the hypervisor kept from the host, or null where there
+ * is nothing to say: not measured (an older agent, or a kernel that does not
+ * report it), or too small to matter. It is not read as zero, because "CPU usage"
+ * counts it as busy and a host that is being starved would otherwise look like
+ * one that is simply hard at work.
+ */
+export function stealShown(percent: number | undefined): number | null {
+  return percent !== undefined && percent >= STEAL_SHOWN_PERCENT ? percent : null;
+}
+
 /** The CPU elastic CPU has lent to runners, as a share of the whole host. Zero where none is. */
 function lentOf(host: Host): number {
   return Math.max(host.usage?.lent_cpu_percent ?? 0, 0);
@@ -174,8 +192,8 @@ function noteOf(key: VitalKey, host: Host, sample: HostSample, tight: boolean): 
       const lent = lentOf(host);
       if (tight)
         return lent > 0
-          ? `From ${PRESSURE}% of the CPU not lent to runners the scheduler places one runner at a time here.`
-          : `From ${PRESSURE}% the scheduler places one runner at a time here.`;
+          ? `From ${PRESSURE}% of the CPU not lent to runners the scheduler places ${startsAtOnce(host)} here.`
+          : `From ${PRESSURE}% the scheduler places ${startsAtOnce(host)} here.`;
       // Busy, but only because runners were lent CPU. A bar at 92% that is not
       // amber would otherwise look like a mistake, and the capacity map beside
       // it still draws the raw figure.
@@ -192,7 +210,7 @@ function summaryOf(item: Omit<Vital, 'summary'>, reason: string, note: string): 
   return note ? `${sentence} ${note}` : sentence;
 }
 
-export function hostVitals(host: Host, now: number): Vitals {
+export function hostVitals(host: Host, now: number, diskProblem?: Problem): Vitals {
   // A host that has stopped sending heartbeats shows nothing as current. The
   // disk figure is whatever the agent last said, and beside "No heartbeat since
   // twenty minutes ago" it would read as now.
@@ -200,7 +218,21 @@ export function hostVitals(host: Host, now: number): Vitals {
   const sample = liveSample(host, now);
   const items = KEYS.map((key): Vital => {
     const percent = silent ? null : metricValue(sample, key);
-    const tight = percent !== null && pressed(key, host, sample);
+    const diskBlocked = key === 'disk' && Boolean(diskProblem);
+    const past = percent !== null && pressed(key, host, sample);
+    const tight = percent !== null && (diskBlocked || past);
+    // A blocked disk says two things, and they are independent. The doctor's rule
+    // says why the bar is amber (below ten percent or ten gigabytes free), and the
+    // controller's problem says what that costs placement. A disk can be blocked
+    // by a pool's requirement while still above the doctor's line, and low by the
+    // doctor's line with no pool affected, so neither sentence stands in for the
+    // other.
+    const note = [
+      noteOf(key, host, sample, past),
+      diskBlocked ? diskProblem?.detail || 'Disk prevents placement.' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
     const item = {
       key,
       label: LABEL[key],
@@ -211,7 +243,7 @@ export function hostVitals(host: Host, now: number): Vitals {
     };
     return {
       ...item,
-      summary: summaryOf(item, reasonOf(key, host, silent), noteOf(key, host, sample, tight)),
+      summary: summaryOf(item, reasonOf(key, host, silent), note),
     };
   });
   const measured = items.some((item) => item.percent !== null);

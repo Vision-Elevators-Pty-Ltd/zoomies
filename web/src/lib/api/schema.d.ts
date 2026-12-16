@@ -272,7 +272,7 @@ export interface paths {
         put?: never;
         /**
          * Receive a Zoomies-only snapshot from the managed workflow
-         * @description Called by the managed GitHub Actions workflow, never by a person. The only credential is the run's GitHub Actions OIDC token, minted with this controller's upload address as its audience. The token must come from the repository's managed workflow file, on its trusted branch, from a push or manual run, for the commit that is still the branch head; each token is accepted once. Every file is then matched to the regular blob at that path in the commit before the snapshot is stored. The body is the snapshot JSON, at most 32 MiB. Answers 404 when server.external_url is not an https address.
+         * @description Called by the managed GitHub Actions workflow, never by a person. The only credential is the run's GitHub Actions OIDC token, minted with this controller's upload address as its audience. The token must come from the repository's managed workflow file, on its trusted branch, from a push or manual run, for the commit that is still the branch head; each token is accepted once. Every file is then matched to the regular blob at that path in the commit before the snapshot is stored. The body is the snapshot JSON, at most 32 MiB. The repository the token names, and the branch and workflow it came from, are checked before the body is read, so a token for a repository this controller does not serve is refused (404 or 403) without its body. Answers 404 when server.external_url is not an https address.
          */
         post: operations["uploadAIContext"];
         delete?: never;
@@ -1807,6 +1807,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/pools/performance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Whether the runner size could be smaller, to give the hosts more slots
+         * @description A recommendation worked out from what this fleet measured of itself: how
+         *     much CPU one working runner used (from the hosts' minute samples), how
+         *     much memory its jobs peaked at, and how much of the time jobs waited was
+         *     spent with no room for another runner. A host's slots are its machine less
+         *     the reserve, divided by what one runner asks, and for a pool that leaves
+         *     its size to its host that ask is the fleet's default
+         *     (`runners.default_cpus`, `runners.default_memory_mb`). Where runners use
+         *     less than that and jobs wait for room, a smaller ask gives the same hosts
+         *     more slots.
+         *
+         *     It reads and changes nothing. `verdict` is `raise` (a smaller ask and more
+         *     slots, with `recommended`, per-host `hosts` and a `max_runners` that leaves
+         *     room for them), `keep` (the evidence is there and the answer is to leave
+         *     it, with the reason) or `unknown` (too little measured to say). A host is
+         *     never moved down, and is never moved past what its free disk holds.
+         *     Applying a `raise` is two ordinary writes: the two fleet settings and the
+         *     pool's maximum.
+         *
+         *     With no `pool_id` it answers for a pool about to be made, read against
+         *     every host that is present, which is what the pool wizard asks.
+         */
+        get: operations["getPoolPerformance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/pools/export": {
         parameters: {
             query?: never;
@@ -2102,7 +2141,7 @@ export interface paths {
         post?: never;
         /**
          * Delete a runner
-         * @description Without `force` this drains first, which still ends a running job after five minutes, so an unforced delete of a busy runner needs `confirm=true`. The registration is removed from GitHub either way.
+         * @description Without `force` this drains first, which still ends a running job once `scheduler.drain_grace` (five minutes by default) has passed, so an unforced delete of a busy runner needs `confirm=true`. The registration is removed from GitHub either way.
          */
         delete: operations["deleteRunner"];
         options?: never;
@@ -2124,7 +2163,7 @@ export interface paths {
         put?: never;
         /**
          * Drain a runner
-         * @description Stop taking new jobs, finish the current one, then exit. The runner is given five minutes to finish and is then stopped, so draining a runner that is busy ends its job and GitHub marks it failed. That is refused with 409 unless `confirm=true` says the caller accepts it; a runner that is not busy has nothing to lose and drains without it.
+         * @description Stop taking new jobs, finish the current one, then exit. A busy runner is taken off GitHub's assignment, so it is given no other job that asks for one of its pool's own labels, and is stopped as soon as its job ends, or with the job once `scheduler.drain_grace` (five minutes by default) has passed, so draining a runner that is busy can end its job, and GitHub marks it failed. That is refused with 409 unless `confirm=true` says the caller accepts it; a runner that is not busy has nothing to lose and drains without it.
          */
         post: operations["drainRunner"];
         delete?: never;
@@ -2597,6 +2636,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/controller/machine": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The machine the controller itself runs on
+         * @description What the controller measured of its own machine: its CPU count and memory as its procfs describes them, and the whole-machine CPU, steal, I/O wait, one-minute load average and available memory it last sampled. It is for a controller whose agents are all elsewhere, which has no host of its own to read the machine from; one with an embedded agent reports the same machine as a host. Sampled on the controller's housekeeping tick and read here without sampling, so asking never sets the interval the shares are taken over. `usage` is absent until two samples have been taken, and on a platform with no procfs; `usage_fresh` says whether a recent measurement stands behind it.
+         */
+        get: operations["getControllerMachine"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/controller/load": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Where the controller's own time goes
+         * @description The controller's loops and routes as its metrics endpoint counts them, read back since it started, with the machine it runs on beside them. `steps` are the stretches of its background loops that have run, longest total time first, and `api` the busiest groups of routes it has served. The times are elapsed time and not CPU time: a step waiting on the database or on GitHub is counted for as long as it waits. `machine` is the reading `GET /controller/machine` gives, whose `process_cpu_percent` is the share of the machine's CPU the controller process itself used, so the two together say whether a busy machine is Zoomies or something else on it. Everything is counted since `started_at`, so a controller that has just restarted has little in it. It says which loop or route is taking the time and never what it does with the CPU; a profile (`GET /diagnostics/cpu-profile`) says that. It reads what the controller already keeps and does no work of its own, so asking is cheap when the controller is busy.
+         */
+        get: operations["getControllerLoad"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/hosts/{id}": {
         parameters: {
             query?: never;
@@ -2688,6 +2767,29 @@ export interface paths {
          * @description Queues one request for the host's agent to run its read-only OS checks once and send the report back, instead of waiting for its next periodic report. Nothing on the host is changed, and the controller never dials the agent: the request goes out on the agent's own poll. The answer is the host straight away, carrying `health_check.state` of `asked`; the report arrives later as an ordinary `host.updated` event. Only a native Linux agent (a systemd or bare-process install, or the agent inside a natively installed controller) that advertises `host-check` can answer. An agent in a container, including the Compose deployment with the host-health service, a host that is not Linux and an agent older than this feature are refused with 409 and a sentence saying so, as is a host that is not connected. A host asked within the last 15 seconds answers 429 with `Retry-After`; asking again while a request is still waiting for its answer changes nothing and answers the host. Audited as `host.check_requested` only when a request was queued. Takes no body.
          */
         post: operations["checkHostHealth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/hosts/{id}/image-housekeeping": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The resource ID, e.g. `pool_k3f9qz2m`. */
+                id: components["parameters"]["PathID"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Docker image housekeeping on a host
+         * @description Queues a local pass over old stock Zoomies runner images. The agent requests the current pool image pins before it acts. The host view reports the result in `image_housekeeping` and publishes it in `host.updated`. Repeated requests while a pass is queued reuse that pass. Scope `hosts:housekeeping`. Audited as `host.image_housekeeping_requested`.
+         */
+        post: operations["requestHostImageHousekeeping"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4081,8 +4183,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * See the repositories that repair themselves, what they have used and whether they can run
-         * @description One entry for each enabled repository policy set to Automatic, the ones that cannot run first and then by name. `used` is every attempt on the repository in the last 24 hours, by anyone and by any trigger, a repair cleared from the history included: the number the daily limit is held against. Automatic repairs have no owner, so this is an administrator's view and nobody else can read it.
+         * See the repositories that repair themselves and whether they can run
+         * @description One entry for each enabled repository policy set to Automatic, the ones that cannot run first and then by name. Automatic repairs have no owner, so this is an administrator's view and nobody else can read it.
          */
         get: operations["getEliAutomaticRepairs"];
         put?: never;
@@ -4107,6 +4209,154 @@ export interface paths {
          * @description Only ever relaxes a policy, so it needs no working provider, which is the day it is wanted. `ask_first` sets the repository to Ask me first. `off` clears the policy's enable switch and keeps its mode, so switching it back on in setup resumes Automatic as it was. A repair already queued is blocked when the worker reaches it, and one that has not pushed yet stops before it does. Each repository is answered for on its own: one that is not automatic any more is `changed: false` and no error, one with no policy has an `error`. One audit row `assistant.repair_automatic_stop` is written for each repository that changed.
          */
         post: operations["stopEliAutomaticRepairs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/assistant/repairs/watches/repositories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List repository-wide watching decisions
+         * @description One row for each explicit decision to follow a repository's open pull requests. A paused decision admits nothing new but leaves watches already admitted alone. Optional `repo` exact match and `state` of `enabled` or `paused` narrow the list.
+         */
+        get: operations["listEliWatchRepositories"];
+        put?: never;
+        /**
+         * Follow a repository’s open pull requests
+         * @description Reads the repository's open pull requests once, admits a watch for each eligible one and records the repository-wide decision. A pull request already watched is left as it is, so a pause on one PR is not undone. Forks, drafts and unwritable heads are returned as exclusions, and the report says when discovery was capped.
+         */
+        post: operations["admitEliWatchRepository"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/assistant/repairs/watches/repositories/{id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop admitting new pull requests for a repository
+         * @description Pausing a repository decision stops new-PR discovery for that repository. Watches already admitted keep following their own pull requests; pause one of those on its own.
+         */
+        post: operations["pauseEliWatchRepository"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/assistant/repairs/watches/repositories/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume admitting new pull requests for a repository
+         * @description Re-reads the repository's open pull requests through the normal admission path, then turns discovery back on. A paused per-PR watch is not resumed.
+         */
+        post: operations["resumeEliWatchRepository"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/assistant/repairs/watches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List durable pull-request watches
+         * @description Newest observation first. Optional `repo` exact match and `state` of `enabled`, `paused` or `stopped` narrow the list. Evidence is the bounded metadata the watcher recorded, never raw source, model output or job logs.
+         */
+        get: operations["listEliWatches"];
+        put?: never;
+        /**
+         * Follow one pull request
+         * @description Reads the pull request now and stores the head and base it started from. It needs an enabled Automatic policy and its installation provider; the caller becomes the owner of the watch. A policy, webhook or restart never creates one of these.
+         */
+        post: operations["admitEliWatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/assistant/repairs/watches/{id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pause one pull-request watch
+         * @description Keeps its history and settings; an explicit resume checks the policy, provider and pull request again.
+         */
+        post: operations["pauseEliWatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/assistant/repairs/watches/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume one pull-request watch
+         * @description Admits the pull request again through the normal path, so its policy, provider, access and open state are checked afresh.
+         */
+        post: operations["resumeEliWatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/assistant/repairs/watches/{id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop one pull-request watch
+         * @description Terminal until a new explicit admission; the history stays on record.
+         */
+        post: operations["stopEliWatch"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4219,7 +4469,7 @@ export interface paths {
         put?: never;
         /**
          * Clear several repairs from the history
-         * @description Hides repairs from the history and does nothing else to them. The repair stays on record, so it still counts towards the repository's and the person's daily limit, still stops Eli answering the same webhook delivery twice, and still stops Eli repairing its own commit. Answers 200 with a result for each distinct id, in the order asked, so a partial failure is visible rather than hidden behind one status code. A repair that is still queued, running or waiting on checks comes back as `still running`. An id that does not exist and an id the caller may not clear both come back as `not found`, so the answer cannot be used to discover which ids are real. The caller may clear their own repairs, and an administrator may clear anyone's, but a token narrowed to `assistant:own` can read an id it cannot clear and is answered `not found` for it. An id that is already cleared is `ok`. One audit row, `assistant.repair_clear`, is written when the request cleared any repair and lists the ids it cleared; an `ok` for an id that was already cleared is not among them, and a request that cleared nothing writes no row.
+         * @description Hides repairs from the history and does nothing else to them. The repair stays on record, so it still stops Eli answering the same webhook delivery twice, and still stops Eli repairing its own commit. Answers 200 with a result for each distinct id, in the order asked, so a partial failure is visible rather than hidden behind one status code. A repair that is still queued, running or waiting on checks comes back as `still running`. An id that does not exist and an id the caller may not clear both come back as `not found`, so the answer cannot be used to discover which ids are real. The caller may clear their own repairs, and an administrator may clear anyone's, but a token narrowed to `assistant:own` can read an id it cannot clear and is answered `not found` for it. An id that is already cleared is `ok`. One audit row, `assistant.repair_clear`, is written when the request cleared any repair and lists the ids it cleared; an `ok` for an id that was already cleared is not among them, and a request that cleared nothing writes no row.
          */
         post: operations["bulkEliRepairAction"];
         delete?: never;
@@ -4270,7 +4520,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** Configure a repository’s installation provider and repair budget */
+        /** Configure a repository’s installation provider and repair policy */
         put: operations["setEliRepairPolicy"];
         post?: never;
         delete?: never;
@@ -4880,6 +5130,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/storage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What is in the state directory, and what a controller could make again
+         * @description Every top-level entry of the state directory (the directory the database is in), with its size in bytes and what it is to an operator: `essential` (the controller cannot start without it, or must not be started without it), `kept` (somebody's own and never deleted: an uploaded or fetched backup, or the live database a restore set aside), `regenerable` (the controller does not need it to start and leaving it behind loses nothing of anybody's: a cache, a backup the controller took of itself, a note about a restore; a pre-migration copy is in this class but is the rollback for the last upgrade and cannot be taken again) or `unknown` (this report does not class it, so treat it as essential). The directories of backups and of pre-migration copies, and the shared folder, are opened one level, so each copy is an entry of its own and only `shared/cache` is regenerable. A symbolic link counts as nothing and is never followed. The report also says how big the database file is, how much of it is free pages that a delete left behind, how much room is left on the disk, and what the last tidy removed. The encryption key is listed only when it lives in this directory; by default it is in the configuration directory, which this does not read.
+         */
+        get: operations["getStorage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/backups": {
         parameters: {
             query?: never;
@@ -5164,7 +5434,7 @@ export interface paths {
         put?: never;
         /**
          * Apply retention now
-         * @description Deletes the copies beyond `backup.keep` from the backup directory, and the ones beyond each destination's own `keep` from its bucket. Retention otherwise runs as part of taking a backup, which leaves a fleet that has just lowered `backup.keep` holding the old number until the next one, and on a fleet with `backup.interval` off, holding it forever. A copy that was uploaded here or fetched back out of a bucket is never counted and never removed. The answer lists what went, per destination, and a bucket that refused is reported against its own name while the others are still pruned. Refused with 409 while a backup or an offsite pass is running.
+         * @description Deletes the copies beyond `backup.keep` from the backup directory, and the ones beyond each destination's own `keep` from its bucket. Retention otherwise runs as part of taking a backup, which leaves a fleet that has just lowered `backup.keep` holding the old number until the next one, and on a fleet with `backup.interval` off, holding it forever. A copy that was uploaded here or fetched back out of a bucket is never counted and never removed. It also runs the controller's maintenance pass at once, whatever `maintenance.interval` says, which removes the copies taken before a migration beyond `backup.pre_migration_keep`; what that removed is in `last_maintenance` on `GET /storage`. The answer lists what went, per destination, and a bucket that refused is reported against its own name while the others are still pruned. Refused with 409 while a backup or an offsite pass is running.
          */
         post: operations["pruneBackups"];
         delete?: never;
@@ -5442,6 +5712,28 @@ export interface paths {
          *     Assembly is section by section: a section that fails costs its own contents and lands in `errors` rather than failing the whole document, because the moment a bundle is taken is the moment a query is most likely to fail. Sections are capped by row count and the whole document by bytes; anything shortened says so in `truncated`.
          */
         get: operations["getSupportBundle"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/diagnostics/cpu-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Where this controller's CPU is going
+         * @description Samples the controller's own CPU for a few seconds and returns the profile in the format `go tool pprof` reads. It is for the question the metrics cannot answer: `zoomies_loop_step_seconds` says which loop and step took the time, and a profile says what inside it did, down to the function. Every loop's goroutines carry a `loop` label, so a profile can be read by loop, for example with `go tool pprof -tagfocus=loop=housekeeping cpu.pprof`.
+         *
+         *     It is taken on request and never left running. Sampling costs the controller a little CPU of its own, and the runtime has one profiler, so a second request while one is being taken is refused with 409 rather than allowed to cut the first short. The request holds the connection for as long as the sample lasts, and a client that hangs up ends it.
+         */
+        get: operations["getCpuProfile"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5758,6 +6050,30 @@ export interface paths {
          * @description The inverted half of log streaming. The controller never dials an agent, so a viewer's request makes it queue a stream_logs task, and the agent answers by opening this chunked POST, which stays open for as long as the runner produces output. Exempt from the body-size limit for that reason; instead each stream has a byte budget, and output over it is read and dropped rather than waited on.
          */
         post: operations["agentRelayLogs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agent/merge/{merge_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Pull the repository a merge_conflict task named
+         * @description The packed repository for one prepared merge attempt, as a gzipped tarball. The three pinned commit ids travel in X-Zoomies-Merge-Ancestor, X-Zoomies-Merge-Base and X-Zoomies-Merge-Head, so the body stays exactly what the worker unpacks. A second pull gets the same bytes until the one answer arrives; an answered or expired attempt is refused rather than served.
+         */
+        get: operations["agentPullMergeRepository"];
+        put?: never;
+        /**
+         * Post the one answer a merge worker produced
+         * @description A clean merge and a text conflict are both successful answers: the conflict is the evidence the next stage resolves. A second answer is refused, because a merge is one incident and a second tree would be a second history for it.
+         */
+        post: operations["agentReportMergeAnswer"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6526,8 +6842,16 @@ export interface components {
          * @enum {string}
          */
         Role: "viewer" | "operator" | "admin" | "platform";
-        /** @enum {string} */
+        /**
+         * @description Whether an installation covers an account as a whole (`org`, which is an organisation or a personal account; `account_type` says which) or one repository (`repo`).
+         * @enum {string}
+         */
         TargetType: "org" | "repo";
+        /**
+         * @description What GitHub says the account behind an installation is. It is learned from GitHub by the credential check, so it is absent until the first one. A `user` account covered as a whole has no runners of its own: GitHub registers each of its runners on one repository, so Zoomies registers a runner on the repository of the job it is for, keeps no warm runners there, and needs its pools to be ephemeral.
+         * @enum {string}
+         */
+        AccountType: "organization" | "user";
         /** @enum {string} */
         BackendKind: "docker" | "podman" | "process";
         /**
@@ -7391,6 +7715,7 @@ export interface components {
              */
             target?: string;
             target_type?: components["schemas"]["TargetType"];
+            account_type?: components["schemas"]["AccountType"];
             api_base_url?: string;
             app_slug?: string;
             web_url?: string;
@@ -7417,6 +7742,8 @@ export interface components {
             installation_id: number;
             target: string;
             target_type: components["schemas"]["TargetType"];
+            /** @description Optional. The first credential check asks GitHub what the account is and records the answer, whatever is sent here. */
+            account_type?: components["schemas"]["AccountType"];
             /** @default https://api.github.com */
             api_base_url: string;
             /**
@@ -7669,7 +7996,7 @@ export interface components {
              */
             min_memory_mb?: number;
             /**
-             * @description For a `docker_mode: dind` pool whose size comes from the host: the percentage of one slot given to the Docker daemon, which does the building; the runner keeps the rest. One figure for CPU and memory alike; `daemon_cpu_share_percent` and `daemon_memory_share_percent` override it for their own resource. Zero is the even split every pool had before this was settable. Between 10 and 90 otherwise. It divides only a share the host chose -- a typed `cpus` or `memory_mb` is given to both containers in full -- and the host is charged one slot either way. A slot too small to give the thinner half what a runner needs is raised to it, which costs runners, or refused.
+             * @description For a `docker_mode: dind` pool whose size comes from the host: the percentage of one slot given to the Docker daemon, which does the building; the runner keeps the rest. One figure for CPU and memory alike; `daemon_cpu_share_percent` and `daemon_memory_share_percent` override it for their own resource. Zero is the even split every pool had before this was settable. Between 10 and 90 otherwise. It divides a share the host chose, and a typed `cpus` or `memory_mb` only with `pair_size`; without it a typed figure is given to both containers in full. A slot too small to give the thinner half what a runner needs is raised to it, which costs runners, or refused.
              * @example 70
              */
             daemon_share_percent?: number;
@@ -7683,6 +8010,8 @@ export interface components {
              * @example 35
              */
             daemon_memory_share_percent?: number;
+            /** @description For a `docker_mode: dind` pool that types `cpus` or `memory_mb`: the typed figure is the size of the runner and its Docker daemon together, divided between them by the daemon's share (`daemon_share_percent` and the two that override it, the even split when none is set) and charged to the host once. Off, each container is given the whole figure and the host is charged twice, which is what every pool had before this was settable. Each half has to keep a quarter of a core and 512 MB, and a typed size or minimum whose thinner half would not is refused. Refused on a pool that is not `dind` or that types no size. */
+            pair_size?: boolean;
             /**
              * @description For a `docker_mode: dind` pool with a typed `cpus` or `memory_mb`: hold the runner and its Docker sidecar to that size between them, instead of giving each container the whole figure. The pair is created under one systemd slice limited to the typed size, each container keeps its own limit no higher than it, and the host is charged the typed size once rather than twice. Suits jobs whose memory is in one container or the other rather than both at once. Needs a daemon on the systemd cgroup driver and an agent that advertises the `dind-shared-limit` feature; a host whose agent does not is still charged for both containers. Cannot be combined with `memory_burst.mode: automatic`. Off by default.
              * @example true
@@ -7856,6 +8185,79 @@ export interface components {
             /** @enum {string} */
             ceiling_memory_source?: "pool" | "host" | "default";
         };
+        PoolPerformance: {
+            /** @enum {string} */
+            verdict: "raise" | "keep" | "unknown";
+            /** @description What the recommendation is and why, as a sentence an operator can act on. */
+            reason: string;
+            current: components["schemas"]["PerformanceAsk"];
+            /** @description The runner ask to set. Equal to `current` unless the verdict is `raise`. */
+            recommended: components["schemas"]["PerformanceAsk"];
+            /** @description What the recommendation does to each host's slots. Empty unless the verdict is `raise`. */
+            hosts: components["schemas"]["PerformanceHostChange"][];
+            slots_before: number;
+            slots_after: number;
+            /** @description The pool maximum that leaves room for `slots_after`; the pool's own where that already does. Present on a `raise`. */
+            max_runners?: number;
+            measured: components["schemas"]["PerformanceMeasured"];
+            /** @description What to know before applying it. */
+            cautions?: string[];
+            /** @description The other enabled pools that follow the fleet's default size, which the change would resize too. */
+            followers?: string[];
+            /** @description The pool asked about, absent for a pool not yet made. */
+            pool_id?: string;
+            /**
+             * Format: date-time
+             * @description Where the load and wait window starts.
+             */
+            since: string;
+            /** Format: date-time */
+            until: string;
+            /**
+             * Format: date-time
+             * @description Where the job peaks the memory figure is sized from start.
+             */
+            jobs_since: string;
+        };
+        PerformanceAsk: {
+            cpus: number;
+            /** Format: int64 */
+            memory_mb: number;
+            /** @description The pool whose own size decides the ask, when one does; empty where it is the fleet default. */
+            pool?: string;
+            /** @description True where the ask was doubled because a slot is a runner and its Docker daemon. */
+            pair?: boolean;
+        };
+        PerformanceHostChange: {
+            host_id: string;
+            host_name: string;
+            before: number;
+            after: number;
+            /**
+             * @description The figure that set `after`.
+             * @enum {string}
+             */
+            limited_by?: "cpu" | "memory" | "disk";
+            /** @description A sentence where this host is why `after` is not higher. */
+            caution?: string;
+        };
+        PerformanceMeasured: {
+            /** @description Sampled minutes with at least one runner at work. */
+            samples: number;
+            /** @description The cores one working runner used on average. */
+            cpu_per_runner: number;
+            /**
+             * Format: int64
+             * @description The ninetieth percentile of the most memory each measured job used.
+             */
+            peak_memory_p90_mb?: number;
+            /** @description Measured jobs the memory figure was read from. */
+            jobs: number;
+            /** @description The share of the time jobs waited that was spent with no room for another runner. */
+            ceiling_share: number;
+            waited_seconds: number;
+            oom_killed_jobs: number;
+        };
         /** @description How many runners of a pool the hosts that can run it have room for, counted on an empty fleet. What is running right now changes with every job; the question a size and a maximum are chosen against is how big the machines are, in runners of this pool. */
         PoolRoom: {
             /** @description The room across every matching host. It is the number a maximum is worth comparing against. */
@@ -7971,6 +8373,11 @@ export interface components {
             label?: string;
             /** @example ghcr.io/eyupio/zoomies-runner:ubuntu-2404 */
             image?: string;
+            /**
+             * @description The same operating system with the language toolchains the setup-* actions would download already installed, or absent when none is published for it. Naming it as a pool's image selects it.
+             * @example ghcr.io/eyupio/zoomies-runner-full:ubuntu-2404
+             */
+            full_image?: string;
             /**
              * @example [
              *       "amd64",
@@ -8337,7 +8744,7 @@ export interface components {
             scope: "pool" | "repository";
             /**
              * Format: int64
-             * @description Maximum bytes, enforced between one runner and the next by evicting whole cache entries, least recently modified first. Only a cache in a host directory can be measured, so a non-zero limit requires `source` to be an absolute host path. Zero is unlimited.
+             * @description Maximum apparent bytes shared by this pool's package cache, retained tool generations and local Actions cache service on each host. Idle maintenance evicts whole package and tool entries, oldest first, independently of new placements. The service receives the remaining budget live. Active jobs, open transfers and filesystem errors may defer enforcement; this is not a filesystem quota. A non-zero limit requires an absolute host source. Zero leaves package and tool data unlimited; the service defaults to 10 GiB.
              */
             size_limit?: number;
             /** @description Optional absolute host directory or safe named-volume prefix. */
@@ -8349,6 +8756,11 @@ export interface components {
              * @default false
              */
             tools: boolean;
+            /**
+             * @description Run a cache service on each host for this pool's runners, so the Actions cache (`actions/cache` and the `setup-*` actions' own caches) is kept on the host instead of in GitHub's service, with no change to any workflow. Artifacts, and Buildx's `type=gha` image layer cache, still go to GitHub. Shared with the same runners as the cache above, and a job that can write to it can plant an entry the next job restores. Needs `enabled`, and a container backend. A host that cannot run the service leaves its runners on GitHub's cache.
+             * @default false
+             */
+            service: boolean;
         };
         /** @description One runner folder kept in memory. */
         TmpfsMount: {
@@ -8733,6 +9145,8 @@ export interface components {
             host_id?: string;
             host_name?: string;
             state?: components["schemas"]["RunnerState"];
+            /** @description The repository the runner is registered on, as owner/name, for a runner of a personal account, which takes that repository's jobs only. Absent for every other runner. */
+            repo?: string;
             /** Format: int64 */
             github_runner_id?: number;
             container_id?: string;
@@ -9032,10 +9446,10 @@ export interface components {
             /** Format: date-time */
             taken_at: string;
             /**
-             * @description Who took it. `pre-migration` is a copy the store took before applying migrations, and `fetched` one pulled back out of a backup remote. Neither an uploaded nor a fetched backup is counted or removed by retention.
+             * @description Who took it. `pre-migration` is a copy the store took before applying migrations, and `fetched` one pulled back out of a backup remote. `unknown` is a backup the service cannot read, listed with its problem; nothing that could say who took it can be read. Neither an uploaded nor a fetched backup is counted or removed by retention.
              * @enum {string}
              */
-            source: "cli" | "manual" | "scheduled" | "uploaded" | "fetched" | "pre-migration";
+            source: "cli" | "manual" | "scheduled" | "uploaded" | "fetched" | "pre-migration" | "unknown";
             taken_by?: string;
             /**
              * @description Which directory it is in.
@@ -9097,6 +9511,91 @@ export interface components {
             last_restore: components["schemas"]["RestoreOutcome"] | null;
             /** @description This process has been asked to stop */
             restarting: boolean;
+        };
+        StorageReport: {
+            /** @description The report's own shape number. It moves when a field is removed or renamed, not when one is added, so a reader can refuse a shape it does not know. */
+            version: number;
+            /** @description The state directory, which is the one the database is in. */
+            directory: string;
+            /** @description Where scheduled and manual backups go. Its copies are listed one by one when it is a direct child of `directory`, or `directory` itself. Nested deeper it is counted whole under its top-level entry as `unknown`. Outside `directory` it is not walked, because a copy of the state directory does not carry it either. */
+            backup_directory: string;
+            entries: components["schemas"]["StorageEntry"][];
+            /**
+             * Format: int64
+             * @description The database file's size.
+             */
+            database_bytes: number;
+            /**
+             * Format: int64
+             * @description The part of the database file that holds no data: the free pages times the page size. A delete leaves these in the file, and only the maintenance pass returns them to the disk (`maintenance.compact`).
+             */
+            database_free_bytes: number;
+            /**
+             * @description The auto-vacuum mode the database file was made in. `incremental` can give its free pages back in slices and is what every database created by this release is; `none` is a database made by an earlier release, which stays as it is until `maintenance.compact` is `convert` and a pass has rewritten it.
+             * @enum {string}
+             */
+            database_auto_vacuum: "none" | "full" | "incremental";
+            /**
+             * Format: int64
+             * @description Every entry added up.
+             */
+            total_bytes: number;
+            /**
+             * Format: int64
+             * @description Room left on the filesystem the directory is on, when the platform can say.
+             */
+            disk_free_bytes: number | null;
+            last_maintenance?: components["schemas"]["MaintenanceResult"];
+        };
+        /** @description What the last tidy of the state directory removed, or could not. It is left out of the report until there has been one that removed something or failed, so a quiet pass every day does not overwrite the one that did. */
+        MaintenanceResult: {
+            /**
+             * Format: date-time
+             * @description When the pass ran.
+             */
+            at: string;
+            /** @description The controller's own backups removed because there were more than `backup.keep`, oldest first. An uploaded or fetched backup is never one. */
+            backups: string[];
+            /** @description The copies taken before a migration that were removed because there were more than `backup.pre_migration_keep`, oldest first. */
+            pre_migration: string[];
+            /** @description What could not be done, one sentence each. A directory that failed does not stop the other being tidied. */
+            errors: string[];
+            compaction?: components["schemas"]["CompactionResult"];
+        };
+        /** @description What the scheduled maintenance pass did to the database file itself. It is left out when the pass did nothing, and when the pass was one somebody asked for: only the scheduled pass compacts. */
+        CompactionResult: {
+            /**
+             * @description `maintenance.compact` as the pass read it.
+             * @enum {string}
+             */
+            mode: "incremental" | "convert";
+            /** @description The database was rewritten into incremental auto-vacuum mode. */
+            converted: boolean;
+            /**
+             * Format: int64
+             * @description The pages given back, times the page size.
+             */
+            freed_bytes: number;
+            /** @description Why a conversion that was asked for was refused: too little disk, or no backup from the last day. It names what to do. */
+            skipped?: string;
+            /** @description What failed. A rewrite that fails leaves the original file as it was. */
+            error?: string;
+        };
+        StorageEntry: {
+            /** @description Relative to the state directory, with forward slashes. */
+            path: string;
+            /**
+             * Format: int64
+             * @description The size of the regular files under it.
+             */
+            bytes: number;
+            /**
+             * @description `essential`: the controller cannot start without it, or must not be started without it. `kept`: somebody's own and never deleted, an uploaded or fetched backup or the live database a restore set aside. `regenerable`: the controller does not need it to start and leaving it behind loses nothing of anybody's; a pre-migration copy is the rollback for the last upgrade and cannot be taken again. `unknown`: this report does not class it, and a reader must treat it as essential.
+             * @enum {string}
+             */
+            class: "essential" | "kept" | "regenerable" | "unknown";
+            /** @description Its absence is normal and is not damage. A clean stop leaves no write-ahead files. Omitted when false. */
+            optional?: boolean;
         };
         BackupRemote: {
             /** @description What this destination is called */
@@ -9620,6 +10119,20 @@ export interface components {
             reason?: string;
             /** @enum {string} */
             reason_code?: "cordoned" | "incompatible" | "silent" | "unclassified" | "bad_size_label" | "unknown_architecture" | "no_backend";
+        };
+        /** @description What a host's agent says about its registry mirror, which keeps the public Docker Hub images the host's docker-in-docker sidecars pull. Only what changes rarely is here: the mirror's figures move with every pull and are the metrics', never part of a host's view or of any event. */
+        HostRegistryMirror: {
+            /**
+             * @description What is wrong with the mirror, when something is: the agent runs in a container (`container`), the host has no shared folder to keep it in (`shared_folder`), its own folder could not be written (`folder`), the host's address on a sidecar network was not found (`gateway`), it could not listen or stopped listening (`listener`), or Docker Hub has failed it for at least five minutes without a break (`upstream`). `other` is a problem the agent reported that this controller has no word for; the agent's own text is never passed on. Absent when nothing is wrong.
+             * @enum {string}
+             */
+            problem?: "container" | "shared_folder" | "folder" | "gateway" | "listener" | "upstream" | "other";
+            /** @description What is wrong, as the controller's own sentence. Absent when nothing is. */
+            detail?: string;
+            /** @description What to do about it, as the controller's own sentence. Absent when nothing is wrong. */
+            fix?: string;
+            /** @description This host's own sidecar image (`agent.dind_image`) is not the default, so a pool that follows the host's image is not given the mirror. A pool that names an image of its own is decided by that image. Absent when the host's image is the default. */
+            host_image_custom?: boolean;
         };
         PoolAuto: {
             /** @description The architecture and class the pool is kept for, `amd64/medium`. */
@@ -10464,13 +10977,142 @@ export interface components {
             lent_cpu_percent?: number;
             /** @description The share of CPU time the machine spent idle with something waiting on disk between samples. cpu_percent counts that time as busy; this is what tells a host stalled on its disk from one hard at work. Absent when unmeasured. */
             io_wait_percent?: number;
+            /** @description The share of CPU time the hypervisor kept from this virtual machine between samples. `cpu_percent` counts that time as busy, so a machine that is being starved reads as one hard at work; this is what says which it is. Absent when unmeasured, or on a kernel that does not report it. */
+            steal_percent?: number;
             /**
              * Format: date-time
              * @description When I/O wait rose to 20% and has not fallen below 10% since. A host that has been there for ten minutes is called disk-bound
              */
             io_wait_high_since?: string;
+            /** @description The CPU figures this measurement was judged by, stamped by the controller from the scheduler.cpu_* settings when the measurement arrived, so that everything read from it afterwards agrees with the hold it records. A figure left out is at its default. Absent on a measurement stored before the figures could be set. */
+            cpu_thresholds?: {
+                /** @description Occupancy at which the clock towards a hold on new starts begins. 95 when absent. */
+                hold_percent?: number;
+                /**
+                 * Format: int64
+                 * @description How long occupancy has to stay at or above hold_percent before new starts are held, in nanoseconds. 30 seconds when absent.
+                 */
+                hold_window?: number;
+                /** @description Occupancy below which a hold is lifted. 85 when absent. */
+                release_percent?: number;
+                /** @description Occupancy at or above which runners are started a few at a time. 85 when absent. */
+                paced_percent?: number;
+                /** @description Occupancy at or above which the host lends its runners no spare CPU. 85 when absent. */
+                elastic_busy_percent?: number;
+            };
             /** @description The kernel's one-minute load average for the whole machine, as the agent read it from /proc/loadavg. Absent when unmeasured. Judged against the host's CPU count: a load of at least twice the CPUs is what steps the throttle up, because a runnable queue that deep is a machine that has stopped keeping up even when the CPU figure saturates at 100. */
             load_average_1m?: number;
+        };
+        ControllerMachine: {
+            /** @description The CPUs its procfs counts. Absent where there is no procfs. */
+            cpus?: number;
+            /**
+             * Format: int64
+             * @description Its procfs's total memory in MB. Absent where there is no procfs.
+             */
+            memory_mb?: number;
+            usage?: {
+                /** @description Whole-machine CPU occupied between two samples. Counts I/O wait and steal as busy. */
+                cpu_percent?: number;
+                /** @description The share of that interval the machine spent idle with something waiting on disk. */
+                io_wait_percent?: number;
+                /** @description The share of that interval the hypervisor kept the CPU from this virtual machine. Absent on a kernel that does not report it. */
+                steal_percent?: number;
+                /** @description The share of the machine's CPU capacity (every CPU it has, so one core of four is 25) that this controller process itself used over the same interval. Read beside cpu_percent it says how much of a busy machine is Zoomies and how much is everything else on it. Absent where procfs has no process figure, and when it read as more than the machine's own busy share. */
+                process_cpu_percent?: number;
+                /** @description The kernel's one-minute load average. */
+                load_average_1m?: number;
+                /**
+                 * Format: int64
+                 * @description Available memory including reclaimable cache.
+                 */
+                memory_available_mb?: number;
+                /** Format: date-time */
+                sampled_at: string;
+            };
+            /** @description Whether a measurement from the last 90 seconds stands behind usage. */
+            usage_fresh: boolean;
+        };
+        /** @description Where the controller's own time goes, read from the timings it keeps for its metrics endpoint, counted since it started. */
+        ControllerLoad: {
+            /**
+             * Format: date-time
+             * @description When this process began.
+             */
+            started_at: string;
+            /** @description How long it has been running. Every total below is over this time, so a controller that has just restarted has little in it. */
+            uptime_seconds: number;
+            /** @description Goroutines alive now. A count that only climbs is a leak. */
+            goroutines: number;
+            /** @description Scheduling passes run, by what started them: startup, timer, nudge or request. A trigger that started none is left out. */
+            reconcile_passes: {
+                [key: string]: number;
+            };
+            /**
+             * Format: int64
+             * @description Wake-ups asked of the scheduling loop. Against the passes it shows how many each pass absorbed.
+             */
+            nudges: number;
+            /** @description The loop steps that have run, longest total time first. */
+            steps: components["schemas"]["StepLoad"][];
+            /** @description How many quieter steps were left out of steps. The answer is held to the thirty longest so that it fits what an assistant may be shown of one result. */
+            steps_not_shown: number;
+            /** @description The busiest groups of routes by time, then by requests. */
+            api: components["schemas"]["RouteGroupLoad"][];
+            /** @description How many quieter route groups were left out of api. */
+            api_groups_not_shown: number;
+            machine: components["schemas"]["ControllerMachine"];
+        };
+        /** @description One step of one controller loop. */
+        StepLoad: {
+            /** @description The loop: reconcile, housekeeping, derived, job_attention or enrichment. */
+            loop: string;
+            /** @description The step of that loop. */
+            step: string;
+            /** @description Set on a step that times its loop's whole pass, whose time already contains the loop's other steps. Adding a loop's steps up counts that pass twice. */
+            whole?: boolean;
+            /**
+             * Format: int64
+             * @description How many times it ran.
+             */
+            count: number;
+            /** @description Elapsed time it took in all, not CPU time. */
+            seconds: number;
+            mean_seconds: number;
+            /** @description An upper bound on the slowest run: the upper edge of the timing bucket it fell in. Absent when a run was slower than the last bucket. */
+            slowest_at_most_seconds?: number;
+            /** @description Present only when a run was slower than the last bucket, and gives the last bucket's edge: the slowest run took more than this. */
+            slowest_over_seconds?: number;
+            /** @description Its seconds as a share of the controller's uptime. */
+            uptime_share_percent: number;
+        };
+        /** @description One group of API routes, named by the first part of the path or one of ui, health, webhook, metrics and mcp. */
+        RouteGroupLoad: {
+            group: string;
+            /**
+             * Format: int64
+             * @description Every request, including the long-lived ones (the event stream, a log tail, an agent's task poll) that are counted and not timed.
+             */
+            requests: number;
+            /**
+             * Format: int64
+             * @description Requests that ended in a 5xx.
+             */
+            server_errors: number;
+            /**
+             * Format: int64
+             * @description Requests that were timed.
+             */
+            timed: number;
+            /** @description Elapsed time the timed requests took in all. */
+            seconds: number;
+            mean_seconds: number;
+            /** @description An upper bound on the slowest timed request. Absent when one was slower than the last bucket. */
+            slowest_at_most_seconds?: number;
+            /** @description Present only when a timed request was slower than the last bucket, and gives the last bucket's edge. */
+            slowest_over_seconds?: number;
+            /** @description Its seconds as a share of the controller's uptime. */
+            uptime_share_percent: number;
         };
         /** @description One host at one minute. Absent measurements are gaps, never zero. */
         HostSample: {
@@ -10484,6 +11126,8 @@ export interface components {
             cpu_percent?: number;
             /** @description Share of CPU time the host spent idle with work waiting on disk. `cpu_percent` counts that time as busy, so this is what tells a host stalled on its disk from one doing arithmetic. Absent when unmeasured or stale. */
             io_wait_percent?: number;
+            /** @description Share of CPU time the hypervisor kept from the host. `cpu_percent` counts that time as busy, so this is what tells a virtual machine that is being starved from one doing arithmetic. Absent when unmeasured or stale, and on a kernel that does not report it. */
+            steal_percent?: number;
             /** @description The kernel's one-minute load average. Absent when unmeasured or stale. */
             load_average_1m?: number;
             /** @description The machine's CPUs */
@@ -10607,6 +11251,16 @@ export interface components {
             /** @description When unavailable */
             detail?: string;
             supports_dind?: boolean;
+            /**
+             * @description The operating system the runtime runs containers as (its OSType). A container runner registers with this platform's label when its pool leaves the operating system open. Empty from an agent too old to report it and from a backend that is not a container runtime.
+             * @example linux
+             */
+            os?: string;
+            /**
+             * @description The architecture the runtime runs containers as, amd64 or arm64. A container runner registers with this architecture's label when its pool leaves the architecture open. Empty where the runtime did not say.
+             * @example amd64
+             */
+            arch?: string;
             /** @description Where the host daemon's socket lives */
             host_socket_path?: string;
             /** @description What the daemon said it can enforce. A runner is given a default limit only on a field the daemon can apply, and host.limits_unenforceable names the fields it cannot; `known` is false from an agent too old to have asked, which defaults nothing. */
@@ -10948,11 +11602,39 @@ export interface components {
             /** @description Identity that explicitly retired the destination record. */
             retired_by?: string;
         };
+        /** @description Apparent bytes in a pool's current cache namespace on this host. An unset measurement time means sizes are unknown. Older namespaces and daemon volumes are excluded. */
+        CacheStorage: {
+            pool_id: string;
+            /** Format: int64 */
+            package_bytes: number;
+            /** Format: int64 */
+            tools_bytes: number;
+            /** Format: int64 */
+            service_bytes: number;
+            /** Format: int64 */
+            total_bytes: number;
+            /** Format: int64 */
+            size_limit: number;
+            /** Format: date-time */
+            measured_at: string;
+            /** @description Why cleanup was deferred or the measurement is incomplete. */
+            deferred?: string;
+        };
         Host: {
+            /** @description Latest agent cache measurements by pool, also carried by host.updated events. Absent from older agents. Check measured_at and deferred before using a size. */
+            cache_storage?: components["schemas"]["CacheStorage"][];
             retired?: boolean;
             /** @enum {string} */
             recovery_state?: "awaiting_recovery" | "verified" | "retired";
             health_check?: components["schemas"]["HostHealthCheck"];
+            /** @description The last requested image housekeeping pass in this controller session. */
+            image_housekeeping?: {
+                /** @enum {string} */
+                state: "queued" | "done" | "failed";
+                /** Format: date-time */
+                requested_at: string;
+                images_removed: number;
+            };
             doctor?: components["schemas"]["HostDoctorView"];
             usage?: components["schemas"]["HostUsage"];
             /** @description Usage is less than 90 seconds old. Unknown or stale readings retain reservation-based placement. */
@@ -11020,6 +11702,8 @@ export interface components {
             size_class?: components["schemas"]["HostSizeClass"];
             /** @description Which automatic pool this host counts towards, or why it counts towards none. Absent while `scheduler.auto_pools` is `off`. */
             auto_pool?: components["schemas"]["HostAutoPool"];
+            /** @description What the host's agent says about its registry mirror. Present while the mirror is on, which is `agent.registry_mirror.enabled` on that host; absent when it is off and from an agent that predates it. */
+            registry_mirror?: components["schemas"]["HostRegistryMirror"];
             /** @description How many of the live runners here were created with no CPU quota -- a pool with none and default limits off, a process pool, a daemon that cannot apply one, or a runner from before allocations were recorded. Omitted when zero. They are the runners a CPU hold can mean something about, since a throttle cannot slow them. */
             unlimited_runners?: number;
             id?: string;
@@ -11108,6 +11792,8 @@ export interface components {
             reserved_memory_mb?: number;
             /** @description False until a pass has run, because zero would read as an idle machine rather than as a question nobody has answered yet. */
             reserved_known?: boolean;
+            /** @description How many runners this host may have starting at once while its CPU is under pressure (`scheduler.starts_under_pressure`, one by default). */
+            starts_under_pressure?: number;
             memory_booking?: components["schemas"]["HostMemoryBooking"];
             /** @description Whether this host has reported what machine it is at all. An agent too old to say is placed by slots alone, which is what keeps an upgrade from emptying a fleet. */
             resources_known?: boolean;
@@ -11619,6 +12305,10 @@ export interface components {
             jobs?: components["schemas"]["EliRepairCaseJob"][];
         };
         EliRepairDetails: {
+            /** @description What the published fix changed, retained separately from its check outcome. */
+            summary?: string;
+            /** @description Paths changed by the published fix, at most eight. Absent on older repairs. */
+            changed_files?: string[];
             model?: string;
             stage?: string;
             failure_code?: string;
@@ -11669,11 +12359,11 @@ export interface components {
         /** @description One thing readiness looks at and what it found. A check readiness never reached because an earlier one stopped it is unchecked, which is not the same as passed. */
         EliReadinessCheck: {
             /** @enum {string} */
-            code: "identity" | "provider" | "installation" | "access" | "policy" | "budget" | "pull" | "checks" | "permissions";
+            code: "identity" | "provider" | "installation" | "access" | "policy" | "pull" | "checks" | "permissions";
             /** @enum {string} */
             status: "ok" | "blocked" | "unchecked";
             message: string;
-            /** @description On a blocked check, the code of the blocker that stopped it, as it appears in `blockers`. The check says where readiness stopped and the blocker says why, and they are not the same: GitHub not answering (`github`) or the allowance not being readable (`budget_unavailable`) is reported on whichever check it was making. When the target has changed, `blockers` holds that change alone, and a check blocked before it was found still names what stopped it. Absent on a check that passed or was not reached, and from a controller older than this field. */
+            /** @description On a blocked check, the code of the blocker that stopped it, as it appears in `blockers`. The check says where readiness stopped and the blocker says why, and they are not the same: GitHub not answering (`github`) is reported on whichever check it was making. When the target has changed, `blockers` holds that change alone, and a check blocked before it was found still names what stopped it. Absent on a check that passed or was not reached, and from a controller older than this field. */
             blocker?: string;
         };
         /** @description One step of a failed job, as GitHub reported it ended. */
@@ -11717,12 +12407,6 @@ export interface components {
             provider: string;
             model: string;
             allow_workflows: boolean;
-            remaining: number;
-            /**
-             * Format: date-time
-             * @description When the allowance next changes in the person's favour: the instant the oldest attempt in whichever of the repository's and the person's windows has least room leaves it. When both are full it is the later of the two, because a place needs both. Absent when nothing has been spent or the allowance could not be read.
-             */
-            reset_at?: string;
             /**
              * @description How the repository's policy lets Eli help, so a page can say whether the repository would have started a repair itself. Present once readiness has reached the policy check, and not before.
              * @enum {string}
@@ -11735,7 +12419,7 @@ export interface components {
                 code: string;
                 message: string;
             }[];
-            /** @description Every check readiness makes, always the same nine in the order they are made, so a page can show what passed as well as what did not. */
+            /** @description Every check readiness makes, always the same eight in the order they are made, so a page can show what passed as well as what did not. */
             checks: components["schemas"]["EliReadinessCheck"][];
         };
         EliOpportunity: {
@@ -11785,7 +12469,97 @@ export interface components {
             /** @default false */
             ask_first: boolean;
             allow_workflows: boolean;
-            daily_limit: number;
+        };
+        EliRepairWatch: {
+            id: string;
+            installation_id: string;
+            repo: string;
+            pull_number: number;
+            owner_id: string;
+            policy_provider_id?: string;
+            /** Format: date-time */
+            policy_updated_at?: string;
+            /** @description Failed checks may lead to a repair. */
+            checks: boolean;
+            /** @description Merge conflicts may be resolved and published. */
+            conflicts: boolean;
+            enabled: boolean;
+            paused_reason?: string;
+            head_sha?: string;
+            base_ref?: string;
+            base_sha?: string;
+            /** Format: date-time */
+            last_observed_at?: string;
+            /** Format: date-time */
+            next_check_at?: string;
+            stop_reason?: string;
+            /** @enum {string} */
+            check_state?: "passed" | "failed" | "waiting" | "unknown";
+            chain_attempts?: number;
+            last_failure_signature?: string;
+            chain_stopped_reason?: string;
+            /** @description Bounded JSON evidence of the checks last observed. */
+            check_evidence?: string;
+            /** @description Bounded JSON evidence of mergeability, head, base and merge base last observed. */
+            conflict_evidence?: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        EliRepairWatchList: {
+            items: components["schemas"]["EliRepairWatch"][];
+            total: number;
+        };
+        EliRepairWatchAdmission: {
+            repo: string;
+            pull_number: number;
+            installation_id: string;
+            capabilities: ("checks" | "conflicts")[];
+        };
+        EliRepairWatchRepository: {
+            id: string;
+            installation_id: string;
+            repo: string;
+            owner_id: string;
+            checks: boolean;
+            conflicts: boolean;
+            enabled: boolean;
+            /** Format: date-time */
+            last_discovered_at?: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        EliRepairWatchRepositoryList: {
+            items: components["schemas"]["EliRepairWatchRepository"][];
+        };
+        EliRepairWatchRepositoryAdmission: {
+            repo: string;
+            installation_id: string;
+            capabilities: ("checks" | "conflicts")[];
+        };
+        EliWatchExclusion: {
+            pull_number: number;
+            title?: string;
+            reason: string;
+        };
+        EliRepositoryWatchReport: {
+            admitted: components["schemas"]["EliRepairWatch"][];
+            excluded: components["schemas"]["EliWatchExclusion"][];
+            /** @description Pull requests already watched and left as they were. */
+            existing: number;
+            /** @description Discovery stopped at the page cap, so more open pull requests may exist. */
+            capped: boolean;
+        };
+        EliRepairWatchRepositoryAdmissionResponse: {
+            decision: components["schemas"]["EliRepairWatchRepository"];
+            report: components["schemas"]["EliRepositoryWatchReport"];
+        };
+        EliWatchChangeRequest: {
+            /** @description Why the watch was paused or stopped, shown to whoever reads it later. */
+            reason?: string;
         };
         EliRepairRequest: {
             repo: string;
@@ -11854,14 +12628,6 @@ export interface components {
             /** @description Present only when automatic repairs here cannot run: the provider is missing, disabled or a person's. One sentence that says what to do in setup. */
             problem?: string;
             allow_workflows: boolean;
-            daily_limit: number;
-            /** @description Attempts on this repository in the last 24 hours, by anyone and by any trigger, cleared ones included. The same figure the daily limit is held against. */
-            used: number;
-            /**
-             * Format: date-time
-             * @description When a full allowance has a place again: the oldest of those attempts leaves the 24-hour window, or, when the limit was lowered below what is spent, the one whose leaving brings the count under it. Present when `used` is above zero.
-             */
-            next_free_at?: string;
             /** @description Automatic repairs queued, working or waiting on checks now. */
             running: number;
             last?: components["schemas"]["EliAutomaticLast"];
@@ -12234,8 +13000,23 @@ export interface components {
             };
             assistant?: components["schemas"]["AssistantStyle"];
             bands?: components["schemas"]["BandPreferences"];
+            panels?: components["schemas"]["PanelPreferences"];
         };
-        /** @description How this person's page bands stand: the cut a page takes where it is not the page's default, the bands that are switched off, and whether the dog is drawn and at what size. Every field is optional, because absent is a choice never made. The UI ignores a page or cut it does not know, so a document written by a newer build still opens every band it can. */
+        /** @description How this person arranged each page's panels, by page. Only the Overview has panels to arrange in this build; a page this build cannot arrange, or a panel the page does not have, is refused with the field. */
+        PanelPreferences: {
+            [key: string]: components["schemas"]["PanelLayout"];
+        };
+        /** @description One page's arrangement: the panels in the order drawn, and the ones not drawn. Both are optional, because absent is a choice never made; a panel the order leaves out is drawn after the rest in its default place. */
+        PanelLayout: {
+            order?: components["schemas"]["OverviewPanelId"][];
+            hidden?: components["schemas"]["OverviewPanelId"][];
+        };
+        /**
+         * @description A panel of the Overview's body, by the id its registry gives it.
+         * @enum {string}
+         */
+        OverviewPanelId: "attention" | "pools" | "failures" | "jobs" | "events" | "history" | "diagnostics";
+        /** @description How this person's page bands stand: the cut a page takes where it is not the page's default, the bands that are switched off, and whether a band's picture (the Overview's punch card, the slot map on Hosts and Runners) is drawn. Every field is optional, because absent is a choice never made. The UI ignores a page or cut it does not know, so a document written by a newer build still opens every band it can. */
         BandPreferences: {
             /** @description Pages whose band is switched off. */
             hidden?: components["schemas"]["BandPage"][];
@@ -12243,16 +13024,11 @@ export interface components {
             sizes?: {
                 [key: string]: components["schemas"]["BandCut"];
             };
-            /** @description Whether the dog is drawn on a page that has not chosen otherwise. On when absent. */
-            logo?: boolean;
-            logo_size?: components["schemas"]["BandLogoSize"];
-            /** @description Pages whose dog is shown or hidden against `logo`. */
-            logo_pages?: {
+            /** @description Whether a band's picture is drawn beside its sentence on a page that has not chosen otherwise. On when absent. */
+            picture?: boolean;
+            /** @description Pages whose picture is shown or hidden against `picture`. */
+            picture_pages?: {
                 [key: string]: boolean;
-            };
-            /** @description Pages whose dog size differs from `logo_size`. */
-            logo_sizes?: {
-                [key: string]: components["schemas"]["BandLogoSize"];
             };
         };
         /**
@@ -12265,11 +13041,6 @@ export interface components {
          * @enum {string}
          */
         BandCut: "slim" | "compact" | "standard" | "expanded";
-        /**
-         * @description The dog's size in a band. `auto` follows the band's cut; the rest pin it.
-         * @enum {string}
-         */
-        BandLogoSize: "auto" | "small" | "medium" | "large";
         ProblemDismissal: {
             /** @description The UI's identity for one problem, or `type:<code>` for every problem of one kind. Opaque to the controller. */
             key: string;
@@ -12695,9 +13466,62 @@ export interface components {
             /** @description The name of the host being updated now */
             current: string;
         };
+        /** @description Exactly one of result and code is set. A result whose conflicts are non-empty is a conflicted tree and is not publishable; an unsupported entry names a conflict this worker refused to hand to a model. */
+        AgentMergeAnswer: {
+            result?: components["schemas"]["AgentMergeResult"];
+            /** @description Why the merge did not happen, as a sentence for the operator. */
+            error?: string;
+            /**
+             * @description The stable outcome the controller can switch on.
+             * @enum {string}
+             */
+            code?: "invalid_request" | "merge_base_mismatch" | "unsafe_repository" | "merge_failed" | "too_large";
+        };
+        AgentMergeResult: {
+            /** @description The merge tree. It may contain conflict markers while conflicts is non-empty. */
+            tree?: string;
+            conflicts?: components["schemas"]["AgentMergeConflict"][];
+            unsupported?: components["schemas"]["AgentMergeUnsupportedConflict"][];
+            /** @description The conflict budget stopped the walk before every path was read. */
+            truncated?: boolean;
+            /** @description The files the merged tree has that the pull request head does not. The controller uses these to build the two-parent commit on GitHub, where the worker's tree object does not exist. */
+            changes?: components["schemas"]["AgentMergeChange"][];
+        };
+        AgentMergeChange: {
+            path: string;
+            /** @description The Git mode of the merged entry, such as 100644 or 100755. */
+            mode?: string;
+            /**
+             * Format: byte
+             * @description The file's bytes, base64 in JSON, for a blob.
+             */
+            content?: string;
+            /** @description The commit id for a submodule entry. */
+            sha?: string;
+            /** @description The merged tree has no entry at this path. */
+            deleted?: boolean;
+        };
+        AgentMergeConflict: {
+            path: string;
+            /**
+             * @description The regular file mode preserved by the resolution.
+             * @enum {string}
+             */
+            mode?: "100644" | "100755";
+            ancestor: string;
+            base: string;
+            head: string;
+        };
+        AgentMergeUnsupportedConflict: {
+            path: string;
+            reason: string;
+        };
         AgentJoinRequest: {
             protocol_version: number;
-            /** Format: password */
+            /**
+             * Format: password
+             * @description The single-use token the host was given. The word `claim` is not a credential: it is sent by an agent shipped inside a machine its provider cannot push anything into, and asks the controller to identify the machine named in `name` by the address its provider reports for it, answering only a request that comes from that address. Every refused claim is the same 422 whatever the reason, so the route cannot be used to find out which machines exist.
+             */
             join_token: string;
             /** @description What the host asks to be called. Refused with 422, before the join token is redeemed, when it is empty, over 128 characters or holds a control character or a backtick. A host re-joining under the name its row already carries is exempt, so one enrolled before the rule keeps working. */
             name: string;
@@ -12722,6 +13546,8 @@ export interface components {
             heartbeat_interval?: components["schemas"]["Duration"];
         };
         AgentHeartbeatRequest: {
+            /** @description Request current pool image protection before a housekeeping pass. */
+            request_image_protection?: boolean;
             doctor?: components["schemas"]["HostDoctor"];
             usage?: components["schemas"]["HostUsage"];
             protocol_version?: number;
@@ -12760,6 +13586,8 @@ export interface components {
             finished_at: string;
         };
         AgentHeartbeatResponse: {
+            /** @description Complete pool image protection for a requested housekeeping pass. Absence prevents the pass. */
+            image_protection?: string[];
             /** @description Preserve workloads and quotas while controller authority is paused. */
             mutations_paused?: boolean;
             ok?: boolean;
@@ -12956,7 +13784,7 @@ export interface components {
          * @description `update_agent` is queued only for a host whose agent advertises the `self-update` feature; an older agent would report it failed as an unknown kind. `stop_idle_runner` requires `idle-worker-guard` and refuses to stop a workload unless the host confirms Runner.Worker is absent. Failed or unconfirmed idle stops retain their live runner row and capacity booking until an actual exit.
          * @enum {string}
          */
-        AgentTaskKind: "create_runner" | "stop_runner" | "stop_idle_runner" | "remove_runner" | "stream_logs" | "cancel_logs" | "prewarm_image" | "fill_tool_cache" | "update_agent";
+        AgentTaskKind: "create_runner" | "stop_runner" | "stop_idle_runner" | "remove_runner" | "stream_logs" | "cancel_logs" | "prewarm_image" | "fill_tool_cache" | "check_host" | "update_agent" | "image_housekeeping";
         /** @description One unit of work for an agent. Tasks are idempotent; the controller may redeliver one after a restart. */
         AgentTask: {
             id: string;
@@ -13047,6 +13875,8 @@ export interface components {
             Timestamps?: boolean;
         };
         AgentTaskResult: {
+            /** @description Images removed by an image_housekeeping task. */
+            images_removed?: number;
             task_id: string;
             kind?: components["schemas"]["AgentTaskKind"];
             runner_id?: string;
@@ -14198,8 +15028,8 @@ export interface components {
         AnalysisSince: string;
         /** @description End of the period, not included. Defaults to now. A later instant is read as now: the rest has not happened, and a job still waiting would be counted as waiting through it. The finding's `until` is the instant read. */
         AnalysisUntil: string;
-        /** @description Only repairs in this group of states. `attention` is every state that is neither running nor passed, `active` is queued, working and checking, and `passed` is succeeded. Anything else is a 422. */
-        EliRepairGroup: "attention" | "active" | "passed";
+        /** @description Only repairs in this group of states. `attention` is every state that is neither running nor passed, `active` is queued, working and checking, and `passed` is succeeded. `needs_action` lists failed, blocked, interrupted and unverified attempts only when no newer attempt exists for that PR, including a newer attempt cleared from history. Every five minutes the controller asks GitHub about them, and one whose PR closed or merged, moved to a newer commit, or now passes its checks becomes `superseded` and leaves the group; between those reads it does not claim that GitHub's current PR head still fails. Anything else is a 422. */
+        EliRepairGroup: "attention" | "active" | "passed" | "needs_action";
         /** @description Only repairs whose repository contains this text, ignoring case. The 200 characters are counted as sent, spaces included; spaces at either end are then dropped. */
         EliRepairRepo: string;
         /** @description How the repair began. `automatic` is one Eli started on its own; `requested` is one a person asked for, however they asked. Anything else is a 422. */
@@ -14668,7 +15498,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description GitHub's Actions signing keys could not be fetched, so the token was not checked; the controller needs outbound https to token.actions.githubusercontent.com */
+            /** @description GitHub's Actions signing keys could not be fetched, so the token was not checked (the controller needs outbound https to token.actions.githubusercontent.com), or the controller is already receiving as many snapshots as it takes at once; Retry-After says when to run the workflow again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -16644,6 +17474,8 @@ export interface operations {
                     /** @example acme */
                     target: string;
                     target_type: components["schemas"]["TargetType"];
+                    /** @description Send `user` when an `org` target is a personal account. GitHub creates that App under the person's own settings, and it asks for `administration: write` in place of the organisation's runner permission, because a person has no organisation permissions to grant. Absent means an organisation. */
+                    account_type?: components["schemas"]["AccountType"];
                     /** @example https://api.github.com */
                     api_base_url?: string;
                     /**
@@ -16787,6 +17619,8 @@ export interface operations {
                         /** @description The organisation or repository the App was created for. */
                         target?: string;
                         target_type?: components["schemas"]["TargetType"];
+                        /** @description Echoed when the App was created for a personal account. */
+                        account_type?: components["schemas"]["AccountType"];
                     };
                 };
             };
@@ -16970,6 +17804,30 @@ export interface operations {
                     };
                 };
             };
+        };
+    };
+    getPoolPerformance: {
+        parameters: {
+            query?: {
+                /** @description The pool the answer is about. Left out for a pool not yet made. */
+                pool_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The recommendation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PoolPerformance"];
+                };
+            };
+            404: components["responses"]["NotFound"];
         };
     };
     exportPools: {
@@ -17821,6 +18679,10 @@ export interface operations {
                 since?: string;
                 /** @description Only jobs queued before this instant. The end is not included, so a window cut at one instant -- the last 30 days and the 30 before them -- counts every job once. */
                 until?: string;
+                /** @description Only jobs that finished at or after this instant. The start is included. A job still waiting or running has not finished and is left out. Reads when a job finished where `since` reads when it was queued, and the two windows compose. */
+                completed_since?: string;
+                /** @description Only jobs that finished before this instant. The end is not included, so two windows cut at one instant count every job once. */
+                completed_until?: string;
                 /** @description Only jobs stamped with one of these controller versions, as `controller_version` shows it. `unknown` matches the jobs that were never stamped: recorded before the field existed, or never claimed by a pool here. */
                 controller_version?: string[];
                 /** @description Only jobs that ran on one of these hosts, as stamped when a runner took the job. */
@@ -17841,7 +18703,7 @@ export interface operations {
                 managed?: boolean;
                 /** @description Only jobs that went wrong, on either side: a conclusion GitHub counts as a failure (failure, timed_out, startup_failure), or a runner of this fleet that stopped under the job -- including one GitHub still believes is running. */
                 failed?: boolean;
-                /** @description Only the failures that still want a person: failed, queued within the last week, acknowledged by nobody, and not replaced by a later attempt or run of the same job and workflow on the same known branch. Cancelled, skipped and neutral outcomes do not settle an earlier failure. Background GitHub checks also remove failures whose PR closed, whose head was superseded, or whose checks passed. Failed GitHub reads do not establish a resolution. This is the question behind the Jobs page's "Needs attention" view and the Overview's failures panel, asked as one parameter so a link into it cannot compose half of it. Acknowledging a job removes it from this list without changing the failure; a re-run that passes is what settles the failure itself. */
+                /** @description Only the failures that still want a person: failed, queued within the last week, acknowledged by nobody, and not replaced by a later attempt or run of the same job and workflow on the same known branch. Cancelled, skipped and neutral outcomes do not settle an earlier failure. A failure also leaves once a run of another commit has started on its branch, whatever that run concluded, because it no longer describes the branch; and an attempt of a Dependabot update leaves once the same update has run again. Background GitHub checks also remove failures whose PR closed, whose head was superseded, or whose checks passed, including a code scanning run on a pull request's ref. Failed GitHub reads do not establish a resolution. This is the question behind the Jobs page's "Needs attention" view and the Overview's failures panel, asked as one parameter so a link into it cannot compose half of it. Acknowledging a job removes it from this list without changing the failure; a re-run that passes is what settles the failure itself. */
                 attention?: boolean;
                 /** @description Only the jobs of runs a pull request started, plus those whose trigger the controller has not read yet. Eli repairs a pull request's branch and nothing else, so the failure of a push, merge or scheduled run is left out. The Overview's failures panel sends it with `attention` so that every row it lists is one Eli can be offered. */
                 eli_repairable?: boolean;
@@ -17887,6 +18749,10 @@ export interface operations {
                 since?: string;
                 /** @description End of the window */
                 until?: string;
+                /** @description Narrow the jobs counted to those that finished at or after this instant, inside the window `since` and `until` already cut by queue time. The start is included. */
+                completed_since?: string;
+                /** @description Narrow the jobs counted to those that finished before this instant. The end is not included. */
+                completed_until?: string;
                 /** @description What to group by, at most two, each named once. `controller_version` groups releases in the order they were first seen, `day` is the UTC day the job was queued, `host` and `pool` are IDs, `size` is the size of the runner the job ran on as an operator would say it (`3 CPU / 8 GB`, or `unknown` for a job nothing recorded one for), and the values are what the listing's `controller_version`, `host_id`, `pool_id`, `job_name` and `size` filters take back. Leave out for one group covering the window. */
                 group_by?: ("controller_version" | "day" | "host" | "pool" | "job_name" | "size")[];
                 repo?: string[];
@@ -18230,6 +19096,10 @@ export interface operations {
                 q?: string;
                 since?: string;
                 until?: string;
+                /** @description Only jobs that finished at or after this instant. The start is included. A job still waiting or running has not finished and is left out. Reads when a job finished where `since` reads when it was queued, and the two windows compose. */
+                completed_since?: string;
+                /** @description Only jobs that finished before this instant. The end is not included, so two windows cut at one instant count every job once. */
+                completed_until?: string;
                 /** @description Runs with a job that is still queued and that no enabled pool claims. */
                 unmatched?: boolean;
                 /** @description Runs Zoomies has a hand in */
@@ -18410,6 +19280,46 @@ export interface operations {
                     "application/json": {
                         items?: components["schemas"]["HostSample"][];
                     };
+                };
+            };
+        };
+    };
+    getControllerMachine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControllerMachine"];
+                };
+            };
+        };
+    };
+    getControllerLoad: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControllerLoad"];
                 };
             };
         };
@@ -18595,6 +19505,32 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             429: components["responses"]["RateLimited"];
+        };
+    };
+    requestHostImageHousekeeping: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The resource ID, e.g. `pool_k3f9qz2m`. */
+                id: components["parameters"]["PathID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Host"];
+                };
+            };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     requestHostUpdate: {
@@ -20868,6 +21804,235 @@ export interface operations {
             422: components["responses"]["Unprocessable"];
         };
     };
+    listEliWatchRepositories: {
+        parameters: {
+            query?: {
+                /** @description Exact repository name to show. */
+                repo?: string;
+                state?: "enabled" | "paused";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatchRepositoryList"];
+                };
+            };
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    admitEliWatchRepository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EliRepairWatchRepositoryAdmission"];
+            };
+        };
+        responses: {
+            /** @description Admitted */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatchRepositoryAdmissionResponse"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    pauseEliWatchRepository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paused */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatchRepository"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    resumeEliWatchRepository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resumed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatchRepositoryAdmissionResponse"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    listEliWatches: {
+        parameters: {
+            query?: {
+                /** @description Exact repository name to show. */
+                repo?: string;
+                state?: "enabled" | "paused" | "stopped";
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatchList"];
+                };
+            };
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    admitEliWatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EliRepairWatchAdmission"];
+            };
+        };
+        responses: {
+            /** @description Admitted */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatch"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    pauseEliWatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EliWatchChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Paused */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatch"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    resumeEliWatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resumed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatch"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            422: components["responses"]["Unprocessable"];
+        };
+    };
+    stopEliWatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EliWatchChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Stopped */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EliRepairWatch"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
     listEliOpportunities: {
         parameters: {
             query?: never;
@@ -20921,7 +22086,7 @@ export interface operations {
     listEliRepairs: {
         parameters: {
             query?: {
-                /** @description Only repairs in this group of states. `attention` is every state that is neither running nor passed, `active` is queued, working and checking, and `passed` is succeeded. Anything else is a 422. */
+                /** @description Only repairs in this group of states. `attention` is every state that is neither running nor passed, `active` is queued, working and checking, and `passed` is succeeded. `needs_action` lists failed, blocked, interrupted and unverified attempts only when no newer attempt exists for that PR, including a newer attempt cleared from history. Every five minutes the controller asks GitHub about them, and one whose PR closed or merged, moved to a newer commit, or now passes its checks becomes `superseded` and leaves the group; between those reads it does not claim that GitHub's current PR head still fails. Anything else is a 422. */
                 group?: components["parameters"]["EliRepairGroup"];
                 /** @description Only repairs whose repository contains this text, ignoring case. The 200 characters are counted as sent, spaces included; spaces at either end are then dropped. */
                 repo?: components["parameters"]["EliRepairRepo"];
@@ -21001,7 +22166,7 @@ export interface operations {
     selectEliRepairs: {
         parameters: {
             query?: {
-                /** @description Only repairs in this group of states. `attention` is every state that is neither running nor passed, `active` is queued, working and checking, and `passed` is succeeded. Anything else is a 422. */
+                /** @description Only repairs in this group of states. `attention` is every state that is neither running nor passed, `active` is queued, working and checking, and `passed` is succeeded. `needs_action` lists failed, blocked, interrupted and unverified attempts only when no newer attempt exists for that PR, including a newer attempt cleared from history. Every five minutes the controller asks GitHub about them, and one whose PR closed or merged, moved to a newer commit, or now passes its checks becomes `superseded` and leaves the group; between those reads it does not claim that GitHub's current PR head still fails. Anything else is a 422. */
                 group?: components["parameters"]["EliRepairGroup"];
                 /** @description Only repairs whose repository contains this text, ignoring case. The 200 characters are counted as sent, spaces included; spaces at either end are then dropped. */
                 repo?: components["parameters"]["EliRepairRepo"];
@@ -22086,6 +23251,26 @@ export interface operations {
             };
         };
     };
+    getStorage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageReport"];
+                };
+            };
+        };
+    };
     listBackups: {
         parameters: {
             query?: never;
@@ -22856,6 +24041,7 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     downloadBackupEncrypted: {
@@ -22886,6 +24072,7 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             422: components["responses"]["Unprocessable"];
         };
     };
@@ -22943,6 +24130,42 @@ export interface operations {
                     "application/json": components["schemas"]["SupportBundle"];
                 };
             };
+        };
+    };
+    getCpuProfile: {
+        parameters: {
+            query?: {
+                /** @description How long to sample, in seconds. */
+                seconds?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The profile */
+            200: {
+                headers: {
+                    "Content-Disposition"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description `seconds` is not a whole number from 1 to 30. The message says what to change. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
         };
     };
     getSettings: {
@@ -23377,6 +24600,101 @@ export interface operations {
                 };
                 content?: never;
             };
+        };
+    };
+    agentPullMergeRepository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The attempt named by the merge_conflict task. */
+                merge_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The packed repository and its three pinned commit ids. */
+            200: {
+                headers: {
+                    /** @description The merge base the controller wrote. */
+                    "X-Zoomies-Merge-Ancestor"?: string;
+                    /** @description The target tip the controller wrote. */
+                    "X-Zoomies-Merge-Base"?: string;
+                    /** @description The pull request head the controller wrote. */
+                    "X-Zoomies-Merge-Head"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/gzip": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description The attempt was answered, expired, or was never this controller's. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The attempt already has its one answer, so its repository is gone. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    agentReportMergeAnswer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The attempt named by the merge_conflict task. */
+                merge_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentMergeAnswer"];
+            };
+        };
+        responses: {
+            /** @description Recorded. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The body carried neither a result nor a code, or both. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description The attempt expired, or was never this controller's. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The attempt already has its one answer; a lost reply must not replace it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            429: components["responses"]["RateLimited"];
         };
     };
     captureComparison: {

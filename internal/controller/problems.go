@@ -141,6 +141,8 @@ var problemAudience = map[string]Audience{
 	"backup.remote_unreadable":                AudiencePlatform,
 	"backup.restore_failed":                   AudiencePlatform,
 	"backup.restore_staged":                   AudiencePlatform,
+	"backup.unreadable":                       AudiencePlatform,
+	"maintenance.compact_skipped":             AudiencePlatform,
 	"capacity_demand.delivery_failed":         AudiencePlatform,
 	"controller.development_update_available": AudiencePlatform,
 	"controller.lease_lost":                   AudiencePlatform,
@@ -182,9 +184,13 @@ var problemAudience = map[string]Audience{
 	"host.overprovisioned":              AudienceFleet,
 	"host.resources_unknown":            AudienceFleet,
 	"host.shared_folder_unmounted":      AudienceFleet,
+	"host.registry_mirror_degraded":     AudienceFleet,
+	"host.disk_reserve":                 AudienceFleet,
+	"pool.registry_mirror_unused":       AudienceFleet,
 	"host.runtime_recovering":           AudienceFleet,
 	"host.scratch_unmeasured":           AudienceFleet,
 	"host.throttled":                    AudienceFleet,
+	"host.low_disk":                     AudienceFleet,
 	"host.unhealthy":                    AudienceFleet,
 	"host.os_health":                    AudienceFleet,
 	"host.health_stale":                 AudienceFleet,
@@ -257,6 +263,7 @@ var problemAudience = map[string]Audience{
 	"host.work_concentrated":                        AudienceFleet,
 	"pool.tmpfs_unsupported":                        AudienceFleet,
 	"pool.daemon_share_unsupported":                 AudienceFleet,
+	"pool.pair_size_unsupported":                    AudienceFleet,
 	"provider.bootstrap_failed":                     AudienceFleet,
 	"provider.contract_unsupported":                 AudienceFleet,
 	"provider.credentials_refused":                  AudienceFleet,
@@ -283,6 +290,7 @@ var problemAudience = map[string]Audience{
 	"proxmox.privilege_missing":                     AudienceFleet,
 	"proxmox.storage_inactive":                      AudienceFleet,
 	"proxmox.storage_missing":                       AudienceFleet,
+	"proxmox.setting_invalid":                       AudienceFleet,
 	"proxmox.storage_no_images":                     AudienceFleet,
 	"proxmox.template_missing":                      AudienceFleet,
 	"proxmox.template_no_agent":                     AudienceFleet,
@@ -297,6 +305,7 @@ var problemAudience = map[string]Audience{
 	"runners.failed":                                AudienceFleet,
 	"runners.not_progressing":                       AudienceFleet,
 	"webhook.never_received":                        AudienceFleet,
+	"webhook.failed":                                AudienceFleet,
 	"webhook.rejected":                              AudienceFleet,
 }
 
@@ -447,6 +456,9 @@ func (c *Controller) Problems(ctx context.Context) ([]Problem, error) {
 	})
 
 	gather("hosts", c.hostProblems)
+	gather("registry mirrors", c.registryMirrorProblems)
+	gather("host disk admission", c.hostDiskProblems)
+	gather("disk reserves", c.diskReserveProblems)
 	gather("installations", c.installationProblems)
 	gather("the encryption key", c.keyProblems)
 	gather("host and machine versions", c.hostSkewProblems)
@@ -481,6 +493,7 @@ func (c *Controller) Problems(ctx context.Context) ([]Problem, error) {
 	out = append(out, c.loopProblems()...)
 	out = append(out, c.updateProblems()...)
 	out = append(out, c.backupProblems(ctx)...)
+	out = append(out, c.compactionProblems()...)
 	gather("AI Context", c.aiContextProblems)
 	gather("Kennel Club", c.kennelProblems)
 	gather("polling", c.pollerProblems)
@@ -1520,9 +1533,23 @@ func (c *Controller) keyProblems(ctx context.Context, out *[]Problem) error {
 }
 
 func (c *Controller) webhookProblems(ctx context.Context, out *[]Problem) error {
-	rejected, err := c.st.CountFailedDeliveries(ctx, c.Now().Add(-problemWindow))
+	rejected, err := c.st.CountDeliveriesWithStatus(ctx, "rejected", c.Now().Add(-problemWindow))
+	if err != nil {
+		return fmt.Errorf("counting rejected webhook deliveries: %w", err)
+	}
+	failed, err := c.st.CountDeliveriesWithStatus(ctx, "error", c.Now().Add(-problemWindow))
 	if err != nil {
 		return fmt.Errorf("counting failed webhook deliveries: %w", err)
+	}
+	if failed > 0 {
+		*out = append(*out, Problem{
+			Code:     "webhook.failed",
+			Severity: config.SeverityWarning,
+			Setting:  "github.webhook_path",
+			Title:    fmt.Sprintf("%s failed in the last hour", pluralDeliveries(failed)),
+			Detail:   "a failed delivery reached the controller and was cut off or could not be applied, so the job it announced may not have been seen. The usual cause is GitHub's ten-second limit: the request was gone before the controller answered, which the delivery's error shows as \"context canceled\" or a body cut short. That points at how quickly the controller answers, or at the proxy or tunnel in front of it, and not at the webhook secret.",
+			Fix:      "check the controller's load and the proxy or tunnel between GitHub and it, read the error on the failed deliveries in the delivery log, then use GitHub's Redeliver button for the ones that matter.",
+		})
 	}
 	if rejected > 0 {
 		// No Since: the only time to hand over is the edge of the window, which
@@ -2123,7 +2150,9 @@ func dindPoolPlacesOn(h *store.Host, pools []*store.Pool) (name string, typed bo
 		if !scheduler.HostSelects(h, p) || !scheduler.HostOffers(h, p) || !scheduler.HostIsPlatform(h, p) {
 			continue
 		}
-		if !p.Automatic() {
+		// A typed figure the pool made the pair's (pair_size) is split like a
+		// slot: only one given to each container is charged twice.
+		if p.TypedCPUPerContainer() || p.TypedMemoryPerContainer() {
 			return p.Name, true
 		}
 		if name == "" {

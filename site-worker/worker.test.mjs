@@ -12,6 +12,8 @@ import worker, {
   CSP_HEADER,
   discoveryLinks,
   markdownPath,
+  REDIRECTS,
+  redirectFor,
   securityHeaders,
   tokenEstimate,
   wantsMarkdown,
@@ -457,6 +459,47 @@ test("a page whose origin sends no Vary still varies on Accept in both variants"
   }
 });
 
+// A cache that holds the page revalidates it with a conditional request, and the
+// assets pipeline answers 304. A 304 carries the headers the 200 would have, and a
+// cache updates what it stored from them, so one that leaves out Vary: Accept tells
+// the cache the page no longer varies on it, and the Markdown copy can then be
+// handed to a browser that asked for HTML. The worker only added it to an answer
+// that was "ok", which a 304 is not.
+test("a page answered 304 still varies on Accept and wears the discovery links", async () => {
+  const origin = new Map([
+    [
+      "/quickstart/",
+      {
+        status: 304,
+        body: null,
+        headers: { etag: '"abc"', vary: "Accept-Encoding", "cache-control": "max-age=60" },
+      },
+    ],
+  ]);
+
+  const response = await handle("https://zoomies.sh/quickstart/", origin, {
+    headers: { accept: "text/html", "if-none-match": '"abc"' },
+  });
+
+  assert.equal(response.status, 304);
+  assert.deepEqual(varyTokens(response), ["accept", "accept-encoding"]);
+  assert.equal(response.headers.get("link"), discoveryLinks());
+  assert.equal(response.headers.get("etag"), '"abc"', "what the origin said is kept");
+});
+
+// The same goes for a revalidation of a file that is not a page: nothing is added.
+test("a file that is not a page answered 304 is left as it was", async () => {
+  const origin = new Map([
+    ["/install.sh", { status: 304, body: null, headers: { etag: '"x"' } }],
+  ]);
+  const response = await handle("https://zoomies.sh/install.sh", origin, {
+    headers: { "if-none-match": '"x"' },
+  });
+  assert.equal(response.status, 304);
+  assert.equal(response.headers.get("vary"), null);
+  assert.equal(response.headers.get("link"), null);
+});
+
 test("a file that is not a page does not vary on Accept", async () => {
   const response = await handle(
     "https://zoomies.sh/install.sh",
@@ -573,4 +616,29 @@ test("a header the origin set deliberately is not overwritten", async () => {
 
   assert.equal(response.headers.get("x-frame-options"), "SAMEORIGIN");
   assert.equal(response.headers.get(CSP_HEADER), CONTENT_SECURITY_POLICY);
+});
+
+test("a page that moved answers with a permanent redirect to its replacement", async () => {
+  for (const path of ["/ai-context-implementation-plan/", "/ai-context-implementation-plan"]) {
+    const response = await handle(`https://zoomies.sh${path}`, new Map());
+    assert.equal(response.status, 301);
+    assert.equal(response.headers.get("location"), "https://zoomies.sh/ai-context/");
+  }
+});
+
+test("a redirect keeps the query and is never taken for a page that exists", async () => {
+  const response = await handle(
+    "https://zoomies.sh/ai-context-implementation-plan/?ref=x",
+    new Map(),
+  );
+  assert.equal(response.headers.get("location"), "https://zoomies.sh/ai-context/?ref=x");
+  assert.equal(redirectFor("/ai-context/"), null);
+  assert.equal(redirectFor("/"), null);
+});
+
+test("every redirect lands on a page address with a trailing slash", () => {
+  for (const [from, to] of REDIRECTS) {
+    assert.ok(!from.endsWith("/"), `${from} is keyed without a trailing slash`);
+    assert.ok(to.startsWith("/") && to.endsWith("/"), `${to} is an absolute page address`);
+  }
 });

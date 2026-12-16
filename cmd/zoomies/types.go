@@ -70,6 +70,9 @@ type poolItem struct {
 	// each given one slot's share of the machine they land on.
 	Resources poolResources `json:"resources"`
 	Sizing    string        `json:"sizing"`
+	// Cache is the pool's cache as it stands, which an edit to part of it has
+	// to carry forward: the API replaces the object whole.
+	Cache poolCache `json:"cache"`
 	// SizeFromProfile is a pool that takes each runner's size from the host it
 	// lands on, as that host's runner profile says; FleetStandard is the size a
 	// runner is on a host whose profile names none.
@@ -148,10 +151,14 @@ type poolResources struct {
 	MinCPUs     float64 `json:"min_cpus"`
 	MinMemoryMB int64   `json:"min_memory_mb"`
 	// DaemonSharePercent is how much of a host-sized slot a Docker-in-Docker pool
-	// gives its daemon; zero is the even split.
+	// gives its daemon; zero is the even split. With PairSize it divides a typed
+	// size between the pair too.
 	DaemonSharePercent       int `json:"daemon_share_percent"`
 	DaemonCPUSharePercent    int `json:"daemon_cpu_share_percent"`
 	DaemonMemorySharePercent int `json:"daemon_memory_share_percent"`
+	// PairSize makes the typed CPUs and memory the size of the runner and its
+	// daemon together.
+	PairSize bool `json:"pair_size"`
 }
 
 // platformItem is the machine a pool needs, or the machine a host is.
@@ -626,6 +633,7 @@ type installationItem struct {
 	InstallationID int64      `json:"installation_id"`
 	Target         string     `json:"target"`
 	TargetType     string     `json:"target_type"`
+	AccountType    string     `json:"account_type"`
 	APIBaseURL     string     `json:"api_base_url"`
 	AppSlug        string     `json:"app_slug"`
 	Enterprise     bool       `json:"enterprise"`
@@ -979,4 +987,16 @@ type updatesAttempt struct {
 	RequestedAt time.Time  `json:"requested_at"`
 	FinishedAt  *time.Time `json:"finished_at"`
 	Error       string     `json:"error"`
+}
+
+// poolCache is a pool's cache settings. Tools and Service have no part in an
+// edit that does not name them, so they are read to be written back.
+type poolCache struct {
+	Enabled    bool   `json:"enabled"`
+	Scope      string `json:"scope"`
+	SizeLimit  int64  `json:"size_limit"`
+	Source     string `json:"source"`
+	Repository string `json:"repository"`
+	Tools      bool   `json:"tools"`
+	Service    bool   `json:"service"`
 }

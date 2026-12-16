@@ -35,7 +35,7 @@ Everything under *Your fleet* below takes the same connection flags:
 | --- | --- | --- |
 | `--url` | | The controller's base URL. |
 | `--token` | | An API token. `zoomies tokens create` mints one. |
-| `--ca-file` | | A CA bundle, for a private certificate authority. |
+| `--ca-file` | | A CA bundle, for a private certificate authority. Also read from `ZOOMIES_CA_FILE`, then `ca_file` in `cli.yaml`. |
 | `--insecure` | `false` | Skip certificate verification. For a self-signed certificate you have decided to trust. |
 | `--timeout` | `30s` | |
 | `--output` | `table` | `table`, `json` or `yaml`. On commands that read something; a command that only acts has no output to shape. |
@@ -79,6 +79,40 @@ minted for you: create one in the UI under your account's API tokens, or with
 as `token:`. It is the file of whichever account ran the command, so under `sudo` it is
 `root`'s.
 
+## Interactive home
+
+Run `zoomies` with no arguments at a terminal to open the interactive home.
+Choose fleet operations, a read-only host health check, an upgrade preview,
+an upgrade or the guided installer. The fleet menu runs the ordinary CLI
+commands with the saved controller connection. The command reference searches
+every command and opens its help. Use the arrow keys or `j` and `k`, Enter to
+open, `/` to search, Escape to go back and `q` to quit.
+
+The home has a static blue-to-cyan wordmark, one tagline and a compact paw
+indicator. Its two paw icons use the same staggered rhythm as Eli's working
+indicator. Motion pauses for approval questions. Smaller terminals use a
+compact banner. Doctor and upgrade show the paw indicator beside the actual
+task name and elapsed time, without a separate animation panel or repeated
+branding.
+
+The home releases the terminal before a command starts. Its output stays
+visible until you press Enter to return home or `q` to exit. Choosing an
+upgrade or setup first asks you to continue, with cancellation as the default;
+the command's own approval questions still apply.
+
+`zoomies --doctor` and `zoomies --upgrade` are conveniences for `zoomies doctor`
+and `zoomies upgrade`, with the same flags and exit codes. Doctor and upgrade
+show live progress while work runs, including elapsed time and the latest
+observation. There is no timed splash before an upgrade. The progress clears
+before results, approval questions or the new release take over the terminal.
+
+`NO_COLOR` removes colour without disabling keyboard navigation.
+`ZOOMIES_NO_ANIMATION=1` disables motion; doctor and upgrade also accept
+`--no-animation`. CI, `TERM=dumb`, redirected output and upgrades with
+`--non-interactive` receive ordinary output. `doctor --json` never starts an
+animation and keeps redirected output as JSON. Without a usable terminal, plain `zoomies` retains its usage output and
+exit code 2, so an incomplete scripted command cannot wait at a menu.
+
 ## Running Zoomies
 
 | Command | What it does |
@@ -88,6 +122,7 @@ as `token:`. It is the file of whichever account ran the command, so under `sudo
 | `zoomies agent join [<controller-url>] [--token <join-token>] [--update-helper]` | Enrol this host: redeem the token, write the credentials, install the service. At a terminal, a missing controller URL or join token is asked for (the token with the echo off) and the token is spent by the join, never saved. On a systemd host it then asks, as a question of its own that defaults to no, whether to add the [update helper](security.md#what-the-agent-owns-on-a-host). The update helper runs `zoomies upgrade` as root for a validated request, so that the web UI can update this host (and on the controller's host, `zoomies updates apply` can too). Only the host's owner installs it, and `sudo zoomies updates helper remove` takes it away. `--yes` only replaces credentials this host already has and never answers it; `--update-helper` does, and a join with no terminal skips it and prints `sudo zoomies updates helper install`. |
 | `zoomies agent install` | Install the agent's service on a machine about to become a provider's template, joined to nothing. The unit reads `/etc/zoomies/zoomies.env`, which the controller writes into each clone, and is left disabled for the controller to enable there. It refuses a machine that has already joined, because its `agent.json` would be cloned into every machine. See [Proxmox VE](proxmox.md#preparing-the-template). |
 | `zoomies gateway --target <host:port>` | Publish a private provider API (a Proxmox cluster on your home network, say) to a controller over Tailcat. It prints the address the provider form asks for, keeps its identity in `--state-dir` so a restart keeps the same address, and forwards every connection that arrives through the tunnel to the one target. `--quiet` keeps the address out of a service's log. See [Private hosts and providers](private-hosts.md#private-providers). |
+| `zoomies git-worker` | The bounded Git merge worker that conflict repair runs in its own image, never in the controller. It reads one JSON merge request and writes one JSON answer, on standard streams or in the files `--request` and `--answer` name, which is how the agent runs it as a one-shot container with the workspace mounted. The request carries: a directory holding a sanitised bare repository, the pinned ancestor, target tip and head, and the conflict and byte limits. It runs no hooks, no filters and no external merge driver, holds no credentials, and is started by an agent on the controller's request rather than by hand. `--check` says whether the image's Git can merge, and is the image's own last build step. |
 
 `agent join` takes the host's shape as flags, `--name` (at most 128 characters,
 with no backtick or control character; it is refused before the token is spent
@@ -104,38 +139,6 @@ otherwise, see [Naming](naming.md)), `--capacity`,
 The Overview in a terminal: counts, pools, recent scaling and anything wrong.
 `--window` (`1h`) sets the period the rates cover, `--scaling` (`5`) how many
 recent decisions to print.
-
-### `zoomies tui`
-
-A live dashboard for a terminal: the Overview plus tabs for problems, pools,
-runners, hosts and jobs. It needs a terminal on input and output; when the
-output is piped, use `zoomies status` instead.
-
-```sh
-zoomies tui
-zoomies tui --window 24h
-```
-
-It reads the same routes as `status`, the web UI and the MCP server, and keeps
-itself current from `GET /events`. When a proxy will not carry the stream it
-falls back to the held `events recent` poll, and a full refresh every fifteen
-seconds repairs anything a lost frame carried. The header says which of the
-two is in use.
-
-`1` to `6`, tab and shift+tab switch tabs; `j`/`k` or the arrows move; `enter`
-acts on the selected row. Every change is confirmed first:
-
-| where | key | what it does |
-| --- | --- | --- |
-| Problems | `enter` | applies the change the controller proposes for the selected problem, the same request as `problems apply` |
-| Problems | `d` | dismisses every problem of that code for the signed-in account. A controller refuses this for an API token: dismissals are kept per account, and a token has none |
-| Runners | `enter` | drains the selected runner, accepting the same five-minute finish as `runners drain --yes` |
-| Jobs | `enter` | re-runs every failed job in the run, because GitHub has no job-level rerun |
-| Jobs | `a` | marks the failure as known, as `jobs acknowledge` does |
-
-`r` refreshes now, `?` shows the keys and `q` quits. `--window` sets the period
-the completed and failed counts cover. `--url`, `--token`, `--ca-file`,
-`--insecure` and `--timeout` work as they do for every fleet command.
 
 ### `zoomies events`
 
@@ -268,6 +271,12 @@ the rest; `0` is the even split. `--daemon-cpu-share` and `--daemon-memory-share
 it for one resource and override `--daemon-share` for it: a build is CPU in the
 daemon, so `--daemon-cpu-share 70 --daemon-memory-share 50` gives it the CPU while
 the runner keeps the memory. Naming one carries the other forward as it stands.
+`--pair-size` makes `--cpus` and `--memory-mb` the size of the runner and its daemon
+together, divided by the share and charged once: `--cpus 3 --pair-size
+--daemon-cpu-share 20` gives the runner 2.4 CPU and the daemon 0.6, where `--cpus 3`
+alone gives each 3 and is charged 6. Without it a typed figure keeps being given to
+both in full, whatever share is set. Each half has to keep a quarter of a core and
+512 MB, and a size whose thinner half would not is refused.
 
 `--min-cpus` and `--min-memory-mb` set the pool's smallest runner, per container: the
 least a runner is given on a host whose share is smaller, so the host holds fewer of
@@ -300,7 +309,7 @@ The runners that exist right now.
 | --- | --- |
 | `runners list` | Terminal runners are hidden unless you ask with `--include-removed`. Filter with `--pool`, `--host`, `--state` (repeatable) and `--q`. |
 | `runners get <runner-id>` | One runner, its current job and how it got here. |
-| `runners drain <runner-id>...` | Stop taking new work and exit. A job still running is given five minutes to finish; if it takes longer the runner is stopped and GitHub marks that job failed, so draining a busy runner needs `--yes`. |
+| `runners drain <runner-id>...` | Stop taking new work and exit. A job still running is given `scheduler.drain_grace` (five minutes by default) to finish, and no other job meanwhile that asks for one of its pool's own labels; if it takes longer the runner is stopped and GitHub marks that job failed, so draining a busy runner needs `--yes`. |
 | `runners delete <runner-id>...` | Remove and deregister from GitHub. Drains first unless `--force`, so removing a busy runner needs `--yes`. |
 | `runners logs <runner-id>` | Print the output. `--follow` keeps printing it, `--tail` (`1000`) sets how much history. |
 
@@ -312,8 +321,10 @@ The runners that exist right now.
 `--failed` and `--attention` are the three questions worth a switch of their
 own; `--attention` is the one GitHub cannot answer at all: failures from the
 last week that nobody has acknowledged, that no later attempt of the job, or
-later run of it on the same branch, has replaced, and that GitHub has not
-settled since. The controller asks GitHub about each such run in the
+later run of it on the same branch, has replaced, whose branch has not moved to
+another commit since, and that GitHub has not settled since. An attempt of a
+Dependabot update is replaced by the next attempt of that update, although each
+runs under a workflow name of its own. The controller asks GitHub about each such run in the
 background, and one whose PR is closed, whose PR has newer commits than the run
 or whose checks now pass leaves this list on its own, and stays in `--failed`.
 `jobs get <job-id>` shows one.
@@ -698,7 +709,7 @@ run it again, that is your call to make.
 | `hosts edit <host-id>` | Change a host's capacity (`--capacity`), its reserve (`--reserve-cpus`, `--reserve-memory-mb`, `--reserve-disk-mb`) or how big a runner is on it: `--standard-cpus` and `--standard-memory-mb` for the size one runner is given, `--min-cpus` and `--min-memory-mb` for the least, `--burst-max-cpus` for the most CPU one may use, lent CPU included, and `--burst-max-memory-mb` for the most memory, [lent memory](elastic-memory.md) included. `--tmpfs-work-mb`, `--tmpfs-tmp-mb` and `--tmpfs-docker-mb` set the size each of a pool's [in-memory folders](hosts-and-pools.md#keeping-the-work-folder-in-memory) is asked for on the host, `--tmpfs-max-mb` caps any one of them, and `--tmpfs-off` is the tactical fallback that keeps them all off the host (`--tmpfs-off=false` lets them back). Zero follows the fleet's own setting again, and `--clear-profile` removes the whole profile. `--tag key=value` puts a tag on the host and `--untag key` takes one off, each repeatable, and a bare `--tag gpu` is `gpu=true`; a flag is one tag and is not split on commas, so `--tag rack=b4,b5` is a rack called `b4,b5`. The tags you do not name are kept, and the ones the controller derives from the machine are never written. `--untag` takes a name and not a value, and says so when the host has no such tag of its own, or when it is one the controller works out, rather than succeeding and changing nothing. Anything you do not name is left alone, including the rest of a profile you changed one figure of. An edit that would leave a pool with nowhere to run is refused unless `--confirm`. See [runner profiles](hosts-and-pools.md#runner-profiles-how-big-a-runner-is-on-one-host). |
 | `hosts cordon <host-id>` | Stop scheduling new runners onto it. What it already has keeps running. |
 | `hosts uncordon <host-id>` | Let it accept runners again. |
-| `hosts drain <host-id> [--yes]` | Cordon it, then drain every runner on it, so it empties as its jobs finish. The order matters: draining an uncordoned host means the scheduler puts fresh runners on it while the old ones are still going. Each runner gets five minutes to finish what it is on; a longer job is stopped, which is what makes the host actually empty. A runner that is busy is only drained with `--yes`; without it that runner is refused and the host stays cordoned. |
+| `hosts drain <host-id> [--yes]` | Cordon it, then drain every runner on it, so it empties as its jobs finish. The order matters: draining an uncordoned host means the scheduler puts fresh runners on it while the old ones are still going. Each runner gets `scheduler.drain_grace` (five minutes by default) to finish what it is on; a longer job is stopped, which is what makes the host actually empty. A runner that is busy is only drained with `--yes`; without it that runner is refused and the host stays cordoned. |
 | `hosts recovery` | Inspect carried-over runner hosts: `awaiting_recovery`, `verified` or `retired`. `--output json` and `--output yaml` include retirement actor and time, and the time recovery completed for verified hosts. See [complete instance recovery](backup-and-restore.md#resolve-carried-over-runner-hosts). |
 | `hosts retire <host-id> --confirm-host-id <host-id>` | While the imported fleet is fenced, an administrator can explicitly retire an unreachable carried-over destination record by repeating its exact ID. Retains history and usage, revokes destination agent access and prevents this record resuming work. Changes destination records only: it cannot stop, erase or clean up the remote machine, and does not lift the recovery fence. |
 | `hosts delete <host-id>` | Forget it. Refused while it has live runners, unless `--force`. Carried-over records awaiting recovery cannot be deleted even with `--force`; retire an unreachable record explicitly instead. Retired records remain for history. |
@@ -793,6 +804,29 @@ it; the bundle names the runners whose logs a support case is likely to want
 and the route that fetches each, so you choose what leaves the fleet.
 
 It needs an admin token, because the document contains the settings section.
+
+### `zoomies storage`
+
+Says what is in the controller's state directory and how big each entry is,
+biggest first, with what each one is to an operator: `essential` (the
+controller cannot start without it), `kept` (somebody's own and never deleted,
+an uploaded or fetched backup or the live database a restore set aside),
+`regenerable` (the controller does not need it, and leaving it behind loses
+nothing of yours) or `unknown` (this report does not class it, so carry it).
+Under the table it adds up what a move would carry and what can be left behind,
+says so when a pre-migration copy is among the latter, since that one is the
+rollback for the last upgrade and cannot be taken again, and gives how much of
+the database file is free pages that a delete left behind, which auto-vacuum
+mode it was made in (an `incremental` database gives those pages back on the
+maintenance schedule; one that says `none` needs `maintenance.compact` set to
+`convert` first), what the last maintenance pass removed or gave back, and the
+room left on the disk.
+`--output json` prints the report as the controller sent it.
+
+It asks the controller, so it reports the directory the running controller
+uses, and it needs the permission the backups list needs, the platform role or a
+token scoped `backups:read`. See
+[what is in the state directory](backup-and-restore.md#what-is-in-the-state-directory).
 
 ### `zoomies users` and `zoomies tokens`
 
@@ -889,8 +923,8 @@ again.
 | --- | --- |
 | `fleet_status` | Queued and running jobs, outcomes, queue wait and pool utilisation over a window. `GET /stats`. |
 | `list_problems` | Everything the controller thinks is wrong, with what to do. `GET /problems`. |
-| `list_jobs` | Jobs, with the same filters as `zoomies jobs list`: `failed`, `attention`, `ours`, `theirs`, `unmatched`, `repo`, `since`, `until`, `job_name`, `hosted`, `controller_version` and `host_id`. Each job is a summary without its steps unless `include_steps` is set, and a full page carries `next` to pass back as `before`. |
-| `job_stats` | Completed jobs counted and timed over a window, grouped by up to two of `controller_version`, `day`, `host`, `pool`, `job_name` and `size`. `GET /jobs/stats`. |
+| `list_jobs` | Jobs, with the same filters as `zoomies jobs list`: `failed`, `attention`, `ours`, `theirs`, `unmatched`, `repo`, `since`, `until`, `job_name`, `hosted`, `controller_version` and `host_id`, and the rest of what `GET /jobs` takes: `pool_id`, `runner_id`, `branch`, `run_id`, `label`, `size`, `fault`, `completed_since`, `completed_until`, `cancelling`, `managed` and `eli_repairable`. The tools take every query parameter of the route they read, bar the page's own sort columns and offsets, and a test in `internal/mcp` fails when the API gains one a tool neither takes nor declines with a reason. Each job is a summary without its steps unless `include_steps` is set, and a full page carries `next` to pass back as `before`. |
+| `job_stats` | Completed jobs counted and timed over a window, grouped by up to two of `controller_version`, `day`, `host`, `pool`, `job_name` and `size`, narrowed by `repo`, `workflow`, `job_name`, `pool_id`, `host_id`, `controller_version`, `size`, `hosted` and `completed_since` and `completed_until`. `GET /jobs/stats`. |
 | `get_job` | One job, its timeline and the controller's explanation, as one document: the class of failure, how sure, the evidence, the catalog code and the next steps. The runner's last lines, and any evidence quoted from them, come in a second block announced as untrusted, the way a runner's log does. |
 | `get_runner_log` | The last lines of a runner's output, while the runner still exists. It asks the controller for just the end, holds what it returns to 256 KiB, and says so when it had to shorten it or could only read the start of a very long log. |
 | `list_runners`, `list_pools`, `list_hosts`, `host_health` | The fleet's resources as their `GET` routes return them, with a host's tags and size class, a pool's automatic settings where the controller works them out, and the memory valve: a pool's `memory_burst`, a host's `memory_pool`, and a runner's `memory_resource` and `scratch`. A host's `doctor` is its OS report with the controller's own count, `doctor.summary`, which the tool tells the assistant to read before `doctor.results`; the text in the results is written by the host and is untrusted. |
@@ -901,9 +935,11 @@ again.
 | `list_providers`, `provider_pairings`, `list_machines` | The machines this fleet rents from an infrastructure provider such as Proxmox: `GET /providers`, `GET /providers/pairings` and `GET /machines`. `list_providers` also says `providers_available`, whether this controller can rent at all (read from the public `GET /meta`), so a full pool that buys nothing can be told apart from one with no provider added. `provider_pairings` takes `pool_id` or `provider_id` and says, for each pair, whether the provider would rent for the pool and whose selector or machine shape says no. `list_machines` takes `provider_id`, `pool_id`, `state` and `limit` (50 unless told). They only read and need `providers:read` and `machines:read`, which a viewer has; nothing configures, pauses or drains a provider or a machine, and no credential is ever returned. The texts a hypervisor or a new machine reported are untrusted. |
 | `rerun_job` | Only with `--allow-actions`. `POST /jobs/{id}/rerun`; needs `operator`. |
 | `drain_runner` | Only with `--allow-actions`. `POST /runners/{id}/drain`, never with `confirm`, so a busy runner is refused rather than having its job stopped; needs `operator`. |
+| `prewarm_pool` | Only with `--allow-actions`. `POST /pools/{id}/prewarm`: queue the pool's runner image to be pulled on every healthy host that can run it, so a moving tag such as `:dev` reaches them before the next job. A tag is asked about at the registry whatever the pool's pull policy is, a digest is left alone, and running runners keep their image; it changes nothing else and is safe to repeat. Needs `operator`. |
 | `update_pool` | Only with `--allow-actions`. `PATCH /pools/{id}` for a pool's smallest runner (`min_cpus`, `min_memory_mb`), its Docker sidecar's shares (`daemon_cpu_share_percent`, `daemon_memory_share_percent`), its scale (`min_runners`, `max_runners`, `idle_timeout`, `repository_scale_up_limit`), where its folders live (`tmpfs_work`, `tmpfs_tmp`, `tmpfs_daemon`: `auto`, `memory` or `disk`) and its burst valves (`cpu_burst_mode`, `cpu_burst_max_cpus`, `memory_burst_mode`, `memory_burst_spill_mb`). Every other setting of the pool is carried forward, because the API replaces `resources`, `cpu_burst`, `memory_burst` and `tmpfs` whole. Disabling a pool, its image, labels and environment are not offered: those stay with a person. The call must carry `expect`, the value it read for each setting it changes (0 or null where it followed the fleet's), like `remedy_id` on `apply_remedy`: the tool writes absolute values, so a setting a person has changed since is refused with what it holds now rather than written over. Never with `confirm`, so a change that would leave the pool with no host that could run it is refused; needs `operator`. |
 | `apply_remedy` | Only with `--allow-actions`. `POST /problems/apply`: make the change a problem proposes, as `list_problems` shows it in the problem's `remedy`. You name the problem (`code`, `target_id`) and the proposal you read (`remedy_id`, required here, optional on the REST route for scripts), never the change; the controller applies what it proposes now, as the pool's or host's own update, so it needs that update's role and is refused when it would leave a pool with nowhere to run; needs `operator`, and the pools or hosts write scope too, or it is not offered. |
 | `update_host` | Only with `--allow-actions`. `PATCH /hosts/{id}` for a host's capacity, reserve and runner sizes (`standard_cpus`, `standard_memory_mb`, `min_cpus`, `min_memory_mb`, `burst_max_cpus`), with the rest of its runner profile carried forward, and `expect` carrying what it read for each setting it changes, as for `update_pool`. A capacity of zero is refused: stopping a host taking runners is for a person to do by cordoning it; needs `operator`. |
+| `edit_pool` | Only with `--allow-actions --allow-admin`. `PATCH /pools/{id}` for the settings `update_pool` leaves alone because they decide what code runs on the fleet: a pool's `image` and `pull_policy`, and its disposable cache (`cache_enabled`, `cache_scope`, `cache_repository`, `cache_size_limit`, `cache_tools`, `cache_service`), with `expect` carrying what it read for each setting it changes. The cache is replaced whole by the API, so the rest of it is carried forward. Never turn `cache_service` on for a pool that serves a public repository: one cache is shared by every repository on the pool. Needs an administrator token; over `/mcp` it also needs `security.mcp_admin_tools`. |
 | `edit_host` | Only with `--allow-actions --allow-admin`. `PATCH /hosts/{id}` for a host's `name`, `labels` (replaced whole) and `reserve_disk_mb`, and `POST /hosts/{id}/cordon`. Never with `confirm`. Needs an administrator token; over `/mcp` it also needs `security.mcp_admin_tools`. |
 | `clear_host_throttle` | Only with `--allow-actions --allow-admin`. `POST /hosts/{id}/throttle/clear`. Same two conditions as `edit_host`. |
 | `get_settings` | Only with `--allow-actions --allow-admin`. `GET /settings`, optionally under a `prefix`; a secret's value is never sent. Same two conditions. |
@@ -939,8 +975,8 @@ it is never committed:
 It takes a bearer token and nothing else, a browser session is refused, and
 every tool is the documented route called with that token, so the controller
 applies the token's role and scopes to each call exactly as it would to the
-CLI's. There is no `--allow-actions` here: `rerun_job`, `drain_runner`, `update_pool`, `update_host` and `apply_remedy` are
-offered when the token's role reaches them and not otherwise (the administrator tools `edit_host`, `clear_host_throttle`, `get_settings` and `update_settings` also wait for `security.mcp_admin_tools`, which is off until an administrator turns it on under Settings), so a `viewer`
+CLI's. There is no `--allow-actions` here: `rerun_job`, `drain_runner`, `prewarm_pool`, `update_pool`, `update_host` and `apply_remedy` are
+offered when the token's role reaches them and not otherwise (the administrator tools `edit_pool`, `edit_host`, `clear_host_throttle`, `get_settings` and `update_settings` also wait for `security.mcp_admin_tools`, which is off until an administrator turns it on under Settings), so a `viewer`
 token is a read-only agent. A client that signs in with OAuth, such as a custom
 connector on claude.ai, needs no token at all: see
 [Connect Claude to Zoomies](connect-claude.md).
@@ -1064,6 +1100,7 @@ and flag it names to the binary's.
 | `zoomies release keygen --out DIR` | Mint the release signing key pair, writing `release.pub` (public, commit it) and `release.key` (private, store it as the release secret and delete it). The private half is never printed. |
 | `zoomies release sign --key-file FILE [checksums]` | Write the detached signature over a release's `checksums.txt` to standard output, which is what the release workflow runs. Reads the checksums from standard input when no file is given. |
 | `zoomies release verify [--key KEY \| --key-file FILE] checksums sig` | Check a release's signature against a key, or against the key compiled into this binary. See [Signing releases](upgrading.md#signing-releases). |
+| `zoomies housekeeping --repository <repository> [--apply]` | Preview old Docker release images on the local host. Retains the two newest releases per variant and images younger than seven days by default. Pass `--protect <image>` for older pool pins. Use `--apply` on a drained host to remove eligible images. |
 | `zoomies doctor [--verbose] [--json] [--tier safe\|aggressive\|dedicated] [--host <id>]` | Read host OS health, summary and recommendations. Exit 0/1/2 for no warnings/warnings/errors among every check in the tier you ran, so `--tier aggressive` exits 1 on an aggressive warning. The host's page, the problems and `zoomies hosts list` count only the safe tier and leave optional checks out, and count a pending reboot as a reboot rather than also as a warning, so the doctor's own warning count is one higher than theirs for that one check. A warning an operator has accepted on the controller (see [Accepting a check as deliberate](host-health.md#accepting-a-check-as-deliberate)) is left out of those counts and of the exit status of `--host`, and `--host` lists it under **Accepted**; a local run knows nothing of acceptances. There is no command to accept or revoke one: that is the host's page and the API. `--interactive` offers explicitly approved local fixes; `--watch --report-file PATH` runs the native read-only reporter. See [Host health and tuning](host-health.md). |
 | `zoomies tune [--dry-run] [--yes] [--tier safe\|aggressive] [--dedicated] [--only ids] [--skip ids] [--revert] [--force]` | Review and apply local OS tuning, or restore recorded previous values. Safe and per-item confirmation by default. Dedicated hosts require explicit confirmation. No reboot and no Docker restart while jobs can run. |
 | `zoomies healthcheck [--url <url>]` | Probe a controller's `/healthz`. Exit 0 when it answers. This is what the container image's `HEALTHCHECK` runs. A named `--url`, `ZOOMIES_URL` or the installed controller's address is used as it is. With none of them, it reads `url` from `cli.yaml`, and at a terminal asks for the address and saves it, as a fleet command does. |

@@ -116,6 +116,22 @@ const SHOTS = [
       deviceScaleFactor: SCALE,
     },
   },
+  // The command centre is an immersive page, so the shot is the whole screen
+  // it would fill on a second monitor, bar included. `noRows` because it has no
+  // table: its hosts are lanes.
+  { name: 'command', path: '/command', heading: 'Command centre', noRows: true },
+  {
+    name: 'command-phone-375',
+    path: '/command',
+    heading: 'Command centre',
+    noRows: true,
+    device: {
+      viewport: { width: 375, height: 900 },
+      isMobile: true,
+      hasTouch: true,
+      deviceScaleFactor: SCALE,
+    },
+  },
   // States the seeded fleet is never in, and the theme has to survive: a fleet
   // that has run nothing, a fetch that has not answered, a fetch that failed,
   // and lists with nothing in them. Each stubs only what the state needs, so
@@ -270,8 +286,23 @@ const SHOTS = [
     async prepare(page) {
       const pill = page.getByRole('button', { name: /Lent .* of memory/ }).first();
       await pill.scrollIntoViewIfNeeded();
+      // The page redraws a row when a live-update frame lands, and a pill that is
+      // redrawn under a pointer that has not moved gets no new hover, so its card
+      // stays shut. A full run is long enough to meet one, which is how this shot
+      // failed now and then. Taking the pointer off and putting it back is what a
+      // person would do, so that is what is retried.
+      const card = page.locator('.memory-badge-tip .bubble:popover-open');
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await pill.hover();
+        try {
+          await card.waitFor({ timeout: 5000 });
+          return;
+        } catch {
+          await page.mouse.move(0, 0);
+        }
+      }
       await pill.hover();
-      await page.locator('.memory-badge-tip .bubble:popover-open').waitFor();
+      await card.waitFor();
     },
   },
   {
@@ -279,6 +310,9 @@ const SHOTS = [
     path: '/runners',
     heading: 'Runners',
     async prepare(page) {
+      // The activity chart is folded inside Fleet context, so open the outer
+      // fold first; the inner summary is not clickable while it is shut.
+      await page.locator('details.fleet-context > summary').click();
       await page
         .getByText('Explore fleet activity over the last 24 hours', { exact: true })
         .click();
@@ -294,6 +328,7 @@ const SHOTS = [
   { name: 'queue', path: '/queue', heading: 'Queue' },
   { name: 'runner', path: `/runners/${FIXTURE.busyRunner}` },
   { name: 'jobs', path: '/jobs', heading: 'Jobs' },
+  { name: 'workflows', path: '/workflows', heading: 'Workflows' },
   {
     name: 'jobs-mobile',
     path: '/jobs',
@@ -425,7 +460,7 @@ const SHOTS = [
   { name: 'audit', path: '/audit', heading: 'Audit' },
   // The section's rail beside the page that has a table on it.
   { name: 'settings', path: '/settings/users', heading: 'Users' },
-  { name: 'eli-providers', path: '/settings/assistant', heading: 'Eli AI Assistant' },
+  { name: 'eli-providers', path: '/settings/assistant', heading: 'Eli assistant' },
   {
     name: 'eli-chat',
     path: '/',
@@ -535,9 +570,15 @@ const SHOTS = [
         .getByRole('group', { name: 'Select repositories', exact: true })
         .getByRole('checkbox', { name: 'acme/widgets', exact: true })
         .check();
-      await page.locator('#policy-installation').evaluate((el) => {
-        window.scrollBy(0, el.getBoundingClientRect().top - 220);
-      });
+      // The connection field is only drawn when more than one installation is
+      // connected; with one it is a sentence. Either way the form heading is
+      // in the same place, so scroll to whichever is there.
+      await page
+        .locator('#policy-installation, #policy-form-heading')
+        .first()
+        .evaluate((el) => {
+          window.scrollBy(0, el.getBoundingClientRect().top - 220);
+        });
       await page.mouse.move(0, 0);
     },
   },

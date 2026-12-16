@@ -156,11 +156,18 @@ func (t *tick) reserveOldest(pools []*store.Pool, byID map[string]*PoolPlan, run
 		}
 		return cmp.Compare(a.p.ID, b.p.ID)
 	})
-	// reserved is every host of the machines a reservation's pool could run
-	// on: a younger job that could run on any of them gets no reservation of
-	// its own, because one already holds room back there.
-	reserved := map[string]bool{}
+	// reservedByPriority tracks, per priority tier, every host of the machines
+	// a reservation's pool could run on: a younger job in the same tier gets no
+	// reservation of its own, while a higher tier's reservation does not hide a
+	// lower tier's oldest job during shareAcrossTiers.
+	reservedByPriority := map[int]map[string]bool{}
 	for _, c := range line {
+		reserved := reservedByPriority[c.p.Priority]
+		if reserved == nil {
+			reserved = map[string]bool{}
+			reservedByPriority[c.p.Priority] = reserved
+		}
+		t.hosts.platform = placementFor(c.p, c.job).platform
 		applied := t.applyHolds(c.p, c.job)
 		var hold *Hold
 		if h := t.hosts.pick(c.p, nil); h != nil {
@@ -171,6 +178,7 @@ func (t *tick) reserveOldest(pools []*store.Pool, byID map[string]*PoolPlan, run
 				t.hosts.markReserved(c.p, reserved)
 			}
 		}
+		t.hosts.platform = 0
 		t.releaseHolds(applied)
 		if hold != nil {
 			t.holds = append(t.holds, hold)
@@ -190,7 +198,7 @@ func (t *tick) waitedToReserve(j *store.Job) bool {
 // carries a reservation for an older job.
 func (hs *hostSet) sharesReservation(p *store.Pool, reserved map[string]bool) bool {
 	for _, h := range hs.hosts {
-		if reserved[h.ID] && HostCanRun(h, p, hs.now) {
+		if reserved[h.ID] && HostCanRun(h, p, hs.now) && hs.platform.matches(p, h) {
 			return true
 		}
 	}
@@ -201,7 +209,7 @@ func (hs *hostSet) sharesReservation(p *store.Pool, reserved map[string]bool) bo
 // could run on.
 func (hs *hostSet) markReserved(p *store.Pool, reserved map[string]bool) {
 	for _, h := range hs.hosts {
-		if HostCanRun(h, p, hs.now) {
+		if HostCanRun(h, p, hs.now) && hs.platform.matches(p, h) {
 			reserved[h.ID] = true
 			for _, id := range hs.siblings[h.ID] {
 				reserved[id] = true
@@ -217,8 +225,8 @@ func (t *tick) newHold(p *store.Pool, job *store.Job, h *store.Host, fits bool, 
 	hs := t.hosts
 	res := Reserve(p, h)
 	typed := res.MemoryMB
-	if raise := t.raiseNeed(p, runners, queued); raise > typed {
-		typed = raise
+	if raise := t.raiseNeed(p, runners, queued); raise > typed && raiseAtCreate(p, h) {
+		typed = max(typed, min(raise, HistoryRaiseCap(p, h, t.policy.HistoryRaiseMaxFactor)))
 	}
 	book := typed
 	if hs.byHistory[h.ID] {
@@ -234,11 +242,12 @@ func (t *tick) newHold(p *store.Pool, job *store.Job, h *store.Host, fits bool, 
 
 // holdsAgainst is every hold a runner of p must leave alone: those for jobs
 // older than p's own oldest unserved job (every hold, for a pool scaling for
-// its minimum alone), at p's priority or above.
+// its minimum alone), at p's priority or above (same tier only while
+// shareAcrossTiers grants a lower tier its turn).
 func (t *tick) holdsAgainst(p *store.Pool, mine *store.Job) []*Hold {
 	var out []*Hold
 	for _, h := range t.holds {
-		if h.PoolID == p.ID || h.priority < p.Priority {
+		if h.PoolID == p.ID || h.priority < p.Priority || (t.ignoreHigherTierHolds && h.priority > p.Priority) {
 			continue
 		}
 		if mine != nil && !olderThan(h.QueuedAt, h.JobID, mine.QueuedAt, mine.ID) {
@@ -315,7 +324,7 @@ func (hs *hostSet) soonest(p *store.Pool) *store.Host {
 	var best *store.Host
 	bestScore := 0.0
 	for _, h := range hs.hosts {
-		if !HostCanRun(h, p, hs.now) {
+		if !HostCanRun(h, p, hs.now) || !hs.platform.matches(p, h) {
 			continue
 		}
 		need, left, a := Reserve(p, h), hs.leftFor(h, p), hs.alloc[h.ID]
@@ -329,7 +338,7 @@ func (hs *hostSet) soonest(p *store.Pool) *store.Host {
 		if hs.free[h.ID] <= 0 {
 			score += 0.25
 		}
-		if hs.cpuPressureHolds(h) {
+		if hs.startsFull(h) {
 			score += 0.25
 		}
 		if best == nil || score < bestScore ||

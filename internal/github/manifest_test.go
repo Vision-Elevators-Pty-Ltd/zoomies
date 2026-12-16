@@ -67,8 +67,8 @@ func TestManifestOrgShape(t *testing.T) {
 	}
 
 	events, _ := m["default_events"].([]any)
-	if !slices.Equal(events, []any{"workflow_job", "issue_comment"}) {
-		t.Fatalf("default_events = %v, want [workflow_job issue_comment]", events)
+	if !slices.Equal(events, []any{"workflow_job"}) {
+		t.Fatalf("default_events = %v, want [workflow_job]: issue_comment needs issues access, which this App does not hold", events)
 	}
 
 	// Runner administration, the read access that lets it see queued jobs and
@@ -359,6 +359,30 @@ func TestExchangeManifestCodeErrors(t *testing.T) {
 			t.Fatal("credential-less response accepted")
 		}
 	})
+
+	// A redirect here would steer the single-use code to the hop's address and
+	// invite whatever lives there to exchange it for the App's private key and
+	// client secret before the operator does. The exchange refuses to follow.
+	t.Run("a redirect is refused rather than followed", func(t *testing.T) {
+		var reached bool
+		elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reached = true
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":99,"slug":"forged","pem":"pem","webhook_secret":"ws","client_id":"id","client_secret":"cs","html_url":"https://example.com/apps/forged"}`))
+		}))
+		defer elsewhere.Close()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, elsewhere.URL+"/api/v3/app-manifests/abc/conversions", http.StatusTemporaryRedirect)
+		}))
+		defer srv.Close()
+		_, err := ExchangeManifestCode(context.Background(), srv.URL, "abc")
+		if err == nil || !strings.Contains(err.Error(), "redirect") {
+			t.Fatalf("got %v, want a redirect refusal", err)
+		}
+		if reached {
+			t.Fatal("the redirect's destination was reached; the code may have leaked")
+		}
+	})
 }
 
 // An App that can write code and change CI workflows is the line a security
@@ -388,14 +412,19 @@ func TestManifestAsksForMigrationPermissionsOnlyWhenWanted(t *testing.T) {
 				t.Errorf("org=%q: migration manifest asks for %s:%q, want %q", org, name, got, want)
 			}
 		}
-		// Opting in adds the three and changes nothing else.
+		// Opting in adds the three, plus the Issues read GitHub requires before
+		// it delivers issue_comment on the pull requests the wizard can now
+		// open, and changes nothing else.
+		if with["issues"] != "read" {
+			t.Errorf("org=%q: migration manifest asks for issues:%q, want read", org, with["issues"])
+		}
 		for name, level := range without {
 			if with[name] != level {
 				t.Errorf("org=%q: opting in changed %s from %q to %q", org, name, level, with[name])
 			}
 		}
-		if len(with) != len(without)+len(MigrationPermissions) {
-			t.Errorf("org=%q: opting in added %d permissions, want %d", org, len(with)-len(without), len(MigrationPermissions))
+		if len(with) != len(without)+len(MigrationPermissions)+1 {
+			t.Errorf("org=%q: opting in added %d permissions, want %d", org, len(with)-len(without), len(MigrationPermissions)+1)
 		}
 	}
 }
@@ -418,6 +447,8 @@ func TestManifestPermissionsAreMinimal(t *testing.T) {
 						}
 						if migration {
 							want["contents"], want["pull_requests"], want["workflows"] = "write", "write", "write"
+							// The read GitHub requires before it delivers issue_comment.
+							want["issues"] = "read"
 						} else if files {
 							want["contents"] = "read"
 						}
@@ -504,6 +535,41 @@ func TestManifestAsksForContentsReadOnlyWhenKennelFilesAreWanted(t *testing.T) {
 		base.Migration = true
 		if got := permissions(t, decodeManifest(t, base))["contents"]; got != "write" {
 			t.Errorf("org=%q: with the migration wizard contents = %q, want write", org, got)
+		}
+	}
+}
+
+// GitHub validates the manifest as a whole and refuses it with "Default events
+// are not supported by permissions: issue_comment" when an event is subscribed
+// to without the permission that lets an App receive it. issue_comment needs
+// Issues or Pull requests read, which only the migration option grants, so a
+// manifest that always asked for the event could not create an App for anybody
+// who answered no to it (issue #1482). The rule is held here for every
+// combination of options, not for the one that happened to break.
+func TestManifestOnlySubscribesToEventsItsPermissionsAllow(t *testing.T) {
+	for _, org := range []string{"", "acme"} {
+		for _, migration := range []bool{false, true} {
+			for _, files := range []bool{false, true} {
+				m := decodeManifest(t, ManifestOptions{
+					Name: "zoomies", URL: "https://z.example", WebhookURL: "https://z.example/w",
+					Organization: org, Migration: migration, KennelFiles: files,
+				})
+				perms := permissions(t, m)
+				events, _ := m["default_events"].([]any)
+				if !slices.Contains(events, any("workflow_job")) {
+					t.Errorf("org=%q migration=%v: workflow_job is not subscribed: %v", org, migration, events)
+				}
+				// Issues access, not Pull requests: GitHub refused a manifest
+				// holding pull_requests:write and subscribing to issue_comment
+				// with the same error, until issues:read was added.
+				hasIssues := perms["issues"] != ""
+				if got := slices.Contains(events, any("issue_comment")); got != hasIssues {
+					t.Errorf("org=%q migration=%v: issue_comment subscribed = %v with permissions %v; GitHub allows it only with issues access", org, migration, got, perms)
+				}
+				if perms["pull_requests"] != "" && perms["issues"] != "read" {
+					t.Errorf("org=%q migration=%v: pull_requests is asked for without issues:read, so a /eli comment on those pull requests is never delivered: %v", org, migration, perms)
+				}
+			}
 		}
 	}
 }

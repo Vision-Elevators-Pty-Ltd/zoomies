@@ -29,6 +29,14 @@ type JobPeak struct {
 	// spike between two samples can read well under the limit it hit, and the
 	// limit is the one figure that is known to have been too little.
 	GrantedMemoryMB int64 `json:"granted_memory_mb,omitempty"`
+	// GrantedCPUs is the guarantee the run's runner started with, and Periods and
+	// ThrottledPeriods are how many CPU enforcement periods it had and in how many
+	// its quota held it back: their ratio is how much of the time the job wanted
+	// more CPU than it had. Zero Periods is "never sampled", which says nothing
+	// either way.
+	GrantedCPUs      float64 `json:"granted_cpus,omitempty"`
+	Periods          int64   `json:"periods,omitempty"`
+	ThrottledPeriods int64   `json:"throttled_periods,omitempty"`
 	// WorkingSetMB is the run's working-set peak (peak_working_set_mb): its
 	// usage less all reclaimable page cache. Zero for a run measured only the
 	// old way, and below zero for one whose working set is not trusted (the
@@ -319,7 +327,7 @@ func (s *Store) JobUsageHistory(ctx context.Context, keys []JobUsageKey) (map[Jo
 // jobUsageHistorySQL is a const so a query-plan test can pin the statement
 // that ships: it must seek idx_jobs_usage_profile, not scan the table, because
 // it runs for every distinct queued job on every scheduling pass.
-const jobUsageHistorySQL = `SELECT jobs.pool_id, jobs.peak_cpus, jobs.peak_memory_mb, jobs.oom_killed, jobs.granted_memory_mb,
+const jobUsageHistorySQL = `SELECT jobs.pool_id, jobs.peak_cpus, jobs.peak_memory_mb, jobs.oom_killed, jobs.granted_memory_mb, jobs.granted_cpus, jobs.cpu_periods, jobs.cpu_throttled_periods,
 	` + workingSetIdentityCols + ` FROM jobs
 	LEFT JOIN workflow_run_paths runs ON runs.repo = jobs.repo AND runs.github_run_id = jobs.github_run_id
 	WHERE jobs.repo = ? AND jobs.workflow = ? AND jobs.job_name = ? AND jobs.state = 'completed'
@@ -351,7 +359,7 @@ func (s *Store) jobUsageHistory(ctx context.Context, repo, workflow, job string,
 		var p JobPeak
 		var pool string
 		var oom, final, shared int
-		if err := rows.Scan(append([]any{&pool, &p.CPUs, &p.MemoryMB, &oom, &p.GrantedMemoryMB}, scanWorkingSetIdentity(&p, &final, &shared)...)...); err != nil {
+		if err := rows.Scan(append([]any{&pool, &p.CPUs, &p.MemoryMB, &oom, &p.GrantedMemoryMB, &p.GrantedCPUs, &p.Periods, &p.ThrottledPeriods}, scanWorkingSetIdentity(&p, &final, &shared)...)...); err != nil {
 			return err
 		}
 		p.OOMKilled = oom == 1
@@ -364,6 +372,57 @@ func (s *Store) jobUsageHistory(ctx context.Context, repo, workflow, job string,
 	return rows.Err()
 }
 
+// PoolJobPeaksLimit bounds how many completed jobs PoolJobPeaks reads. A few
+// thousand is a week of a busy pool, plenty for a ninetieth percentile, and the
+// read is on demand, not on a scheduling pass.
+const PoolJobPeaksLimit = 5000
+
+// The two statements of PoolJobPeaks are constants so a query-plan test can pin
+// them: a pool is read by its own index, and every pool by the completion time.
+// One statement with "? = ” OR pool_id = ?" would let neither index serve it.
+const (
+	poolJobPeaksSQL = `SELECT peak_cpus, peak_memory_mb, oom_killed, granted_memory_mb FROM jobs
+	WHERE pool_id = ? AND state = 'completed' AND queued_at >= ?
+	AND (peak_memory_mb > 0 OR peak_cpus > 0 OR oom_killed = 1)
+	ORDER BY queued_at DESC LIMIT ?`
+	allPoolJobPeaksSQL = `SELECT peak_cpus, peak_memory_mb, oom_killed, granted_memory_mb FROM jobs
+	WHERE state = 'completed' AND completed_at >= ?
+	AND (peak_memory_mb > 0 OR peak_cpus > 0 OR oom_killed = 1)
+	ORDER BY completed_at DESC LIMIT ?`
+)
+
+// PoolJobPeaks returns what the completed jobs of one pool, or of every pool
+// when poolID is empty, were measured to use since a moment, newest first and
+// capped at PoolJobPeaksLimit. A job with nothing measured is left out, as it is
+// from a job's own history: it says nothing about size.
+func (s *Store) PoolJobPeaks(ctx context.Context, poolID string, since time.Time) ([]JobPeak, error) {
+	var rows *sql.Rows
+	var err error
+	if poolID == "" {
+		rows, err = s.read.QueryContext(ctx, allPoolJobPeaksSQL, ms(since), PoolJobPeaksLimit)
+	} else {
+		rows, err = s.read.QueryContext(ctx, poolJobPeaksSQL, poolID, ms(since), PoolJobPeaksLimit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []JobPeak
+	for rows.Next() {
+		var p JobPeak
+		var oom int
+		if err := rows.Scan(&p.CPUs, &p.MemoryMB, &oom, &p.GrantedMemoryMB); err != nil {
+			return nil, err
+		}
+		p.OOMKilled = oom == 1
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// OutputTailLines and OutputTailRunes bound what a job keeps of its runner's
+// last output: enough to show what killed it, little enough to keep for every
+// failed job, and never one enormous line.
 // poolUsageHistorySQL is a const so a query-plan test can pin the statement
 // that ships: it runs for every pool on every scheduling pass under
 // scheduler.memory_booking=history, so it walks the pool's index newest first

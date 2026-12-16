@@ -21,7 +21,6 @@ export type RunnerState = Schemas['RunnerState'];
 export type JobState = Schemas['JobState'];
 export type Severity = Schemas['Severity'];
 export type MachineState = Schemas['MachineState'];
-export type GoDuration = Schemas['Duration'];
 export type ErrorCode = Schemas['ErrorEnvelope']['error']['code'];
 
 /** Every runner state, in the order an operator thinks about them. */
@@ -101,6 +100,7 @@ export type TwoStepStatus = Schemas['TwoStepStatus'];
 export type TwoStepSetup = Schemas['TwoStepSetup'];
 export type UserPreferences = Schemas['UserPreferences'];
 export type BandPreferences = Schemas['BandPreferences'];
+export type PanelPreferences = Schemas['PanelPreferences'];
 export type ProblemDismissal = Schemas['ProblemDismissal'];
 export type TableLayoutPreference = Schemas['TableLayoutPreference'];
 export type Stats = Schemas['Stats'];
@@ -160,6 +160,7 @@ export type JobEvent = Schemas['JobEvent'];
 export type JobEventKind = Schemas['JobEventKind'];
 export type FaultKind = Schemas['FaultKind'];
 export type BackendInfo = Schemas['BackendInfo'];
+export type HostRegistryMirror = Schemas['HostRegistryMirror'];
 export type Host = Schemas['Host'];
 export type HostSample = Schemas['HostSample'];
 export type HostThrottle = Schemas['HostThrottle'];
@@ -236,9 +237,7 @@ export type MCPConnection = Schemas['MCPConnection'];
 export type MCPConsent = Schemas['MCPConsent'];
 export type Settings = Schemas['Settings'];
 export type Setting = Schemas['Setting'];
-export type SettingKind = NonNullable<Setting['kind']>;
 export type SettingSource = NonNullable<Setting['source']>;
-export type SettingScope = NonNullable<Setting['scope']>;
 export type RunnerGroup = NonNullable<Result<'listRunnerGroups'>['items']>[number];
 export type Backup = Schemas['Backup'];
 export type Backups = Schemas['Backups'];
@@ -258,7 +257,6 @@ export type StagedRestore = Schemas['StagedRestore'];
 export type RestoreOutcome = Schemas['RestoreOutcome'];
 export type SettingsImport = Schemas['SettingsImport'];
 export type SettingsImportChange = Schemas['SettingsImportChange'];
-export type SettingsImportAction = SettingsImportChange['action'];
 export type PoolsImport = Schemas['PoolsImport'];
 export type PoolsImportChange = Schemas['PoolsImportChange'];
 
@@ -360,6 +358,8 @@ export interface EventPayloads {
    * to process operators when it changes.
    */
   'transfer.updated': Schemas['TransferProgress'];
+  /** The machine the controller itself runs on, as `GET /controller/machine` returns it, sent when it changes. */
+  'controller.machine': Schemas['ControllerMachine'];
   heartbeat: unknown;
   /**
    * The first frame on a reconnection whose gap the server could not replay:

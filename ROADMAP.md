@@ -1,6 +1,6 @@
 # Zoomies follow-on roadmap
 
-Version 3.13 · 17 October 2026 · derived from the owner's
+Version 3.15 · 17 November 2026 · derived from the owner's
 [follow-on roadmap v1.0](roadmap/source/2026-09-06-follow-on-roadmap-v1.0.md),
 reconciled against `main` at `6d12a72` on 6 September, at `9a80b31`
 on 19 September and at `88c41f6` on 8 October, when the owner set a new primary target, withdrew the
@@ -378,8 +378,8 @@ list is the only account of what was decided.
 
 30. **The primary target.** An instance operated on a team's behalf, where
     the team connects its own runner hosts; section 2 defines it. *Taken by
-    the owner.* It is not documented on the site, in the README or in the UI,
-    and no page names a plan, a tier or a hosted service; delivery rule 15.
+    the owner.* The public site may now offer this as the optional Zoomies
+    Cloud hosted controller at launch; delivery rule 15.
 31. **What a fleet may change on an operated instance.** ZF-207 splits the
     settings registry a fourth way. A key is *platform-scoped* when it
     changes what the process binds, trusts, stores, logs or dials from its
@@ -406,6 +406,34 @@ list is the only account of what was decided.
     passphrase re-seal, using the argon2id-and-AES-GCM pattern
     `backup_remotes.passphrase_enc` already uses, so offboarding never needs
     the instance key.*
+
+### Taken on 17 November 2026
+
+Three decisions from [the Codemany review](roadmap/plans/2026-11-17-codemany-follow-ups.md),
+put to the person running the session one at a time, each with a
+recommendation, and taken as below. The first is the one that was not the
+recommendation.
+
+33. **macOS runners, and which kind.** *Taken on 17 November 2026,* against
+    the recommendation to leave macOS out for now: build a backend, as
+    actions/runner processes on an Apple silicon Mac, the shape decision 26
+    took for Windows, recorded as
+    [decision 0020](roadmap/decisions/0020-macos-runners-are-processes-on-a-mac.md).
+    The code already maps `darwin` to the `osx` release and nothing has run on
+    a Mac, so the first slice, ZF-247, is mostly proof. No page says Zoomies
+    runs macOS jobs until one has run on a real Mac. A virtual machine per job
+    is not part of this and needs a new record if someone asks for the
+    isolation.
+34. **Which cache follow-up.** *Taken on 17 November 2026:* ZF-246, the
+    per-host registry mirror proposed beside ZF-245, and nothing more. Go, npm
+    and git mirrors are not added: ZF-212's recipes and ZF-245's cache service
+    already cover those downloads, and a mirror would be a second path to the
+    same saving. Measure before adding one.
+35. **What Zoomies says about speed.** *Taken on 17 November 2026:* it
+    publishes its own queue-wait and runner-startup figures, with the method
+    and the evidence, as ZF-248, and publishes no multiplier and no comparison
+    with GitHub-hosted runners. The rule that nothing claims faster execution
+    without evidence stands.
 
 ## 5. Delivery rules
 
@@ -479,12 +507,12 @@ and `README.md`'s must name every top-level directory. Read it,
     with the rule it asserts removed and seen to fail; an assertion that
     cannot be made to fail is deleted rather than shipped, and the pull
     request says which assertions were checked this way.
-15. **The primary target is not documented.** Nothing under `docs/`, in
-    `README.md`, `SUPPORT.md` or the UI describes an instance operated on a
-    team's behalf, names a plan or a tier, or distinguishes a platform
-    operator from a fleet owner in words a visitor would read as an offer.
-    `SUPPORT.md`'s "no paid tier" sentence stays true as written. Every
-    package below ships as a self-hosted feature with a self-hosted reason
+15. **Cloud is an optional hosted controller.** The site and documentation may
+    offer Zoomies Cloud alongside self-hosting. Keep the free software's
+    licence and community support distinct from the paid service's terms.
+    Pricing, billing and service support belong on the Cloud site; customers
+    still supply and operate their runner machines. Every package below
+    ships as a self-hosted feature with a self-hosted reason
     (a platform team running an instance for a product team, which is real)
     and is off or invisible on an instance that has only one team: a
     fleet admin on an instance with no separate platform identity sees
@@ -1895,6 +1923,78 @@ Depends on ZF-242 and ZF-243's descriptive milestone. Size M.
 The preview foundation merged in #1021 and private retention in #1022.
 The policy, routes and web flow merged in #1171 (see [the 19 October plan](roadmap/plans/2026-10-19-eli-e3-checkout-web.md)), tested against fakes only. Attributed approval of a kept preview is in [the 23 October approval slice](roadmap/plans/2026-10-23-eli-e3-preview-approval.md): it names the preview, head, source digest and actor, is audited, expires with the preview and publishes nothing. Reconciled draft publication is in [the 23 October publication slice](roadmap/plans/2026-10-23-eli-e3-draft-publication.md): its own live opt-in, fresh head, branch, policy, source and approval checks, one draft pull request, non-force and never merged. The published preview links to E2's Comparisons page with the scope, workflow kind and a reviewable reference filled in, and can carry the captured comparison back as its verification ([the verification link](roadmap/plans/2026-10-23-eli-e3-verification-link.md)); the comparison itself stays a manual, inconclusive capture until suitable runs are chosen. The CLI, MCP and Eli read the same bounded preview ([the read-surfaces slice](roadmap/plans/2026-10-23-eli-e3-read-surfaces.md)): metadata and the one changed line, never the full file, with approval and publication staying on the web page. The wider catalogue starts with a pure supplied-evidence setup cache preview ([the cache foundation](roadmap/plans/2026-10-23-eli-e3-cache-preview-foundation.md)), the fleet's retained job history for repeated setup samples ([the cache history slice](roadmap/plans/2026-10-23-eli-e3-cache-history.md)), a bounded GitHub source read bound to one selected job ([the cache source slice](roadmap/plans/2026-10-23-eli-e3-cache-source.md)), and private retention plus inspect/capture/replay routes ([the cache retention and API slice](roadmap/plans/2026-10-23-eli-e3-cache-retention-api.md)) a Cache preview page ([the cache web slice](roadmap/plans/2026-10-23-eli-e3-cache-web.md)), bounded CLI/MCP/Eli replay of the kept preview ([the cache read slice](roadmap/plans/2026-10-23-eli-e3-cache-read.md)), attributed approval ([the cache approval slice](roadmap/plans/2026-10-23-eli-e3-cache-approval.md)) and one draft pull request for an approved preview ([the cache publication slice](roadmap/plans/2026-10-23-eli-e3-cache-publication.md)). Bounded readiness polling replaces one fixed sleep on an Ubuntu runner with a bounded poll of an operator-supplied condition, never a guessed one. It now has the pure preview and workflow edit ([the readiness foundation](roadmap/plans/2026-10-24-eli-e3-readiness-foundation.md)), bounded GitHub source binding and inspection ([the readiness source slice](roadmap/plans/2026-10-24-eli-e3-readiness-source.md)), the `/optimisations/readiness` page with its run picker and operator-supplied condition ([the readiness web slice](roadmap/plans/2026-10-24-eli-e3-readiness-web.md)), private retention and replay in migration 0126 ([the readiness retention slice](roadmap/plans/2026-10-24-eli-e3-readiness-retention.md)) bounded CLI, MCP and Eli replay ([the readiness read slice](roadmap/plans/2026-10-24-eli-e3-readiness-read.md)) attributed approval in migration 0127 ([the readiness approval slice](roadmap/plans/2026-10-24-eli-e3-readiness-approval.md)) and one reconciled draft pull request in migration 0128 ([the readiness publication slice](roadmap/plans/2026-10-24-eli-e3-readiness-publication.md)). Test sharding is built end to end, for Playwright only, as the owner accepted ([the contract](roadmap/plans/2026-10-24-eli-e3-test-sharding-contract.md)); the pure foundation is in [the foundation](roadmap/plans/2026-10-24-eli-e3-sharding-foundation.md), with bounded source binding and an inspect route in [the source slice](roadmap/plans/2026-10-24-eli-e3-sharding-source.md), and private retention with replay in migration 0129 ([the retention slice](roadmap/plans/2026-10-24-eli-e3-sharding-retention.md)) and the `/optimisations/sharding` page ([the web slice](roadmap/plans/2026-10-24-eli-e3-sharding-web.md)) and bounded CLI, MCP and Eli replay ([the read slice](roadmap/plans/2026-10-24-eli-e3-sharding-read.md)) and attributed approval in migration 0130 ([the approval slice](roadmap/plans/2026-10-24-eli-e3-sharding-approval.md)) and one reconciled draft pull request in migration 0131 ([the publication slice](roadmap/plans/2026-10-24-eli-e3-sharding-publication.md)). Still to do, and the owner's: a run against one real repository and a real E2 comparison of a published change. Writes from the CLI, MCP and Eli remain deliberately out of scope. [The handoff](eli-enhancement-roadmap-handoff.md#e3-what-is-built-and-what-is-not) has the detail.
 
+### ZF-245: a cache service on every host
+
+A runner restores and saves the Actions cache (`actions/cache`, the `setup-*`
+actions' own caches) on its own host, with no change to any
+workflow. The agent runs an `actions/cache`-compatible service per cache
+identity and tells the runner where it is; a pool turns it on with
+`cache.service`, off by default. Every failure is a miss, and a pull request
+reads its base branch's entries and writes only its own.
+
+Slice 1, the protocol core in `internal/cacheservice`, is tested against
+GitHub's own `@actions/cache` client, slice 2, the node wrapper in the runner
+image, against the pinned runner release's own node, and slice 3, the
+`cache.service` pool setting, the host listener and the runner's environment. The runner overwrites
+`ACTIONS_RESULTS_URL` for every action, and that address is also where artifacts
+are found, so the redirect is made in the runner image: a wrapper around the
+bundled node loads a preload that rewrites only the cache's calls. Buildx's
+`type=gha` is not covered. The rest is gated on a whole job on a real runner. See
+[the design](roadmap/cache-service.md), which lists what is and is not proven.
+It was asked for on 8 November 2026 because a fleet should not rewrite its
+workflows to get a warm cache. Size M. The registry mirror is ZF-246.
+
+### ZF-246: a registry mirror on every host
+
+A runner's pull of a public base image is served from its own host after the
+first pull, so a fleet stops meeting Docker Hub's rate limit again for every
+job. The agent runs a read-only pull-through mirror per host and points a
+pool's Docker-in-Docker sidecar and the host daemon at it.
+`agent.registry_mirror.enabled` and `agent.registry_mirror.max_bytes`, with
+`ZOOMIES_AGENT_REGISTRY_MIRROR_*` overrides, are the settings the sketch
+names, and their defaults are settled in the design. Four bounds are
+requirements: it holds public images only, it refuses pushes, it never caches a
+private image, and when it is down a pull goes direct. The failure rule is the
+cache service's: a broken mirror slows a pull and never fails a job. It is not
+part of `internal/cacheservice`, which is standard library only and knows
+nothing about the fleet. The sketch is in
+[candidates-from-hosted-services.md](roadmap/candidates-from-hosted-services.md)
+section 1, layer 2, and [the cache design](roadmap/cache-service.md) names it.
+A dated design under `roadmap/plans/` comes before any code, and stops for
+review. Authorised on 17 November 2026 by decision 34; Go, npm and git mirrors
+are not part of it. Size M.
+
+### ZF-247: a Mac as a runner host, on the process backend
+
+The first slice of decision 33, and mostly proof. Tests pin what the `process`
+backend does on `darwin`: the `osx-arm64` archive is named, a 32-bit build is
+refused and the preflight answers as it does on Linux. The installer gets a
+launchd unit for an agent if it has none. An Apple silicon Mac then joins,
+runs one job that prints its architecture and macOS version, and the work
+directory is gone and the registration spent. What happened, failures
+included, goes in `roadmap/validation/`, and the support matrix gets a macOS
+agent row that says shape and runtime separately. Nothing in the docs says
+macOS runners exist until that run has happened; the eight pages that say
+there is no macOS runner image change then, and say beta and that a job runs as
+the agent's user. Nothing in the scheduler or the store changes, because a
+host's `os` and a pool's selector already exist. It needs an Apple silicon Mac
+the owner provides; the tests and the unit can land without it. The plan is
+[Task 5b](roadmap/plans/2026-11-17-codemany-follow-ups.md). Size S to M.
+
+### ZF-248: the fleet's own queue-wait and startup figures, published
+
+Decision 35. The evidence comes first, then the page. From this repository's
+own CI fleet, over a stated window, report the number of jobs and the median
+and 90th percentile of queue wait and of runner startup and registration, with
+the runner startups that failed counted rather than left out. Each figure is
+defined in one sentence, from the event it starts at to the one it ends at, and
+a figure that cannot be defined that way is left out. The evidence file goes in
+`roadmap/validation/` with the calls that produced it, and the page in `docs/`
+carries the method beside the numbers and says what the fleet is. There is no
+comparison with GitHub-hosted runners and no single multiplier. It is expected
+to need no new code, because the Overview and the Usage page already record
+and show these figures. Size S to M.
+
 ## 9. Kept for the day somebody asks
 
 Nothing here is authorised by planning alone. Each starts when a fleet
@@ -2010,6 +2110,10 @@ every package in section 8 was re-read on 19 September against the code.
 | Order | Work | Exit criterion |
 | --- | --- | --- |
 | next | ZF-237 complete instance transfer | The round-trip, ownership and refusal tests, with CLI and REST documentation |
+| later | ZF-245 a cache service on every host | A real runner restores from the host's service with no workflow change, and a pull request cannot plant an entry the default branch restores |
+| later | ZF-246 a registry mirror on every host | A second job's pull of a public image is served from the host; a private image is never cached; with the mirror down the pull goes direct and the job passes |
+| later | ZF-247 a Mac as a runner host, on the process backend | A real Mac joins and runs one job, its work directory is removed and its registration is spent, with the evidence in `roadmap/validation/`; the matrix row says what ran and what did not |
+| later | ZF-248 the fleet's own queue-wait and startup figures | Each figure is defined in one sentence; the evidence names the fleet, the window and the failures; the page carries no comparison with GitHub-hosted runners |
 | 0 | ZF-005 documentation corrections and the marketplace repin, done, 19 September | The three pages agree with the record; `release.env` pins the current full release |
 | 1 | ZF-207 two audiences: the role and its migration, the actions, the settings scope, the problems split, tokens, copy and audit | The per-role Playwright assertions hold; a single-team instance is unchanged; an upgraded instance has one platform identity |
 | 1b | ZF-224 auto-recovery on a lost runner, off by default | A job the fleet broke is re-run once on its own; a test that failed never is; the bound holds across a restart |
@@ -2055,6 +2159,7 @@ arrives and never waited for.
 | Whether immutable releases are enabled in the repository settings | Decision 9's last residue | Check once; not roadmap work |
 | Decisions 29, 31 and 32 | ZF-222; the settings scope in ZF-207; the re-seal in ZF-210b | Written as if the recommendations were accepted; a different answer changes the package it names |
 | A fleet with a Windows host, a Proxmox cluster or a GPU | The section 9 rows | Recorded when it happens; never waited for |
+| An Apple silicon Mac | ZF-247's join and job | The tests and the launchd unit can land without one; the support-matrix row and every docs claim about macOS runners wait for the run |
 | The primary target's first fleet | The usability feedback ZF-303's second operator was for | Their onboarding is the session; record what they asked, not what was assumed |
 
 ## 12. Instruction for the next implementation session
@@ -2078,6 +2183,27 @@ results or user feedback; do not wait for them either.
 
 ## 13. Change record
 
+* **17 November 2026: Version 3.15:** Decisions 33 to 35 taken, from a review
+  of Codemany, a paid desktop app that runs jobs on Macs and Linux machines its
+  customers own ([the comparison](docs/alternatives/codemany.md) and
+  [the plan](roadmap/plans/2026-11-17-codemany-follow-ups.md)). ZF-247 added:
+  a Mac as a runner host on the `process` backend, as
+  [decision 0020](roadmap/decisions/0020-macos-runners-are-processes-on-a-mac.md)
+  records. Its first slice is proof, and no page claims macOS runners until a
+  job has run on one. ZF-246, proposed beside ZF-245 on 8 November, is
+  authorised and written up in section 8, with no Go, npm or git mirror.
+  ZF-248 added: the fleet's own queue-wait and startup figures, published
+  with their evidence and with no comparison with GitHub-hosted runners.
+  Decision 33 was not the recommendation, which was to leave macOS out for
+  now; decisions 34 and 35 were. Section 10 gains three rows and section 11
+  one input. No code changed.
+* **8 November 2026: Version 3.14:** ZF-245 added: a cache service on every
+  host, so a fleet gets a warm Actions cache without rewriting its workflows.
+  The earlier proposal for it in
+  [candidates-from-hosted-services.md](roadmap/candidates-from-hosted-services.md)
+  used the number ZF-231, which was taken by then; it is ZF-245 now, and the
+  registry mirror proposed beside it is ZF-246. Slice 1 is built; the design
+  note lists what is not yet proven.
 * **17 October 2026: Version 3.13:** ZF-241 implemented: the four analyses in
   `internal/analysis`, each a viewer route under `/api/v1/analysis`, an MCP tool
   on Eli's list, a subcommand of `zoomies analyse` and a card where its question

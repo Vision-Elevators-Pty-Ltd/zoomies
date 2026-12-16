@@ -482,7 +482,7 @@ func TestADeviceRegistrationReadsTheGroupPolicyEveryTime(t *testing.T) {
 	p.RunnerGroup = h.emulatorGroup()
 	p.RunnerSettings.Devices = []string{"/dev/kvm"}
 	mint := func(name string) error {
-		_, _, err := h.c.mintCredentials(h.ctx, inst, p, name)
+		_, _, err := h.c.mintCredentials(h.ctx, inst, p, nil, name, "")
 		return err
 	}
 	if err := mint("first"); err != nil {

@@ -28,12 +28,12 @@ const RunnerDiskMB int64 = 10 * 1024
 // RunnerAsk is what one runner asks of a machine: the largest ask across the
 // enabled pools, or the fleet's default where none has said.
 type RunnerAsk struct {
-	CPUs     float64
-	MemoryMB int64
+	CPUs     float64 `json:"cpus"`
+	MemoryMB int64   `json:"memory_mb"`
 	// Pool names the pool whose figures won, empty for the default.
-	Pool string
+	Pool string `json:"pool,omitempty"`
 	// Pair is whether the ask was doubled because a slot is a pair.
-	Pair bool
+	Pair bool `json:"pair,omitempty"`
 }
 
 // DefaultRunnerAsk is the ask where neither a pool nor the fleet has said.
@@ -59,21 +59,23 @@ func AskOf(pools []*store.Pool, fleetCPUs float64, fleetMemoryMB int64) RunnerAs
 			continue
 		}
 		// A docker-in-docker slot is two containers where the pool typed its
-		// own limits; a pool that leaves its size to the host puts the pair in
-		// one slot between them and asks for no more than anybody else.
-		typed := p.Resources.CPUs > 0 || p.Resources.MemoryMB > 0
-		containers := 1
-		if typed {
-			containers = p.TypedPairFactor(nil)
+		// own limits for each; a pool that leaves its size to the host, or
+		// makes a typed figure the pair's (pair_size), puts the pair in one
+		// slot between them and asks for no more than anybody else.
+		cpuPerContainer, memoryPerContainer := p.TypedCPUPerContainer() && !p.SharesPairLimit(nil), p.TypedMemoryPerContainer() && !p.SharesPairLimit(nil)
+		anyPair = anyPair || cpuPerContainer || memoryPerContainer
+		wantCPUs, wantMemory := p.Resources.CPUs, p.Resources.MemoryMB
+		if cpuPerContainer {
+			wantCPUs *= 2
 		}
-		anyPair = anyPair || containers > 1
-		wantCPUs := p.Resources.CPUs * float64(containers)
-		wantMemory := p.Resources.MemoryMB * int64(containers)
+		if memoryPerContainer {
+			wantMemory *= 2
+		}
 		if wantCPUs > cpus {
-			cpus, cpuPair, winner = wantCPUs, containers > 1, p.Name
+			cpus, cpuPair, winner = wantCPUs, cpuPerContainer, p.Name
 		}
 		if wantMemory > memory {
-			memory, memoryPair = wantMemory, containers > 1
+			memory, memoryPair = wantMemory, memoryPerContainer
 			if winner == "" {
 				winner = p.Name
 			}

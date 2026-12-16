@@ -81,15 +81,17 @@ func doctorView(r *hosttune.Report) *DoctorView {
 
 // HostView is one agent host and the room it has left.
 type HostView struct {
-	RecoveryState string `json:"recovery_state,omitempty"`
-	Retired       bool   `json:"retired"`
+	CacheStorage  []backend.CacheStorage `json:"cache_storage,omitempty"`
+	RecoveryState string                 `json:"recovery_state,omitempty"`
+	Retired       bool                   `json:"retired"`
 	// HealthCheck is the last "Check now" asked of this host's agent, in memory
 	// only and omitted when there is nothing to say: no request, or one old
 	// enough that the page has no use for it.
-	HealthCheck *HostCheckView   `json:"health_check,omitempty"`
-	Doctor      *DoctorView      `json:"doctor,omitempty"`
-	Usage       *store.HostUsage `json:"usage,omitempty"`
-	UsageFresh  bool             `json:"usage_fresh"`
+	ImageHousekeeping *HostImageHousekeepingView `json:"image_housekeeping,omitempty"`
+	HealthCheck       *HostCheckView             `json:"health_check,omitempty"`
+	Doctor            *DoctorView                `json:"doctor,omitempty"`
+	Usage             *store.HostUsage           `json:"usage,omitempty"`
+	UsageFresh        bool                       `json:"usage_fresh"`
 	// DiskBound is true while the host has been waiting on its disk for a
 	// sustained stretch (I/O wait above 20% for ten minutes), the condition the
 	// in-memory scratch advice rests on. It is worked out here rather than
@@ -160,6 +162,11 @@ type HostView struct {
 	Tags      []scheduler.Tag    `json:"tags"`
 	SizeClass *HostSizeClassView `json:"size_class,omitempty"`
 	AutoPool  *HostAutoPoolView  `json:"auto_pool,omitempty"`
+	// RegistryMirror is what the host's agent says about its registry mirror:
+	// present when the mirror is on, with what is wrong with it in the controller's
+	// own sentences. It carries only what changes rarely. The figures move with
+	// every pull and never ride on a view or an event; they are the metrics'.
+	RegistryMirror *RegistryMirrorView `json:"registry_mirror,omitempty"`
 	// UnlimitedRunners is how many of the live runners here were created
 	// with no CPU quota -- a pool with none and defaults off, a process pool,
 	// a daemon that cannot apply one, or a row from before allocations were
@@ -237,6 +244,10 @@ type HostView struct {
 	ReservedCPUs     float64 `json:"reserved_cpus,omitempty"`
 	ReservedMemoryMB int64   `json:"reserved_memory_mb,omitempty"`
 	ReservedKnown    bool    `json:"reserved_known"`
+	// StartsUnderPressure is how many runners this host may have starting at
+	// once while its CPU is under pressure (scheduler.starts_under_pressure), so
+	// a page that explains the rule says the figure the scheduler uses.
+	StartsUnderPressure int `json:"starts_under_pressure"`
 	// MemoryBooking is how the last pass's overcommitted memory ledger saw
 	// this host: what its runners are booked for (by job history, under
 	// scheduler.memory_booking=history) against their sizes, and the machine
@@ -320,11 +331,13 @@ func (c *Controller) HostView(h *store.Host) HostView {
 	priority := scheduler.HostPriority(h)
 	out := HostView{
 		RecoveryState: h.RecoveryState(c.Now()),
+		CacheStorage:  c.cacheStorageFor(h.ID),
 		Retired:       h.Retired,
 		// Judged, not raw: the page, the problems and the metrics must read one
 		// answer about what counts.
 		Doctor:              doctorView(h.JudgedDoctor(c.Now())),
 		HealthCheck:         c.hostCheckView(h),
+		ImageHousekeeping:   c.imageHousekeepingView(h.ID),
 		ID:                  h.ID,
 		Name:                h.Name,
 		Address:             h.Address,
@@ -341,6 +354,7 @@ func (c *Controller) HostView(h *store.Host) HostView {
 		Tags:                emptySlice(scheduler.HostTags(h, c.tracksClasses())),
 		SizeClass:           c.hostSizeClassView(h),
 		AutoPool:            c.hostAutoPoolView(h),
+		RegistryMirror:      c.registryMirrorView(h.ID),
 		UnlimitedRunners:    h.UnlimitedRunners,
 		ThrottleReason:      scheduler.ThrottleReason(h),
 		AutoAdjust:          h.AutoAdjust,
@@ -414,6 +428,7 @@ func (c *Controller) HostView(h *store.Host) HostView {
 	out.CPUOvercommitPercent = max(c.cfg().Scheduler.CPUOvercommitPercent, 100)
 	out.BookingCPUs = scheduler.BookingCPUs(h, out.CPUOvercommitPercent)
 	out.ResourcesKnown = alloc.CPUsKnown || alloc.MemoryKnown || alloc.DiskKnown
+	out.StartsUnderPressure = max(c.cfg().Scheduler.StartsUnderPressure, 1)
 	if res, ok := c.reservedOn(h.ID); ok {
 		out.ReservedCPUs = res.CPUs
 		out.ReservedMemoryMB = res.MemoryMB
@@ -876,16 +891,19 @@ type RunnerView struct {
 	HostID         string            `json:"host_id"`
 	HostName       string            `json:"host_name,omitempty"`
 	State          store.RunnerState `json:"state"`
-	GitHubRunnerID int64             `json:"github_runner_id,omitempty"`
-	ContainerID    string            `json:"container_id,omitempty"`
-	Ephemeral      bool              `json:"ephemeral"`
-	Labels         []string          `json:"labels"`
-	Image          string            `json:"image,omitempty"`
-	ImageDigest    string            `json:"image_digest,omitempty"`
-	RunnerVersion  string            `json:"runner_version,omitempty"`
-	CurrentJobID   string            `json:"current_job_id,omitempty"`
-	CurrentJob     *JobView          `json:"current_job,omitempty"`
-	Message        string            `json:"message,omitempty"`
+	// Repo is the repository the runner is registered on, for a runner of a
+	// personal account; such a runner takes that repository's jobs only.
+	Repo           string   `json:"repo,omitempty"`
+	GitHubRunnerID int64    `json:"github_runner_id,omitempty"`
+	ContainerID    string   `json:"container_id,omitempty"`
+	Ephemeral      bool     `json:"ephemeral"`
+	Labels         []string `json:"labels"`
+	Image          string   `json:"image,omitempty"`
+	ImageDigest    string   `json:"image_digest,omitempty"`
+	RunnerVersion  string   `json:"runner_version,omitempty"`
+	CurrentJobID   string   `json:"current_job_id,omitempty"`
+	CurrentJob     *JobView `json:"current_job,omitempty"`
+	Message        string   `json:"message,omitempty"`
 	// FaultKind categorises why a failed runner failed, and FaultFix is what
 	// to do about it. Empty on a runner that did not fail. A runner that never
 	// took a job is the case these exist for: nothing else in the system says
@@ -974,7 +992,8 @@ type RunnerRenderer struct {
 	// needs is what the last pass found each runner's job needs, for the
 	// memory a runner is raised to for its job's history (see
 	// Controller.runnerNeeds); nil with scheduler.history_raise off.
-	needs map[string]int64
+	needs          map[string]int64
+	raiseMaxFactor float64
 }
 
 // RunnerRenderer builds the index a page of runners is rendered from.
@@ -987,7 +1006,7 @@ func (c *Controller) RunnerRenderer(ctx context.Context, runners []*store.Runner
 	if err != nil {
 		return nil, fmt.Errorf("listing hosts: %w", err)
 	}
-	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds()}
+	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds(), raiseMaxFactor: c.cfg().Scheduler.HistoryRaiseMaxFactor}
 	for _, p := range pools {
 		v.pools[p.ID] = p
 	}
@@ -1017,7 +1036,7 @@ func (c *Controller) RunnerRenderer(ctx context.Context, runners []*store.Runner
 
 // View renders one runner.
 func (v *RunnerRenderer) View(r *store.Runner) RunnerView {
-	return runnerView(r, v.pools[r.PoolID], v.hosts[r.HostID], v.jobs[r.CurrentJobID], v.needs[r.ID])
+	return runnerView(r, v.pools[r.PoolID], v.hosts[r.HostID], v.jobs[r.CurrentJobID], v.needs[r.ID], v.raiseMaxFactor)
 }
 
 // runnerView renders one runner from the rows that name it: its pool, its host
@@ -1027,7 +1046,7 @@ func (v *RunnerRenderer) View(r *store.Runner) RunnerView {
 //
 // needMB is what the runner's job is known to need where that is above what the
 // runner was created with (scheduler.history_raise), and zero otherwise.
-func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.Job, needMB int64) RunnerView {
+func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.Job, needMB int64, maxFactor float64) RunnerView {
 	poolName, hostName := "", ""
 	if pool != nil {
 		poolName = pool.Name
@@ -1043,6 +1062,7 @@ func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.
 		HostID:                r.HostID,
 		HostName:              hostName,
 		State:                 r.State,
+		Repo:                  r.Repo,
 		GitHubRunnerID:        r.GitHubRunnerID,
 		ContainerID:           r.ContainerID,
 		Ephemeral:             r.Ephemeral,
@@ -1062,7 +1082,7 @@ func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.
 		AllocatedMemoryMB:     r.AllocatedMemoryMB,
 		AllocationSource:      r.AllocationSource,
 		CPUResource:           cpuResourceView(r, pool, host),
-		MemoryResource:        memoryResourceViewFor(r, pool, host, needMB),
+		MemoryResource:        memoryResourceViewFor(r, pool, host, needMB, maxFactor),
 		Scratch:               scratchView(r),
 		CreatedAt:             r.CreatedAt,
 		CreateTaskIssuedAt:    r.CreateTaskIssuedAt,
@@ -1113,7 +1133,7 @@ func (c *Controller) RunnerViewIn(ctx context.Context, run *store.Runner, host *
 		}
 		job = j
 	}
-	return runnerView(run, pool, host, job, c.historyNeeds()[run.ID]), nil
+	return runnerView(run, pool, host, job, c.historyNeeds()[run.ID], c.cfg().Scheduler.HistoryRaiseMaxFactor), nil
 }
 
 func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResourceView {
@@ -1121,7 +1141,8 @@ func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResource
 		return nil
 	}
 	guaranteed := r.AllocatedCPUs
-	if p.DockerMode == store.DockerDinD && !p.SharesPairLimit(h) && (r.AllocationSource == store.AllocationFromPool ||
+	p = p.AsCreated(r)
+	if p.DockerMode == store.DockerDinD && !p.SharesPairLimit(h) && !p.Resources.SplitsTypedCPU() && (r.AllocationSource == store.AllocationFromPool ||
 		((r.AllocationSource == store.AllocationReduced || r.AllocationSource == store.AllocationHistory) && p.Resources.CPUs > 0)) {
 		// A fixed DinD allocation is per container and the host ledger charges
 		// both halves. An automatic allocation -- reduced or not -- is already
@@ -1177,7 +1198,7 @@ func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResource
 // rather than two list queries, because a reconcile pass publishes one event
 // per runner it touched and the fleet may be large.
 func (c *Controller) runnerView(ctx context.Context, r *store.Runner) RunnerView {
-	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds()}
+	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds(), raiseMaxFactor: c.cfg().Scheduler.HistoryRaiseMaxFactor}
 	if p, err := c.st.GetPool(ctx, r.PoolID); err == nil {
 		v.pools[p.ID] = p
 	}
@@ -1537,6 +1558,9 @@ func PoolSizing(p *store.Pool) string {
 	if p.SizeFromProfile {
 		return SizingProfile
 	}
+	// Automatic, not CPUFromHost: a pool that types only its memory stays "fixed"
+	// here, because the editor turns "elastic" into an automatic draft and
+	// that sends no memory, so saving any other setting would drop the limit.
 	if p.Automatic() && p.CPUBurst.Enforces() {
 		return SizingElastic
 	}
@@ -1738,7 +1762,9 @@ func poolStartLadderWarning(p *store.Pool, cfg *config.Config) (Problem, bool) {
 // installation registers runners only that repository's jobs can reach, so
 // there the cache is as private as it looks.
 func cacheSharingWarning(p *store.Pool, inst *store.Installation) (Problem, bool) {
-	if inst == nil || inst.TargetType == store.TargetRepo {
+	// A personal account's runners are registered on the repository of their
+	// job, so they are as private as a repository installation's.
+	if inst == nil || inst.TargetType == store.TargetRepo || inst.Personal() {
 		return Problem{}, false
 	}
 	if !p.Cache.Enabled || p.Cache.Scope != store.CacheScopeRepository {
@@ -1776,9 +1802,14 @@ type InstallationView struct {
 	InstallationID int64            `json:"installation_id"`
 	Target         string           `json:"target"`
 	TargetType     store.TargetType `json:"target_type"`
-	APIBaseURL     string           `json:"api_base_url"`
-	AppSlug        string           `json:"app_slug,omitempty"`
-	WebURL         string           `json:"web_url,omitempty"`
+	// AccountType is what GitHub says the target's account is, "organization"
+	// or "user", and absent until the first credential check has asked. A
+	// personal account's runners are registered on its repositories one at a
+	// time, which is worth saying on the page that lists it.
+	AccountType store.AccountType `json:"account_type,omitempty"`
+	APIBaseURL  string            `json:"api_base_url"`
+	AppSlug     string            `json:"app_slug,omitempty"`
+	WebURL      string            `json:"web_url,omitempty"`
 	// SettingsURL is the App's own settings page on GitHub. It is carried on
 	// every installation, not only on the one the connect flow just created,
 	// because the one thing a manifest cannot do is set the App's avatar --
@@ -1804,6 +1835,7 @@ func NewInstallationView(i *store.Installation, pools int) InstallationView {
 		InstallationID: i.InstallationID,
 		Target:         i.Target,
 		TargetType:     i.TargetType,
+		AccountType:    i.AccountType,
 		APIBaseURL:     i.APIBaseURL,
 		AppSlug:        i.AppSlug,
 		WebURL:         github.WebURLForAPI(i.APIBaseURL),
@@ -1819,10 +1851,11 @@ func NewInstallationView(i *store.Installation, pools int) InstallationView {
 }
 
 // settingsOrgOf names the organisation an App's settings live under, which is
-// the target for an org App and nothing at all for a repo App: GitHub answers
-// the wrong one with a 404 rather than a redirect.
+// the target for an org App and nothing at all for a repo App or one on a
+// personal account: GitHub answers the wrong one with a 404 rather than a
+// redirect.
 func settingsOrgOf(i *store.Installation) string {
-	if i.TargetType == store.TargetOrg {
+	if i.Organisation() {
 		return i.Target
 	}
 	return ""

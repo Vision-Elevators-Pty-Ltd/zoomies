@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/eyupio/zoomies/internal/store"
 )
 
 // The web UI does not show bind.public_no_tls, because a fleet behind
@@ -249,8 +252,9 @@ func TestQuietDangerousValuesAreNamed(t *testing.T) {
 		// fleet broke spends the installation's GitHub minutes with nobody
 		// asking, so a deployment should read it at startup rather than find
 		// it on a bill.
-		{"jobs re-run without asking", "scheduler.auto_rerun_on", func(c *Config) {
+		{"jobs re-run many times without asking", "scheduler.auto_rerun_on", func(c *Config) {
 			c.Scheduler.AutoRerun = true
+			c.Scheduler.AutoRerunLimit = 3
 		}},
 	}
 	for _, tc := range cases {
@@ -270,6 +274,19 @@ func TestQuietDangerousValuesAreNamed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The warning cannot be dismissed, so it is raised only for a limit high
+// enough to matter; the default of one re-run, and two, are a reasonable bound.
+func TestAutoRerunWithAReasonableLimitDrawsNoWarning(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		c := Default()
+		c.Scheduler.AutoRerun = true
+		c.Scheduler.AutoRerunLimit = limit
+		if hasCode(c.Validate(), "scheduler.auto_rerun_on") {
+			t.Fatalf("a limit of %d drew scheduler.auto_rerun_on", limit)
+		}
 	}
 }
 
@@ -1182,5 +1199,46 @@ func TestTheStartChargeIsRefusedOutsideItsRangeAndWarnedBelowOneHundred(t *testi
 		if got := hasCode(f, "scheduler.start_charge_reduced"); got != tc.warn {
 			t.Errorf("%d%% warned = %v, want %v", tc.percent, got, tc.warn)
 		}
+	}
+}
+
+func TestHistoryRaiseMaxFactor(t *testing.T) {
+	isolateEnvironment(t)
+	const key = "scheduler.history_raise_max_factor"
+	const env = "ZOOMIES_HISTORY_RAISE_MAX_FACTOR"
+	if got := Default().Scheduler.HistoryRaiseMaxFactor; got != 1.25 {
+		t.Fatalf("default = %g", got)
+	}
+	setting, ok := SettingForEnv(env)
+	if !ok || setting.Key != key || setting.Kind != KindFloat || !setting.Live {
+		t.Fatalf("unexpected registration: %+v", setting)
+	}
+	for _, v := range []float64{0, 0.99, 1, 1.25, 1.625, 2, 2.001, math.NaN(), math.Inf(1)} {
+		c := Default()
+		c.Scheduler.HistoryRaiseMaxFactor = v
+		if invalid := hasCode(c.Validate(), key); invalid == (v >= 1 && v <= 2) {
+			t.Errorf("factor %g: validation error = %v", v, invalid)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "zoomies.yaml")
+	if err := os.WriteFile(path, []byte("scheduler:\n  history_raise_max_factor: 1.375\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil || c.Scheduler.HistoryRaiseMaxFactor != 1.375 {
+		t.Fatalf("loading YAML factor: %v", err)
+	}
+	row, err := EncodeStored(setting, 1.5, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []store.InstanceSetting{row}
+	if _, err = c.Rebuild(rows, nil); err != nil || c.Scheduler.HistoryRaiseMaxFactor != 1.5 {
+		t.Fatalf("stored factor = %g, err = %v", c.Scheduler.HistoryRaiseMaxFactor, err)
+	}
+	t.Setenv(env, "1.625")
+	_, err = c.Rebuild(rows, nil)
+	if err != nil || c.Scheduler.HistoryRaiseMaxFactor != 1.625 {
+		t.Fatalf("loading override: %v", err)
 	}
 }

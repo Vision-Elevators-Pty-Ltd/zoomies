@@ -173,7 +173,11 @@ type memoryRules struct {
 // the way it has to be, which is Linux's procfs; elsewhere there is nothing to
 // check a loan against, and a loan that cannot be checked is not made.
 func (a *Agent) features() []string {
-	out := []string{FeatureElasticCPU, FeatureToolCacheFill, FeatureTmpfs, FeatureDaemonShare, FeatureDinDSharedLimit, FeatureIdleWorkerGuard}
+	out := []string{FeatureCacheMaintenance, FeatureElasticCPU, FeatureToolCacheFill, FeatureTmpfs, FeatureDaemonShare, FeaturePairSize, FeatureDinDSharedLimit, FeatureIdleWorkerGuard}
+	out = append(out, FeatureDevices)
+	if a.opts.DevicesOnly {
+		out = append(out, FeatureDevicesOnly)
+	}
 	// Last, so the order the other flags have always had does not move. The
 	// flag follows the monitor's own ability to run the checks, never the
 	// report it last published: a container's report says container=false when
@@ -202,11 +206,32 @@ func (a *Agent) features() []string {
 	if a.selfUpdateReady() {
 		out = append(out, FeatureSelfUpdate)
 	}
-	out = append(out, FeatureDevices)
-	if a.opts.DevicesOnly {
-		out = append(out, FeatureDevicesOnly)
+	if a.imageHousekeeper() != nil {
+		out = append(out, FeatureImageHousekeeping)
+	}
+	if a.canRunMergeWorker() {
+		out = append(out, FeatureMergeWorker)
 	}
 	return out
+}
+
+// canRunMergeWorker reports whether any registered backend can run the
+// one-shot worker image. The flag is about the backend, not about a pool or a
+// host's current load: a merge names no runner and needs no free slot.
+func (a *Agent) canRunMergeWorker() bool {
+	if a.opts.Backends == nil {
+		return false
+	}
+	for _, kind := range a.opts.Backends.Kinds() {
+		b, err := a.opts.Backends.Get(kind)
+		if err != nil {
+			continue
+		}
+		if _, ok := b.(backend.MergeWorkerRunner); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // applyMemoryDirective replaces the valve's rules with the heartbeat's. A

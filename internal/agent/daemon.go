@@ -139,6 +139,9 @@ type HostDoctor interface {
 
 // Options configures an Agent.
 type Options struct {
+	// StopFreeGiB pauses new runner admission below this reserve; zero disables it.
+	StopFreeGiB float64
+	diskSpace   func(string) (int64, int64, bool)
 	// Doctor is enabled by production wiring; tests inject a fake or leave it nil.
 	// Production passes a *hosttune.Monitor, whose methods are all safe on a
 	// nil receiver, because a typed nil inside an interface is not a nil
@@ -183,8 +186,9 @@ type Options struct {
 	// BootstrapCPUGrace preserves normal quotas before host-pressure reductions.
 	BootstrapCPUGrace time.Duration
 	// DockerBuildCacheMB targets unused host Docker builder cache; 0 disables it.
-	DockerBuildCacheMB int
-	Logger             *slog.Logger
+	DockerBuildCacheMB      int
+	DockerImageHousekeeping bool
+	Logger                  *slog.Logger
 	// Clock is injectable so tests do not have to sleep.
 	Clock func() time.Time
 	// RandomFloat64 supplies jitter draws; nil uses the concurrency-safe system source.
@@ -246,11 +250,8 @@ type Options struct {
 //
 // Everything it does is outbound. Nothing dials an agent.
 type Agent struct {
-	mutationsPaused atomic.Bool
-	// workingSetSamplingOff is the controller's word (scheduler.working_set_sampling
-	// = off) that the 10-second working-set readings stop; the full stats
-	// samples go on as before.
-	workingSetSamplingOff atomic.Bool
+	mutationsPaused       atomic.Bool
+	imageHousekeeping     sync.Mutex
 	boostRenewedAt        time.Time
 	usageSampler          machine.UsageSampler
 	opts                  Options
@@ -258,6 +259,7 @@ type Agent struct {
 	tr                    Transport
 	clock                 func() time.Time
 	heartbtI              time.Duration
+	workingSetSamplingOff atomic.Bool
 	// retention is Options.FinishedRetention: how long a finished runner's
 	// workload outlives its report before the reconciler deletes it.
 	retention time.Duration
@@ -279,8 +281,9 @@ type Agent struct {
 	// own. Such a create holds its turn until the sidecar's daemon answers,
 	// seconds on a busy host, and a runner that starts no daemon used to wait
 	// behind every one of them for a create that takes a fraction of that.
-	// Each lane still starts one runner at a time, so at most one daemon is
-	// initialising on the host.
+	// The other lane starts one runner at a time; this one as many as the
+	// controller's scheduler.starts_under_pressure says, one by default, so
+	// by default at most one daemon is initialising on the host.
 	dindStartup startupQueue
 	warmed      map[warmKey]warmResult
 	// fill runs tool cache fills one at a time: two pools' fills at once are
@@ -718,7 +721,9 @@ func (a *Agent) Join(ctx context.Context, joinToken string) error {
 		Version:         version.Version,
 		Features:        a.features(),
 		Labels:          a.opts.Labels,
-		Backends:        infos,
+		// Paused for disk already, so that a host restarted below its reserve is
+		// not placeable until its first heartbeat says so.
+		Backends: a.diskBackends(infos, a.diskPause()),
 		// A host that has joined before proves it is itself with the token it
 		// still holds, which is what lets it reclaim its own row rather than
 		// being refused as a name collision. A first join has none, and sending
@@ -1015,6 +1020,8 @@ func (a *Agent) run(ctx context.Context) error {
 	} else {
 		a.shutdown(ctx)
 	}
+	// After the drain, so a task that was finishing could still use them.
+	a.opts.Backends.Close()
 	return err
 }
 
@@ -1081,6 +1088,10 @@ func (a *Agent) heartbeatLoop(ctx context.Context) error {
 }
 
 func (a *Agent) heartbeat(ctx context.Context) error {
+	return a.sendHeartbeat(ctx, nil)
+}
+
+func (a *Agent) sendHeartbeat(ctx context.Context, imageProtection *[]string) error {
 	hctx, cancel := context.WithTimeout(ctx, reportTimeout)
 	defer cancel()
 
@@ -1091,25 +1102,33 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	total, free := a.workDirSpace()
 	update, delivery := a.updateReport()
 	features := a.features()
+	// Measured once, and as late as it can be, so that the beat carries the
+	// freshest figure and the field and the overlay on the backends below cannot
+	// disagree about a disk that is changing under them.
+	pause := a.diskPause()
 	resp, err := a.tr.Heartbeat(hctx, HeartbeatRequest{
-		Doctor:            a.latestDoctor(ctx),
-		Usage:             a.hostUsage(infos, cpus, memoryMB),
-		ProtocolVersion:   ProtocolVersion,
-		Features:          features,
-		Capacity:          a.opts.Capacity,
-		Version:           version.Version,
-		CPUs:              cpus,
-		MemoryMB:          memoryMB,
-		CPUMHz:            m.CPUMHz,
-		MemoryMTs:         m.MemoryMTs,
-		DiskKind:          m.DiskKind,
-		DiskTotalMB:       total,
-		DiskFreeMB:        free,
-		Backends:          infos,
-		Runners:           runners,
-		Runtime:           a.runtimeReport(),
-		Update:            update,
-		UpdateUnsupported: string(a.updateUnsupported(features, infos)),
+		Doctor:                 a.latestDoctor(ctx),
+		Usage:                  a.hostUsage(infos, cpus, memoryMB),
+		ProtocolVersion:        ProtocolVersion,
+		Features:               features,
+		Capacity:               a.opts.Capacity,
+		Version:                version.Version,
+		CPUs:                   cpus,
+		MemoryMB:               memoryMB,
+		CPUMHz:                 m.CPUMHz,
+		MemoryMTs:              m.MemoryMTs,
+		DiskKind:               m.DiskKind,
+		DiskTotalMB:            total,
+		DiskFreeMB:             free,
+		Backends:               a.diskBackends(infos, pause),
+		Runners:                runners,
+		Runtime:                a.runtimeReport(),
+		Update:                 update,
+		UpdateUnsupported:      string(a.updateUnsupported(features, infos)),
+		Caches:                 a.opts.Backends.CacheStats(),
+		RegistryMirror:         a.opts.Backends.RegistryMirrorReport(),
+		DiskPause:              pause,
+		RequestImageProtection: imageProtection != nil,
 	})
 	if err != nil {
 		a.expireBoosts(ctx)
@@ -1132,6 +1151,14 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	// The beat carried every runner the agent tracks, so the controller now
 	// knows how each finished one ended, and its workload may go.
 	a.mutationsPaused.Store(resp.MutationsPaused)
+	if imageProtection != nil && resp.OK && !resp.MutationsPaused && !resp.Incompatible {
+		*imageProtection = resp.ImageProtection
+	}
+	if !resp.MutationsPaused && !resp.Incompatible {
+		a.opts.Backends.SetCachePolicies(resp.CachePolicies)
+	} else {
+		a.opts.Backends.SetCachePolicies(nil)
+	}
 	a.workingSetSamplingOff.Store(resp.WorkingSetSamplingOff)
 	a.markReported(runners)
 
@@ -1189,6 +1216,10 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		a.applyResourceDirectives(hctx, resp.Throttle, resp.ElasticCPU)
 		a.applyMemoryDirective(resp.ElasticMemory)
 	}
+
+	// Set on every beat, as the throttle is, so a changed setting reaches the
+	// lane without a restart and an agent that restarted picks it up again.
+	a.dindStartup.setWidth(resp.DinDStartsAtOnce)
 
 	if resp.ResyncRequested {
 		// The controller restarted and lost its cache, so re-probe rather than
@@ -1463,6 +1494,13 @@ func (a *Agent) dispatch(ctx context.Context, task Task) {
 			a.runLogTask(ctx, task)
 		}()
 		return
+	case TaskImageHousekeeping:
+		a.tasks.Add(1)
+		go func() {
+			defer a.tasks.Done()
+			a.handleImageHousekeeping(ctx, task)
+		}()
+		return
 	case TaskCheckHost:
 		// A check is neither lifecycle work nor a runner's: it must answer on a
 		// full or cordoned host alike, and in a capacity slot it would stop
@@ -1471,6 +1509,17 @@ func (a *Agent) dispatch(ctx context.Context, task Task) {
 		go func() {
 			defer a.tasks.Done()
 			a.handleCheckHost(ctx, task)
+		}()
+		return
+	case TaskMergeConflict:
+		// A merge is one short container run and names no runner. It is not
+		// lifecycle work, so a failure cannot mark a runner failed, and a
+		// cordoned host may still merge: cordoning stops new jobs, not the
+		// repair of one already open.
+		a.tasks.Add(1)
+		go func() {
+			defer a.tasks.Done()
+			a.handleMergeConflict(ctx, task)
 		}()
 		return
 	case TaskFillToolCache:
@@ -1686,8 +1735,24 @@ func validateTask(task Task) error {
 		if len(task.Tools) == 0 {
 			return errors.New("fill_tool_cache task names no toolchains to fill")
 		}
-	case TaskCheckHost:
+	case TaskCheckHost, TaskImageHousekeeping:
 		// Nothing to check beyond the ID: it names no runner and carries no spec.
+	case TaskMergeConflict:
+		if task.MergeID == "" {
+			return errors.New("merge_conflict task has no attempt ID, so its repository cannot be pulled")
+		}
+		if task.MergeImage == "" {
+			return errors.New("merge_conflict task names no worker image to run")
+		}
+		for name, id := range map[string]string{
+			"merge ancestor": task.MergeAncestor,
+			"merge base":     task.MergeBase,
+			"merge head":     task.MergeHead,
+		} {
+			if id == "" {
+				return fmt.Errorf("merge_conflict task has no %s commit id, so the worker has nothing to merge", name)
+			}
+		}
 	case TaskUpdateAgent:
 		// The controller never sends a malformed one; these appear in the agent's
 		// log only if something else is speaking for it. An update with no ID has
@@ -1837,6 +1902,23 @@ func (a *Agent) handleCreate(ctx context.Context, task Task, release func()) {
 		return
 	}
 
+	// Only a runner this host does not already have costs disk, so the reserve
+	// is checked here, after the redelivery answer above. Refusing earlier
+	// would report a live runner as failed when its create came round again
+	// below the reserve.
+	if why := a.diskRefusal(); why != "" {
+		release()
+		// The controller learns of the pause from a heartbeat, and the next one
+		// may be most of a minute away. Every create it sends until then is
+		// refused here and counted as a start failure, which backs the whole
+		// pool off, its healthy hosts included. So it is told now.
+		if err := a.heartbeat(ctx); err != nil {
+			a.log.Warn("could not tell the controller that new runners are paused for disk; it learns at the next heartbeat", "error", err)
+		}
+		a.reportFailure(ctx, task, why, store.FaultBackend)
+		return
+	}
+
 	// The agent's own work directory is deliberately not handed to the
 	// backend as the runner's. For a container backend a spec WorkDir is bind
 	// mounted over the runner's _work, and the agent's directory is the wrong
@@ -1893,9 +1975,11 @@ func (a *Agent) handleCreate(ctx context.Context, task Task, release func()) {
 	}
 	now := a.now()
 	resources := spec.Resources
-	if (kind == store.BackendDocker || kind == store.BackendPodman) && spec.DockerMode == store.DockerDinD && spec.ResourcesSource == store.AllocationFromHost {
+	if (kind == store.BackendDocker || kind == store.BackendPodman) && spec.DockerMode == store.DockerDinD {
 		// Match the per-container labels used after adoption. Keeping the
-		// whole slot here doubled both quotas when a throttle was restored.
+		// whole slot here doubled both quotas when a throttle was restored. A
+		// typed size is the runner's own half too: whole unless the pool made it
+		// the pair's (pair_size), and the runner's part where it did.
 		resources, _ = backend.PairLimits(spec)
 	}
 	handle = created.Handle

@@ -55,7 +55,7 @@ func (f *fakeFactory) For(_ context.Context, inst *store.Installation, pem []byt
 // served from an httptest listener so that every test exercises the same
 // middleware chain a browser would.
 type harness struct {
-	t    *testing.T
+	t    testing.TB
 	srv  *httptest.Server
 	api  *Server
 	ctrl *controller.Controller
@@ -132,7 +132,7 @@ func (c *logCapture) text() string {
 	return strings.Join(c.sink.lines, "\n")
 }
 
-func testConfig(t *testing.T) *config.Config {
+func testConfig(t testing.TB) *config.Config {
 	t.Helper()
 	cfg := config.Default()
 	cfg.Server.Bind = "127.0.0.1:0"
@@ -147,12 +147,12 @@ func testConfig(t *testing.T) *config.Config {
 	return cfg
 }
 
-func newHarness(t *testing.T, opts ...func(*config.Config)) *harness {
+func newHarness(t testing.TB, opts ...func(*config.Config)) *harness {
 	t.Helper()
 	return newHarnessWithProviders(t, []provider.Factory{provider.NewFakeFactory()}, opts...)
 }
 
-func newHarnessWithProviders(t *testing.T, factories []provider.Factory, opts ...func(*config.Config)) *harness {
+func newHarnessWithProviders(t testing.TB, factories []provider.Factory, opts ...func(*config.Config)) *harness {
 	t.Helper()
 	ctx := context.Background()
 
@@ -339,7 +339,7 @@ func (h *harness) do(req request) *response {
 }
 
 // json decodes a response body, failing the test when it is not JSON.
-func (r *response) json(t *testing.T) map[string]any {
+func (r *response) json(t testing.TB) map[string]any {
 	t.Helper()
 	var out map[string]any
 	if err := json.Unmarshal(r.body, &out); err != nil {
@@ -348,7 +348,7 @@ func (r *response) json(t *testing.T) map[string]any {
 	return out
 }
 
-func (r *response) into(t *testing.T, v any) {
+func (r *response) into(t testing.TB, v any) {
 	t.Helper()
 	if err := json.Unmarshal(r.body, v); err != nil {
 		t.Fatalf("decoding response (status %d): %v\nbody: %s", r.status, err, truncate(r.body))
@@ -357,7 +357,7 @@ func (r *response) into(t *testing.T, v any) {
 
 // errorCode returns the code of an error envelope, or "" when the body is not
 // one.
-func (r *response) errorCode(t *testing.T) string {
+func (r *response) errorCode(t testing.TB) string {
 	t.Helper()
 	var env errorEnvelope
 	if err := json.Unmarshal(r.body, &env); err != nil {
@@ -366,7 +366,7 @@ func (r *response) errorCode(t *testing.T) string {
 	return env.Error.Code
 }
 
-func (r *response) errorMessage(t *testing.T) string {
+func (r *response) errorMessage(t testing.TB) string {
 	t.Helper()
 	var env errorEnvelope
 	if err := json.Unmarshal(r.body, &env); err != nil {
@@ -382,7 +382,7 @@ func truncate(b []byte) string {
 	return string(b)
 }
 
-func (r *response) mustStatus(t *testing.T, want int, what string) {
+func (r *response) mustStatus(t testing.TB, want int, what string) {
 	t.Helper()
 	if r.status != want {
 		t.Fatalf("%s: status %d, want %d\nbody: %s", what, r.status, want, truncate(r.body))
@@ -833,6 +833,7 @@ func routeTable(ids fixtureIDs) []route {
 		{method: "POST", path: "/api/v1/pools/validate", role: store.RoleOperator, body: map[string]any{}, action: auth.ActionPoolsWrite},
 		{method: "GET", path: "/api/v1/pools/platforms", role: store.RoleViewer, action: auth.ActionPoolsRead},
 		{method: "GET", path: "/api/v1/pools/defaults", role: store.RoleViewer, action: auth.ActionPoolsRead},
+		{method: "GET", path: "/api/v1/pools/performance", role: store.RoleViewer, action: auth.ActionPoolsRead},
 		{method: "GET", path: "/api/v1/pools/export", role: store.RoleViewer, action: auth.ActionPoolsRead},
 		{method: "POST", path: "/api/v1/pools/import", role: store.RoleOperator, body: map[string]any{"dry_run": true}, action: auth.ActionPoolsWrite},
 		{method: "GET", path: "/api/v1/pools/" + ids.pool, role: store.RoleViewer, action: auth.ActionPoolsRead},
@@ -907,9 +908,13 @@ func routeTable(ids fixtureIDs) []route {
 		{method: "DELETE", path: "/api/v1/jobs/" + ids.job + "/acknowledge", role: store.RoleOperator, action: auth.ActionJobsAcknowledge},
 
 		{method: "GET", path: "/api/v1/diagnostics/bundle", role: store.RoleAdmin, action: auth.ActionDiagnosticsRead},
+		{method: "GET", path: "/api/v1/diagnostics/cpu-profile?seconds=1", role: store.RoleAdmin, action: auth.ActionDiagnosticsRead},
 
 		{method: "GET", path: "/api/v1/backups", role: store.RolePlatform, action: auth.ActionBackupsRead},
 		{method: "POST", path: "/api/v1/backups", role: store.RolePlatform, action: auth.ActionBackupsWrite},
+		// What is in the state directory is read with the backups list's own
+		// permission: the names of the copies in it are what that list shows.
+		{method: "GET", path: "/api/v1/storage", role: store.RolePlatform, action: auth.ActionBackupsRead},
 		{method: "GET", path: "/api/v1/transfers/preparation", role: store.Roles()[len(store.Roles())-1], action: auth.ActionBackupsRead},
 		{method: "POST", path: "/api/v1/transfers/preparation", role: store.Roles()[len(store.Roles())-1], action: auth.ActionBackupsRestore},
 		{method: "DELETE", path: "/api/v1/transfers/preparation", role: store.Roles()[len(store.Roles())-1], action: auth.ActionBackupsRestore},
@@ -953,12 +958,15 @@ func routeTable(ids fixtureIDs) []route {
 		{method: "GET", path: "/api/v1/hosts", role: store.RoleViewer, action: auth.ActionHostsRead},
 
 		{method: "GET", path: "/api/v1/hosts/samples", role: store.RoleViewer, action: auth.ActionHostsRead},
+		{method: "GET", path: "/api/v1/controller/machine", role: store.RolePlatform, action: auth.ActionControllerRead},
+		{method: "GET", path: "/api/v1/controller/load", role: store.RolePlatform, action: auth.ActionControllerRead},
 		{method: "GET", path: "/api/v1/hosts/" + ids.host, role: store.RoleViewer, action: auth.ActionHostsRead},
 		{method: "GET", path: "/api/v1/hosts/" + ids.host + "/recommendation", role: store.RoleViewer, action: auth.ActionHostsRead},
 		{method: "PATCH", path: "/api/v1/hosts/" + ids.host, role: store.RoleOperator, body: map[string]any{}, action: auth.ActionHostsWrite},
 		{method: "POST", path: "/api/v1/hosts/" + ids.host + "/cordon", role: store.RoleOperator, action: auth.ActionHostsCordon,
 			body: map[string]any{"cordoned": false}},
 		{method: "POST", path: "/api/v1/hosts/" + ids.host + "/health-check", role: store.RoleOperator, action: auth.ActionHostsCheck},
+		{method: "POST", path: "/api/v1/hosts/" + ids.host + "/image-housekeeping", role: store.RoleAdmin, action: auth.ActionHostsHousekeeping},
 		{method: "POST", path: "/api/v1/hosts/" + ids.host + "/update", role: store.RoleAdmin, action: auth.ActionHostsUpdate},
 		{method: "POST", path: "/api/v1/hosts/" + ids.host + "/throttle/clear", role: store.RoleOperator, action: auth.ActionHostsWrite},
 		{method: "POST", path: "/api/v1/hosts/" + ids.host + "/priority-check", role: store.RoleOperator, action: auth.ActionHostsWrite},
@@ -1007,6 +1015,15 @@ func routeTable(ids fixtureIDs) []route {
 		{method: "PUT", path: "/api/v1/assistant/repairs/policy", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
 		{method: "GET", path: "/api/v1/assistant/repairs/automatic", role: store.RoleAdmin, action: auth.ActionAssistantRead},
 		{method: "POST", path: "/api/v1/assistant/repairs/automatic/stop", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
+		{method: "GET", path: "/api/v1/assistant/repairs/watches/repositories", role: store.RoleAdmin, action: auth.ActionAssistantRead},
+		{method: "POST", path: "/api/v1/assistant/repairs/watches/repositories", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
+		{method: "POST", path: "/api/v1/assistant/repairs/watches/repositories/erwr_nosuch/pause", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
+		{method: "POST", path: "/api/v1/assistant/repairs/watches/repositories/erwr_nosuch/resume", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
+		{method: "GET", path: "/api/v1/assistant/repairs/watches", role: store.RoleAdmin, action: auth.ActionAssistantRead},
+		{method: "POST", path: "/api/v1/assistant/repairs/watches", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
+		{method: "POST", path: "/api/v1/assistant/repairs/watches/erw_nosuch/pause", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
+		{method: "POST", path: "/api/v1/assistant/repairs/watches/erw_nosuch/resume", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
+		{method: "POST", path: "/api/v1/assistant/repairs/watches/erw_nosuch/stop", role: store.RoleAdmin, action: auth.ActionAssistantWrite, body: map[string]any{}},
 		{method: "PUT", path: "/api/v1/assistant/repairs/identity", role: store.RoleAdmin, action: auth.ActionUsersWrite, body: map[string]any{}},
 		{method: "POST", path: "/api/v1/assistant/chat", role: store.RoleAdmin, action: auth.ActionAssistantChat,
 			body: map[string]any{"messages": []any{}}},
@@ -1157,6 +1174,7 @@ func (h *harness) fixtures() fixtureIDs {
 // may reach -- the fence and the backups -- are the ones that would otherwise
 // silently fall back to an administrator.
 func TestRouteAuthorisation(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	ids := h.fixtures()
 
@@ -1232,6 +1250,7 @@ func TestRouteAuthorisation(t *testing.T) {
 // scope: if the role gate fired instead, the message would name a role and the
 // assertion below would catch it.
 func TestScopedTokenRouteAuthorisation(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	ids := h.fixtures()
 
@@ -1489,7 +1508,8 @@ func normalisePath(p string) string {
 		if strings.HasPrefix(part, "ins_") || strings.HasPrefix(part, "pool_") ||
 			strings.HasPrefix(part, "run_") || strings.HasPrefix(part, "host_") ||
 			strings.HasPrefix(part, "job_") || strings.HasPrefix(part, "cmp_") || strings.HasPrefix(part, "opv_") || strings.HasPrefix(part, "opc_") || strings.HasPrefix(part, "opr_") || strings.HasPrefix(part, "ops_") || strings.HasPrefix(part, "kfp_") || strings.HasPrefix(part, "prv_") ||
-			strings.HasPrefix(part, "mach_") || strings.HasPrefix(part, "zoomies-") || part == "missing" {
+			strings.HasPrefix(part, "mach_") || strings.HasPrefix(part, "erw_") || strings.HasPrefix(part, "erwr_") ||
+			strings.HasPrefix(part, "zoomies-") || part == "missing" {
 			parts[i] = "{id}"
 		}
 	}

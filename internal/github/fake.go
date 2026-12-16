@@ -33,19 +33,28 @@ import (
 type FakeGitHub struct {
 	srv *httptest.Server
 
+	// archives is what a commit's tarball holds, keyed by "repo@commit".
+	archiveMu sync.Mutex
+	archives  map[string]*fakeArchive
+
 	mu             sync.Mutex
 	appID          int64
 	installationID int64
 	appSlug        string
 	appName        string
 	appOwner       string
-	permissions    map[string]string
+	// accountType is GitHub's "Organization" or "User" for the account the App
+	// is installed on.
+	accountType string
+	permissions map[string]string
 	// repositorySelection is GitHub's "all" or "selected".
 	repositorySelection string
 	events              []string
 
 	nextRunnerID int64
 	runners      []*Runner
+	// labelRemovals is every runner whose custom labels were taken off, in order.
+	labelRemovals []int64
 
 	// repairActors is what the repair flow's collaborators-permission read
 	// finds per login. GitHub serves that read for any collaborator, and
@@ -128,6 +137,7 @@ func NewFake() *FakeGitHub {
 		appSlug:             "zoomies-fake",
 		appName:             "Zoomies Fake",
 		appOwner:            "acme",
+		accountType:         "Organization",
 		repositorySelection: "all",
 		// What an App created with the migration option is granted, which is what
 		// the manifest in manifest.go asks for when it is asked to, along with
@@ -182,6 +192,15 @@ func (f *FakeGitHub) AppID() int64 { return f.appID }
 // InstallationID is the installation ID the fake serves.
 func (f *FakeGitHub) InstallationID() int64 { return f.installationID }
 
+// PersonalClient returns a Client for a personal account covered as a whole,
+// and makes the fake answer as GitHub does for one.
+func (f *FakeGitHub) PersonalClient(login string) Client {
+	f.SetAccountType("User")
+	c := f.Client(login, store.TargetOrg).(*appClient)
+	c.personal = true
+	return c
+}
+
 // Client returns a Client wired to this fake for the given target. It is the
 // quickest way for a test to get a working github.Client.
 func (f *FakeGitHub) Client(target string, kind store.TargetType) Client {
@@ -193,10 +212,24 @@ func (f *FakeGitHub) Client(target string, kind store.TargetType) Client {
 		panic("github: fake: " + err.Error())
 	}
 	ac := newAppClient(c, c, target, kind, f.installationID, "https://github.com")
+	// The archive read takes two transports in production, the installation one
+	// and a bare one for the storage the API redirects to. A client from the
+	// fake has both, so a test exercises that split rather than a shortcut.
+	ac.http = &http.Client{Transport: f.srv.Client().Transport, Timeout: time.Minute}
+	ac.archiveHTTP = &http.Client{Transport: f.srv.Client().Transport, Timeout: time.Minute}
 	// Kennel Club's reads go through the conditional client in production, so a
 	// test of them must too, or it would pass while the real path was broken.
 	ac.enableConditionalReads(newConditionalCache(conditionalCacheBytes), "fake|"+strconv.FormatInt(f.installationID, 10))
 	return ac
+}
+
+// SetAccountType sets GitHub's "Organization" or "User" for the account the
+// App is installed on. A "User" account answers runner requests the way a
+// personal account does: nothing at the account, everything at a repository.
+func (f *FakeGitHub) SetAccountType(kind string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.accountType = kind
 }
 
 // SetRepositorySelection sets GitHub's "all" or "selected", so a test can
@@ -264,6 +297,17 @@ func (f *FakeGitHub) SetRunnerGroupPublicAccess(name string, allowed bool) {
 			return
 		}
 	}
+}
+
+// AddRepoRunner registers a runner on one repository of a personal account,
+// the way AddRunner does on the target.
+func (f *FakeGitHub) AddRepoRunner(repo, name string, labels []string) Runner {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addRepoLocked(repo)
+	r := f.addRunnerLocked(name, labels, false)
+	r.Repo = repo
+	return *r
 }
 
 // SetRunnerGroupRestrictedToWorkflows changes whether GitHub reports a group
@@ -397,6 +441,20 @@ func (f *FakeGitHub) CompleteJob(jobID int64, conclusion string) {
 	}
 }
 
+// CompleteJobKeepingStatus finishes a job the way GitHub's record of one is
+// sometimes left: with a conclusion and a completion time, but its status
+// still in_progress.
+func (f *FakeGitHub) CompleteJobKeepingStatus(jobID int64, conclusion string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if j := f.findJobLocked(jobID); j != nil {
+		now := time.Now().UTC()
+		j.runStatus = string(store.JobCompleted)
+		j.Conclusion = conclusion
+		j.CompletedAt = &now
+	}
+}
+
 // SetWorkflowRunState changes the run record independently of its jobs. That
 // distinction lets controller tests prove that one cancelled stage does not
 // fan cancellation out to the rest of the workflow.
@@ -491,6 +549,10 @@ func (f *FakeGitHub) handler() http.Handler {
 	mux.HandleFunc("POST /app/installations/{id}/access_tokens", f.createInstallationToken)
 	mux.HandleFunc("GET /installation/repositories", f.listInstallationRepos)
 	mux.HandleFunc("GET /rate_limit", f.getRateLimit)
+	// A commit's archive: the API redirects to storage, and storage refuses a
+	// request that carries a credential, as the two-request split demands.
+	mux.HandleFunc("GET /repos/{owner}/{repo}/tarball/{ref}", f.serveTarball)
+	mux.HandleFunc("GET /archives/{owner}/{repo}/{ref}", f.serveArchive)
 	// The repair flow's identity read. Served like the rest of the fake: a
 	// login nobody registered is not a collaborator GitHub would tell us
 	// about either.
@@ -506,6 +568,8 @@ func (f *FakeGitHub) handler() http.Handler {
 	mux.HandleFunc("GET /repos/{owner}/{repo}/actions/runners", f.listRunners)
 	mux.HandleFunc("DELETE /orgs/{org}/actions/runners/{id}", f.deleteRunner)
 	mux.HandleFunc("DELETE /repos/{owner}/{repo}/actions/runners/{id}", f.deleteRunner)
+	mux.HandleFunc("DELETE /orgs/{org}/actions/runners/{id}/labels", f.removeRunnerLabels)
+	mux.HandleFunc("DELETE /repos/{owner}/{repo}/actions/runners/{id}/labels", f.removeRunnerLabels)
 	mux.HandleFunc("GET /orgs/{org}/actions/runner-groups", f.listRunnerGroups)
 	mux.HandleFunc("POST /orgs/{org}/actions/runner-groups", f.createRunnerGroup)
 
@@ -729,7 +793,7 @@ func (f *FakeGitHub) getInstallation(w http.ResponseWriter, r *http.Request) {
 		"app_id":      f.appID,
 		"app_slug":    f.appSlug,
 		"account":     map[string]any{"login": f.appOwner},
-		"target_type": "Organization",
+		"target_type": f.accountType,
 		"permissions": f.permissions,
 		"events":      f.events,
 		// How much of the target the installation covers. GitHub sends it on
@@ -792,7 +856,30 @@ func (f *FakeGitHub) getRateLimit(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"resources": map[string]any{"core": core}})
 }
 
+// personalScope answers a runner request the way GitHub does for a personal
+// account, which has no runners of its own: the organisation half of each
+// endpoint pair is a 404, and the repository half sees only the runners
+// registered on that repository. It returns the repository to scope to, which
+// is empty for an organisation, and false once it has refused the request.
+func (f *FakeGitHub) personalScope(w http.ResponseWriter, r *http.Request) (string, bool) {
+	f.mu.Lock()
+	personal := f.accountType == "User"
+	f.mu.Unlock()
+	if !personal {
+		return "", true
+	}
+	if r.PathValue("org") != "" {
+		writeError(w, http.StatusNotFound, "Not Found")
+		return "", false
+	}
+	return r.PathValue("owner") + "/" + r.PathValue("repo"), true
+}
+
 func (f *FakeGitHub) generateJITConfig(w http.ResponseWriter, r *http.Request) {
+	scope, ok := f.personalScope(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		Name          string   `json:"name"`
 		RunnerGroupID int64    `json:"runner_group_id"`
@@ -805,6 +892,10 @@ func (f *FakeGitHub) generateJITConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name == "" || len(req.Labels) == 0 {
 		writeError(w, http.StatusUnprocessableEntity, "Validation Failed: name and labels are required")
+		return
+	}
+	if len(req.Labels) > MaxJITLabels {
+		writeError(w, http.StatusUnprocessableEntity, "Validation Failed: labels must contain at most 100 items")
 		return
 	}
 
@@ -825,6 +916,11 @@ func (f *FakeGitHub) generateJITConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	runner := f.addRunnerLocked(req.Name, req.Labels, true)
+	// A JIT runner advertises exactly the labels it was minted with: GitHub
+	// adds no self-hosted, OS or architecture label to one, unlike a runner
+	// config.sh registers. addRunnerLocked models the latter.
+	runner.Labels = slices.Clone(req.Labels)
+	runner.Repo = scope
 	blob, _ := json.Marshal(map[string]any{
 		"name":        req.Name,
 		"labels":      req.Labels,
@@ -844,11 +940,18 @@ func (f *FakeGitHub) createToken(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (f *FakeGitHub) listRunners(w http.ResponseWriter, _ *http.Request) {
+func (f *FakeGitHub) listRunners(w http.ResponseWriter, req *http.Request) {
+	scope, ok := f.personalScope(w, req)
+	if !ok {
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]map[string]any, 0, len(f.runners))
 	for _, r := range f.runners {
+		if scope != "" && !strings.EqualFold(r.Repo, scope) {
+			continue
+		}
 		out = append(out, runnerJSON(r))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"total_count": len(out), "runners": out})
@@ -871,10 +974,16 @@ func runnerJSON(r *Runner) map[string]any {
 }
 
 func (f *FakeGitHub) deleteRunner(w http.ResponseWriter, r *http.Request) {
+	scope, ok := f.personalScope(w, r)
+	if !ok {
+		return
+	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	i := slices.IndexFunc(f.runners, func(x *Runner) bool { return x.ID == id })
+	i := slices.IndexFunc(f.runners, func(x *Runner) bool {
+		return x.ID == id && (scope == "" || strings.EqualFold(x.Repo, scope))
+	})
 	if i < 0 {
 		writeError(w, http.StatusNotFound, "Not Found")
 		return
@@ -889,6 +998,41 @@ func (f *FakeGitHub) deleteRunner(w http.ResponseWriter, r *http.Request) {
 	}
 	f.runners = slices.Delete(f.runners, i, i+1)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// removeRunnerLabels keeps only the labels GitHub sets itself, as the real
+// endpoint does, and answers with what is left.
+func (f *FakeGitHub) removeRunnerLabels(w http.ResponseWriter, r *http.Request) {
+	scope, ok := f.personalScope(w, r)
+	if !ok {
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := slices.IndexFunc(f.runners, func(x *Runner) bool {
+		return x.ID == id && (scope == "" || strings.EqualFold(x.Repo, scope))
+	})
+	if i < 0 {
+		writeError(w, http.StatusNotFound, "Not Found")
+		return
+	}
+	f.runners[i].Labels = slices.DeleteFunc(f.runners[i].Labels, func(l string) bool {
+		return !slices.Contains([]string{"self-hosted", "linux", "x64", "Linux", "X64"}, l)
+	})
+	f.labelRemovals = append(f.labelRemovals, id)
+	labels := make([]map[string]any, 0, len(f.runners[i].Labels))
+	for _, l := range f.runners[i].Labels {
+		labels = append(labels, map[string]any{"name": l, "type": "read-only"})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total_count": len(labels), "labels": labels})
+}
+
+// LabelRemovals is the runner IDs whose custom labels were taken off, in order.
+func (f *FakeGitHub) LabelRemovals() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.labelRemovals)
 }
 
 func (f *FakeGitHub) listRunnerGroups(w http.ResponseWriter, _ *http.Request) {

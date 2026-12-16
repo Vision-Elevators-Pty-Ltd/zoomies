@@ -240,6 +240,10 @@ agent:
   bootstrap_cpu_grace: 2m       # ZOOMIES_AGENT_BOOTSTRAP_CPU_GRACE -- 0 applies pressure throttling immediately; maximum 10m
   finished_retention: 0s        # ZOOMIES_AGENT_FINISHED_RETENTION -- 0 removes a finished workload after its report is acknowledged
   docker_build_cache_mb: 0      # ZOOMIES_AGENT_DOCKER_BUILD_CACHE_MB -- target for unused builder cache; 0 prunes nothing
+  docker_image_housekeeping: false # ZOOMIES_AGENT_DOCKER_IMAGE_HOUSEKEEPING
+  registry_mirror:
+    enabled: false              # ZOOMIES_AGENT_REGISTRY_MIRROR_ENABLED: keep the public Docker Hub images dind sidecars pull on this host
+    max_bytes: 0                # ZOOMIES_AGENT_REGISTRY_MIRROR_MAX_BYTES: 0 is 10 GiB, otherwise at least 1073741824
   # Process backend only:
   runner_sha256: ""             # ZOOMIES_AGENT_RUNNER_SHA256 -- digest of the runner archive, when github.runner_version is pinned
   allow_unverified_runner_download: false   # ZOOMIES_AGENT_ALLOW_UNVERIFIED_RUNNER_DOWNLOAD -- warned about
@@ -270,9 +274,16 @@ scheduler:
   max_runner_lifetime: 6h       # ZOOMIES_MAX_RUNNER_LIFETIME
   provision_timeout: 20m        # ZOOMIES_PROVISION_TIMEOUT -- must outlast a cold image pull and the Docker wait above
   drain_timeout: 15m            # ZOOMIES_DRAIN_TIMEOUT
+  drain_grace: 5m               # ZOOMIES_DRAIN_GRACE: a drained busy runner's job; 0s waits for it
   registration_concurrency: 1 # ZOOMIES_REGISTRATION_CONCURRENCY -- per installation; 1–16
   max_creates_per_tick: 10      # ZOOMIES_MAX_CREATES_PER_TICK
+  starts_under_pressure: 1      # ZOOMIES_STARTS_UNDER_PRESSURE: runners the scheduler may place at once on a host under CPU pressure, and DinD runners an agent initialises at once; 1–8
   default_runner_limits: true   # ZOOMIES_DEFAULT_RUNNER_LIMITS -- a pool with no cpus or memory_mb gets one slot's share of its host; off is warned about
+  cpu_hold_percent: 95          # ZOOMIES_CPU_HOLD_PERCENT -- CPU at which the clock towards holding new starts begins
+  cpu_hold_window: 30s          # ZOOMIES_CPU_HOLD_WINDOW -- how long CPU stays there before starts are held; at most 2m
+  cpu_release_percent: 85       # ZOOMIES_CPU_RELEASE_PERCENT -- CPU under which the hold lifts; below cpu_hold_percent
+  cpu_paced_percent: 85         # ZOOMIES_CPU_PACED_PERCENT -- CPU from which runners start a few at a time
+  elastic_cpu_busy_percent: 85  # ZOOMIES_ELASTIC_CPU_BUSY_PERCENT -- CPU from which no spare CPU is lent
   host_throttling: true         # ZOOMIES_HOST_THROTTLING -- step an overwhelmed host down and lift it after calm; off is warned about
   host_auto_adjust: true        # ZOOMIES_HOST_AUTO_ADJUST -- keep every host at its recommended capacity and reserve; a host can override
   auto_rerun: false             # ZOOMIES_AUTO_RERUN -- re-run a job whose runner died under it; on is warned about
@@ -286,7 +297,8 @@ scheduler:
   working_set_history: "off"   # ZOOMIES_WORKING_SET_HISTORY: off or on: whether job history reads working-set peaks; off until the operator has reviewed the history
   working_set_sampling: "on"    # ZOOMIES_WORKING_SET_SAMPLING: on or off: agents read each runner's working set every 10 s
   machine_label: host           # ZOOMIES_MACHINE_LABEL: hosts with the same value of this label are agents on one machine and share its memory ceiling; empty for none
-  history_raise: "on"           # ZOOMIES_HISTORY_RAISE: on or off: a typed runner may hold more than its size where its job's history needs it, up to twice the size
+  history_raise: "on"           # ZOOMIES_HISTORY_RAISE
+  history_raise_max_factor: 1.25 # ZOOMIES_HISTORY_RAISE_MAX_FACTOR
   oldest_first: "on"            # ZOOMIES_OLDEST_FIRST: on or off: a full fleet holds room for the oldest waiting job first; younger work starts only in what is left
 
 capacity_demand:
@@ -429,6 +441,7 @@ settings page reports rather than refusing the edit.
 | `agent.controller_url` | `ZOOMIES_CONTROLLER_URL` | on the agent's own host | Controller URL: The controller a standalone agent connects to. It is configured on that agent's own host. |
 | `agent.devices_only` | `ZOOMIES_AGENT_DEVICES_ONLY` | on the agent's own host | Only pools that map devices: Reserve this agent for pools that map host devices (runner_settings.devices): only it takes them, no other pool is placed on it, and it refuses any other runner. The host stays reserved even if a later agent stops saying so. Set it in the YAML, which an older release refuses to start with. It is configured on that agent's own host. |
 | `agent.docker_build_cache_mb` | `ZOOMIES_AGENT_DOCKER_BUILD_CACHE_MB` | next restart | Docker build cache target: The target size for unused Docker builder cache. 0 leaves a shared or externally managed daemon alone. |
+| `agent.docker_image_housekeeping` | `ZOOMIES_AGENT_DOCKER_IMAGE_HOUSEKEEPING` | next restart | Automatic Docker image housekeeping: Remove eligible old stock Zoomies runner images from this host. Off by default. |
 | `agent.docker_host` | `ZOOMIES_DOCKER_HOST` | next restart | Docker socket: The Docker or Podman socket. Empty finds one, preferring a rootless socket over the root one. |
 | `agent.extra_ca_file` | `ZOOMIES_AGENT_EXTRA_CA_FILE` | next restart | Extra CA for runners: A PEM bundle on this host that container runners and their Docker sidecars trust as well as the image's own, for a network whose proxy re-signs TLS. |
 | `agent.dind_image` | `ZOOMIES_AGENT_DIND_IMAGE` | next restart | Docker-in-Docker sidecar image: The image a docker-in-docker pool's sidecar runs, for a host that carries its own registry mirrors or certificates. Empty uses docker:27-dind. The image runs privileged and must provide dockerd. |
@@ -443,10 +456,55 @@ settings page reports rather than refusing the edit.
 | `agent.labels` | `ZOOMIES_AGENT_LABELS` | next restart | Host labels: Key=value labels describing this host, which a pool can require of the hosts it runs on. |
 | `agent.name` | `ZOOMIES_AGENT_NAME` | next restart | Host name: What this host is called in the fleet. Empty names it after the machine it is on. At most 128 characters, with no backtick or control character: the controller refuses a join that breaks that, before the join token is redeemed. |
 | `agent.network` | `ZOOMIES_AGENT_NETWORK` | next restart | Container network: An existing container network to attach runners to. Empty uses the daemon's default bridge. |
-| `agent.registry_auth` | `ZOOMIES_REGISTRY_AUTH` | next restart | Registry credentials: A base64 X-Registry-Auth value the container backends send when they pull. Without it a pool on a private registry cannot use pinned-only pulls at all. |
+| `agent.registry_mirror.enabled` | `ZOOMIES_AGENT_REGISTRY_MIRROR_ENABLED` | next restart | Registry mirror: Keep the Docker Hub images this host's docker-in-docker sidecars pull, so the next job's pull is served from the host's disk. Public images only; a sidecar that uses a custom image is left alone. Off by default. |
+| `agent.registry_mirror.max_bytes` | `ZOOMIES_AGENT_REGISTRY_MIRROR_MAX_BYTES` | next restart | Registry mirror size: The most the registry mirror keeps on a host's disk, in bytes, least recently used first. 0 is the default of 10 GiB; otherwise at least 1 GiB (1073741824). |
+| `agent.registry_auth` | `ZOOMIES_REGISTRY_AUTH` | next restart | Registry credentials: A base64 X-Registry-Auth value, or the auths map of a docker config.json for one credential per registry, that the container backends send when they pull. Without it a pool on a private registry cannot use pinned-only pulls at all. |
 | `agent.runner_download_url` | `ZOOMIES_AGENT_RUNNER_DOWNLOAD_URL` | next restart | Runner download mirror: Where the process backend fetches runner archives from, for hosts that mirror releases internally. The path below it is the same. |
 | `agent.runner_sha256` | `ZOOMIES_AGENT_RUNNER_SHA256` | next restart | Runner archive digest: The expected digest of the actions/runner archive the process backend downloads. Zoomies ships the digest for the release it pins; supply one when you pin another. |
+| `agent.disk.warn_free_percent` | `ZOOMIES_AGENT_DISK_WARN_FREE_PERCENT` | next restart | Free disk warning percentage: Warn below this percentage of free work-directory disk. Defaults to 10; 0 disables the percentage warning. |
+| `agent.disk.warn_free_gib` | `ZOOMIES_AGENT_DISK_WARN_FREE_GIB` | next restart | Free disk warning reserve: Warn below this many GiB of free work-directory disk. Defaults to 10; 0 disables this warning. |
+| `agent.disk.stop_free_gib` | `ZOOMIES_AGENT_DISK_STOP_FREE_GIB` | next restart | Free disk admission reserve: Pause new runners below this many GiB of free work-directory disk. Running jobs finish; admission resumes when free space recovers. Defaults to 0, disabled. See [Disk reserve](#disk-reserve). |
 | `agent.work_dir` | `ZOOMIES_WORK_DIR` | next restart | Working directory: Where runner working directories and the agent's own credentials live. |
+
+#### Disk reserve
+
+```yaml
+agent:
+  disk:
+    warn_free_percent: 10
+    warn_free_gib: 10
+    stop_free_gib: 0
+```
+
+The two warning levels feed the host-health check for free space and change
+nothing else. The reserve, `stop_free_gib`, is the only one that stops work:
+below it the agent refuses to create a runner and reports its backends
+unavailable, so the controller places nothing there, and the controller raises
+[`host.disk_reserve`](problem-codes.md) so the host reads as short of disk and
+not as a broken runtime. Running jobs and cleanup continue, and a create the host already carries out is acknowledged, not
+refused, so a redelivered task cannot fail a live runner. Admission resumes at or
+above the threshold. An unmeasurable disk pauses admission when a reserve is
+enabled. Zero disables it.
+
+The reserve measures the filesystem holding `agent.work_dir` and nothing else.
+That is where the process backend keeps its runners; Docker and Podman keep
+images and layers under the daemon's own root, which it does not look at, so it
+is meant for hosts running the process backend.
+
+The warning levels apply to every host-health check: the controller's and the
+agent's own, `zoomies doctor`, and the host-health service on a container
+deployment. `zoomies doctor` reads the levels saved on the Settings page from
+the deployment's database, which it opens read-only, looking at `database.path`
+and then beside the work directory (where a container deployment keeps it). The
+host-health service reads them again every minute, so a change reaches its report
+without a restart. Where the database cannot be read, a host is judged by
+`zoomies.yaml` and the environment, 10% and 10 GiB unless they say otherwise;
+the host-health service, which has read it before, keeps the levels it had.
+`zoomies doctor` takes every saved setting this way and not the levels alone, so
+a saved `agent.work_dir` or `agent.docker_host` is the one it inspects, as it is
+the one the controller runs with; `--work-dir` and `--docker-host` still win.
+The warnings are Linux-only; the reserve works on macOS, Linux and Windows. GiB
+means 1,073,741,824 bytes. The reserve needs an agent restart.
 
 ### `assistant`
 
@@ -457,8 +515,9 @@ settings page reports rather than refusing the edit.
 
 ### `backup`
 
-These three are edited on **Settings → Backups**, beside the copies they
-produce, rather than in the Configuration list. They are ordinary settings
+The first three are edited on **Settings → Backups**, beside the copies they
+produce, rather than in the Configuration list; `backup.pre_migration_keep` is in
+the Configuration list with the rest. They are ordinary settings
 otherwise: the same keys, the same environment overrides, the same export.
 
 | Key | Environment | Takes effect | What it is |
@@ -466,6 +525,7 @@ otherwise: the same keys, the same environment overrides, the same export.
 | `backup.directory` | `ZOOMIES_BACKUP_DIRECTORY` | at once | Backup directory: Where backups are kept. Empty is a `backups` directory beside the database, which on a container deployment is the mounted volume. A relative path is relative to the database's directory. |
 | `backup.interval` | `ZOOMIES_BACKUP_INTERVAL` | at once | Scheduled backup interval: How often the controller takes a copy of its own database. 0 switches scheduled backups off; one can still be taken on demand from the Backups tab or with `zoomies backup`. |
 | `backup.keep` | `ZOOMIES_BACKUP_KEEP` | at once | Backups to keep: How many of the controller's own backups are kept; the oldest beyond it go after each new one. 0 keeps every one. Backups somebody uploaded or fetched back from a remote are never counted and never deleted by this. |
+| `backup.pre_migration_keep` | `ZOOMIES_BACKUP_PRE_MIGRATION_KEEP` | at once | Pre-migration copies to keep: How many of the copies the controller takes of its database before a migration are kept, newest first. At least 1: a copy taken before an upgrade is the one way back from it, and once the upgrade has run nothing can take it again. |
 
 #### `backup.remotes`
 
@@ -514,6 +574,61 @@ The permissions a remote needs on its bucket and prefix are `s3:PutObject`,
 retention and for the Backups tab's listing, so a write-only credential works
 if you set `keep: 0` and never expect the page to say what is there.
 
+### `maintenance`
+
+The controller tidies its own state directory: it removes the backups it took
+of itself beyond `backup.keep`, and the copies it took before a migration beyond
+`backup.pre_migration_keep`. Backups somebody uploaded or fetched back from a
+remote, and the live database a restore set aside, are never touched by it. It
+also gives the live database's free pages back to the disk, which is the other
+half of why a state directory is larger than what is in it: deleting rows does
+not shorten a SQLite file.
+
+| Key | Environment | Takes effect | What it is |
+| --- | --- | --- | --- |
+| `maintenance.interval` | `ZOOMIES_MAINTENANCE_INTERVAL` | at once | Maintenance interval: How often the controller removes its own backups beyond backup.keep and its pre-migration copies beyond backup.pre_migration_keep, and gives the database file's free pages back to the disk. 0 switches the scheduled pass off. The pre-migration copies are also pruned once when the controller starts, whatever this says, so that switching it off cannot leave copies nothing ever removes. |
+| `maintenance.compact` | `ZOOMIES_MAINTENANCE_COMPACT` | at once | Give free database space back: Whether the maintenance pass gives the database file's free pages back to the disk. Deleting rows leaves the file as long as it was. Incremental does it for a database made in incremental mode, which every database created by this release is, in short slices that let other writes in between. Convert also rewrites an older database into that mode, once: the rewrite holds the writer, so everything that writes waits for as long as it takes, and it is refused unless the disk has room for a second copy and a backup from the last day exists. Off never does it. |
+| `maintenance.compact_free_percent` | `ZOOMIES_MAINTENANCE_COMPACT_FREE_PERCENT` | at once | Free share before giving space back: The share of the database file that has to be free pages before the pass gives any back, and the share it stops at, so a few free pages are left for new rows to reuse. Between 1 and 99. It also acts only when at least 32 MiB is free, whatever the share. |
+
+The first pass runs about a minute after the controller starts and then once
+every interval, so a controller that is restarted more often than its interval is
+still tidied. A pass waits for a backup that is being taken rather than running
+beside it. Pressing **apply retention** on the Backups page (`POST
+/api/v1/backups/prune`) runs the same pass at once, whatever the interval says, so
+that lowering a count and pressing the button shows its effect. `zoomies storage`
+says what the last pass removed. The button prunes and does not compact: a
+conversion can hold the writer for minutes, and nobody asked for that by asking for
+old copies to go.
+
+#### Giving the database's free space back
+
+A database created by this release is made in SQLite's incremental auto-vacuum
+mode. The scheduled pass gives its free pages back in slices of about 8 MiB,
+letting every other write in between, for at most thirty seconds a pass, and then
+checkpoints the log so the file really shortens. It starts only when more than
+`maintenance.compact_free_percent` of the file is free and at least 32 MiB, and it
+stops at that share, leaving a few free pages for new rows to reuse. A very large
+file is given back over several passes.
+
+A database made by an earlier release is not in that mode, and `incremental`, the
+default, leaves it alone. Set `maintenance.compact` to `convert` to rewrite it
+once. That is a `VACUUM`, which holds the one writer for as long as it takes, so
+agent heartbeats and webhook ingest wait. It is refused, with the
+`maintenance.compact_skipped` problem naming why, unless the disk has room for a
+second copy (twice the database's size) and a backup of the database from the last
+day exists, or backups are switched off. A rewrite that fails leaves the original
+file as it was. Move to `incremental` again afterwards: once converted, a database
+stays converted. A database restored from a backup keeps the mode the backup was
+taken in.
+
+The copies taken before a migration are pruned by the controller and not by the
+database layer that takes them, because that layer runs before any setting can be
+read. The consequence is that a command which migrates a database without
+starting a controller (`zoomies config import-env`, `zoomies config set`) leaves
+its copy until the controller next starts, so the directory can briefly hold more
+than `backup.pre_migration_keep`. That is deliberate: a copy taken before a
+migration is the only way back from it.
+
 ### `capacity_demand`
 
 | Key | Environment | Takes effect | What it is |
@@ -538,7 +653,7 @@ if you set `keep: 0` and never expect the page to say what is there.
 | `github.api_base_url` | `ZOOMIES_GITHUB_API_BASE_URL` | at once | GitHub API base URL, https://api.github.com for github.com, your Enterprise Server's /api/v3, or a GHE.com tenant's address. It is the default for a new installation; each existing one keeps the base it was added with. |
 | `github.poll_fallback` | `ZOOMIES_POLL_FALLBACK` | next restart | Poll for queued jobs: List queued jobs on a timer as well as waiting for webhooks. On by default: a controller that silently stops scaling because a webhook was misconfigured is worse than a few extra API calls. |
 | `github.toolchain_scan_interval` | `ZOOMIES_TOOLCHAIN_SCAN_INTERVAL` | at once | Toolchain scan interval: How often every workflow is read for the toolchain versions each pool's jobs install. 0, the default, scans only when asked: a scan reads every workflow file in every repository, from the GitHub quota the scheduler shares. |
-| `github.poll_interval` | `ZOOMIES_POLL_INTERVAL` | at once | Poll interval: How often the fallback poller looks for queued jobs. |
+| `github.poll_interval` | `ZOOMIES_POLL_INTERVAL` | at once | Poll interval: How often the fallback poller looks for queued jobs and checks unfinished ones against GitHub. Each check makes up to 25 GitHub calls, so a short interval spends the App's rate limit quickly. |
 | `github.runner_image` | `ZOOMIES_RUNNER_IMAGE` | at once | Default runner image: The container image a new pool runs when it names neither an image nor an operating system. |
 | `github.runner_version` | `ZOOMIES_RUNNER_VERSION` | at once | Pinned runner release: Pin the actions/runner release. Empty tracks whatever the image carries. |
 | `github.upload_base_url` | `ZOOMIES_GITHUB_UPLOAD_BASE_URL` | at once | GitHub upload base URL: The upload endpoint, when your Enterprise Server puts it somewhere other than beside the API. |
@@ -697,12 +812,22 @@ the validator says so with `limits.loopback`.
 | `scheduler.auto_rerun_limit` | `ZOOMIES_AUTO_RERUN_LIMIT` | at once | Automatic re-runs per workflow run: How many times one run may be re-run automatically (1–5), counted from GitHub's own run attempt. |
 | `scheduler.default_runner_limits` | `ZOOMIES_DEFAULT_RUNNER_LIMITS` | at once | Default runner limits: Give a runner whose pool sets no CPU or memory limit one slot's share of its host as a real limit. Off, a host's worth of them can each take every core. |
 | `scheduler.drain_timeout` | `ZOOMIES_DRAIN_TIMEOUT` | at once | Drain timeout: Fail a runner that has been draining this long with no job left on it. A runner still finishing a job is never touched by it. |
+| `scheduler.drain_grace` | `ZOOMIES_DRAIN_GRACE` | at once | Drain grace: How long a busy runner that is drained is given to finish its job, taking no other that asks for one of its pool's own labels meanwhile, before it is stopped with the job still running. Default `5m`; `0s` waits for the job however long it takes. |
+| `scheduler.cpu_hold_percent` | `ZOOMIES_CPU_HOLD_PERCENT` | at once | CPU hold: start line: The CPU occupancy of a host, with CPU lent to runners taken out, at which the clock towards holding new starts begins, from 1 to 100. Default `95`. New starts are held once it has stayed there for `scheduler.cpu_hold_window`; runners already running are never touched. |
+| `scheduler.cpu_hold_window` | `ZOOMIES_CPU_HOLD_WINDOW` | at once | CPU hold: how long: How long a host's CPU has to stay at or above `scheduler.cpu_hold_percent` before new starts are held. Default `30s`, at most `2m`, the throttle ladder's step, which the hold feeds. |
+| `scheduler.cpu_release_percent` | `ZOOMIES_CPU_RELEASE_PERCENT` | at once | CPU hold: release line: The CPU occupancy below which a held host takes new starts again and a throttled host counts as calm, from 1 to 100 and below `scheduler.cpu_hold_percent`. Default `85`. |
+| `scheduler.cpu_paced_percent` | `ZOOMIES_CPU_PACED_PERCENT` | at once | Paced starts: CPU line: The CPU occupancy at or above which runners are started a few at a time, each waiting for the ones before it to come up, from 1 to 100. Default `85`. |
+| `scheduler.elastic_cpu_busy_percent` | `ZOOMIES_ELASTIC_CPU_BUSY_PERCENT` | at once | Elastic CPU: busy line: The CPU occupancy at or above which a host lends its runners no spare CPU, from 1 to 100. Default `85`. |
 | `scheduler.host_throttling` | `ZOOMIES_HOST_THROTTLING` | at once | Throttle hosts under pressure: Let the controller throttle a host its measurements say is overwhelmed, and step it back up after a stretch of calm. |
 | `scheduler.host_auto_adjust` | `ZOOMIES_HOST_AUTO_ADJUST` | at once | Keep hosts at their recommended size: Let the controller keep every host's capacity and reserve at what Zoomies recommends for its machine, disk and the pools' runner size, and re-work them as the host reports and the pools change. This covers hosts the fleet rents from a provider. A host can be set on or off by itself. On by default; a host set to never adjust keeps the figures an operator typed. |
 | `scheduler.host_order` | `ZOOMIES_HOST_ORDER` | at once | Host placement order: Which host a runner prefers once the spec score has decided. `headroom` (default) picks the one with the most CPU and memory left afterwards, which spreads work. `largest_standard` picks the one whose runner of the pool is biggest, which suits a mixed fleet sized by runner profile. `best_fit` picks the one with the least left, filling one host before starting the next. Hosts are ranked first by what their agents report (more and faster CPU, memory and disk score higher) and by any operator's pin, so the order only chooses between hosts of the same priority. It only ever chooses among hosts that already fit, so it moves where runners go and never whether they start. |
-| `scheduler.history_sizing` | `ZOOMIES_HISTORY_SIZING` | at once | Job-history placement, `shadow` (default) records where it would place differently, `on` places each runner only on a host with room for what the jobs waiting on its pool used on their recent runs (the ninetieth percentile of their peaks, memory with a fifth more) and sizes it up to that where the pool leaves its size to the host, `off` ignores history. See [Sizing from job history](hosts-and-pools.md#sizing-from-job-history). |
-| `scheduler.history_raise` | `ZOOMIES_HISTORY_RAISE` | at once | Raise typed sizes for job history, `on` (default) or `off`. A pool with a typed memory size gives every runner that size; with this on, a runner may hold more where its job's own recent runs say it needs more: `scheduler.memory_booking_headroom_percent` on top of the larger of the ninetieth percentile of the job's last twenty finished peaks and the largest limit a run was killed at, from at least five runs (so a job killed at 24 GB is raised to 30 GB at the default 25). Each kill at the raised size lifts the next need by the headroom again, up to the cap: 24, 30, 37.5, 47, then 48 GB for a 24 GB pool, while the kill is among the job's last twenty runs. Never more than twice the typed size, nor past the host's memory less the valve's floor, its allocatable memory, its daemon's memory or the host's own runner memory ceiling. Where such a job is waiting, a pool whose runners the valve can raise later (a runner with limits of its own) creates as many runners at that size as there are such jobs waiting, fewer by its raised runners still waiting for a job, and the rest at the typed size: whichever runner the heavy job lands on, the valve lends it the rest once the job is known. A Docker-in-Docker pair held to one shared limit has no such second chance, because its limit is set once, when it is created, so every runner of such a pool created while a heavy job waits is created at the larger size. The trade-off is that pool's start rate while the heavy job waits: each raised start books and is charged its raised size, a quarter more than typed at the default headroom. A runner with no host to fit it raised is created at the typed size as before, so a light job never waits for the heavy one. A heavy job GitHub still hands a shared pair created at the typed size (before the job was queued, or when no host had room) is killed at the typed size: the setting makes that rarer, it does not prevent it. A pair that gives each container the typed size whole is not created larger. A runner raised at creation says so in its message; `memory_resource.history_need_mb` is for a valve grant. Once GitHub has said which job a runner took, a runner with limits of its own whose job needs more is given an automatic memory-valve rule up to that need, whatever its pool's `memory_burst` mode (a lending pool's larger ceiling and swap stand; an observing pool's ceiling and swap do not become a loan), and is booked at it where memory is overcommitted. Where memory is booked once per host (the default 100%), nothing books the grant ahead of time, so it can be refused for want of free memory; the host's measured free memory bounds every grant either way. `off` keeps every runner at its pool's typed size, as before the setting existed. |
-| `scheduler.oldest_first` | `ZOOMIES_OLDEST_FIRST` | at once | Oldest job first, `on` (default) or `off`. On a fleet whose hosts are full, a runner larger than the room one finished job frees used never to start: every pass gave that room to a younger, smaller request from another pool that fitted in it. With this on, each pass lines up every pool's oldest waiting job (the oldest its idle, starting and new runners do not already cover), oldest first across all pools, and holds room for it. Where its runner fits, the room is kept from the younger pools served before it in the same pass. The oldest job whose runner fits nowhere, once it has waited two minutes, has its whole size (raised for history where `scheduler.history_raise` would raise it) reserved on the host where it will fit soonest, the one with the smallest shortfall, counted against every agent sharing that machine's memory. Only that one job is reserved for among pools that share machines, because a reservation leaves room idle until the job fits: a replay of 13 Nov 2026 put the fleet's 90th-percentile wait 55 s higher with a reservation per machine from the first pass, against 13 s this way, for the same cut to the longest waits. A younger request still starts anywhere in what is left beside the holds older than its own oldest job: on every other host, and beside the reservation where room remains, so a reservation costs only the room the old job is waiting for. A hold binds pools of its own priority or lower. The waiting pool's reason, the job explanation and the job timeline say `waiting: capacity on <host> reserved for older job <id>`; the old job's timeline says its room is reserved. `off` hands room out as before the setting existed: least recently served pool first, a pool that does not fit skipped. Pool sizes, host capacity and reserves, auto-sizing and the hosts a pool may use are the same either way. |
+| `scheduler.history_sizing` | `ZOOMIES_HISTORY_SIZING` | at once | Job-history placement, `shadow` (default) records where it would place differently, `on` places each runner only on a host with room for the memory the jobs waiting on its pool used on their recent runs (the ninetieth percentile of their peaks, with a fifth more) and sizes it up to that where the pool leaves its memory to the host, `off` ignores history. Memory only: CPU is left to elastic CPU. See [Sizing from job history](hosts-and-pools.md#sizing-from-job-history). |
+| `scheduler.history_percentile` | `ZOOMIES_HISTORY_PERCENTILE` | at once | Which of the memory needs of the jobs waiting on a pool a runner is sized for under history sizing, 1 to 100, each job counted once. The default, `75`, lets the heaviest quarter of the queue lean on elastic memory so a few heavy jobs do not make every runner big. `100` sizes for the heaviest. |
+| `scheduler.history_max_multiple` | `ZOOMIES_HISTORY_MAX_MULTIPLE` | at once | How many times its slot's share of its host's memory a runner sized from history may be given, 1 to 8. The default is `2`. `1` never raises a runner above its share and leaves history to choose the host alone. |
+| `scheduler.elastic_cpu_history` | `ZOOMIES_ELASTIC_CPU_HISTORY` | at once | Per-job elastic CPU ceilings. `shadow` (default) records each job's throttled share from its runs and counts what it would have done, `on` stops lending a job more CPU than its own recent runs used (a quarter above their ninetieth-percentile peak) when few of them were held back by its quota, lends sooner to a job that was held back often, and gives it a larger share when spare CPU is short, `off` neither records nor acts. See [Per-job ceilings](elastic-cpu.md#per-job-ceilings-from-history). |
+| `scheduler.history_raise` | `ZOOMIES_HISTORY_RAISE` | at once | With `on` (default), a typed pool can grant extra memory for jobs with at least five measured runs. The scheduler adds booking headroom to the larger of the 90th percentile of recent peaks and the highest limit hit by an OOM. It tries the larger size at creation, falling back to the typed size if no host has room. Once the job is known the memory valve can lend the difference, except for shared DinD limits fixed at creation. With `off` job history grants no extra memory. |
+| `scheduler.history_raise_max_factor` | `ZOOMIES_HISTORY_RAISE_MAX_FACTOR` | at once | Maximum multiple of typed `memory_mb` granted by history at creation or through the valve, from 1 to 2. The default of 1.25 caps a 24 GB pool at 30 GB even after repeated OOMs. Smaller requests and tighter host limits still apply. A value of 1 prevents raises above the typed size. The cap does not shrink existing allocations or override a separate automatic memory burst policy. |
+| `scheduler.oldest_first` | `ZOOMIES_OLDEST_FIRST` | at once | Oldest job first, `on` (default) or `off`. On a fleet whose hosts are full, a runner larger than the room one finished job frees used never to start: every pass gave that room to a younger, smaller request from another pool that fitted in it. The scheduler first gives overdue lower priority tiers their turn. With this on, it then lines up every pool's oldest waiting job (the oldest its idle, starting and new runners do not already cover), oldest first across all pools, and holds room for it. Where its runner fits, the room is kept from the younger pools served before it in the same pass. The oldest job whose runner fits nowhere, once it has waited two minutes, has its whole size (raised for history where `scheduler.history_raise` would raise it) reserved on the host where it will fit soonest, the one with the smallest shortfall, counted against every agent sharing that machine's memory. Only that one job is reserved for among pools that share machines, because a reservation leaves room idle until the job fits: a replay of 13 Nov 2026 put the fleet's 90th-percentile wait 55 s higher with a reservation per machine from the first pass, against 13 s this way, for the same cut to the longest waits. A younger request still starts anywhere in what is left beside the holds older than its own oldest job: on every other host, and beside the reservation where room remains, so a reservation costs only the room the old job is waiting for. A hold binds pools of its own priority or lower. The waiting pool's reason, the job explanation and the job timeline say `waiting: capacity on <host> reserved for older job <id>`; the old job's timeline says its room is reserved. `off` hands room out as before the setting existed: least recently served pool first, a pool that does not fit skipped. Pool sizes, host capacity and reserves, auto-sizing and the hosts a pool may use are the same either way. |
 | `scheduler.size_routing` | `ZOOMIES_SIZE_ROUTING` | at once | Route jobs by size class, `off` (default) classes nothing. `shadow` classes each job small, medium or large from what its recent runs used and records the class and where the job ran, and sends nothing anywhere. `on` sends each job to the pool for its class. A workflow that writes `zoomies-large` in `runs-on` is always honoured and never moved; a job that writes only `zoomies` is routed best effort, because GitHub decides which waiting job a runner takes. Changing it puts the jobs already waiting through the new mode. See [size classes and automatic pools](auto-pools.md). |
 | `scheduler.auto_pools` | `ZOOMIES_AUTO_POOLS` | at once | Automatic pools, `off` (default) leaves pools as you made them. `shadow` says what would change and still gives each host its class. `on` makes and keeps one pool for each architecture and size class among the hosts the fleet has, sized by the hosts in it. A pool you made is never touched. See [size classes and automatic pools](auto-pools.md). |
 | `scheduler.auto_pools_installation` | `ZOOMIES_AUTO_POOLS_INSTALLATION` | at once | Installation for automatic pools: The organisation or repository whose GitHub App installation the pools belong to. Empty means the only installation; a fleet with several has to say which. |
@@ -719,9 +844,10 @@ the validator says so with `limits.loopback`.
 | `scheduler.interval` | `ZOOMIES_SCHEDULER_INTERVAL` | at once | Scheduler interval: How often the scheduler runs a pass even with nothing to react to. |
 | `scheduler.registration_concurrency` | `ZOOMIES_REGISTRATION_CONCURRENCY` | at once | Bound concurrent credential requests per installation; default 1, range 1–16. Excess demand waits for a later scheduling pass. Existing calls finish when lowered. |
 | `scheduler.max_creates_per_tick` | `ZOOMIES_MAX_CREATES_PER_TICK` | at once | Runners created per pass: How many runners may be created in one pass, so a thundering herd of queued jobs cannot exhaust a host in one go. |
+| `scheduler.starts_under_pressure` | `ZOOMIES_STARTS_UNDER_PRESSURE` | at once | Starts at once under CPU pressure: How many runners the scheduler may place at once on a host under CPU pressure, and how many docker-in-docker runners its agent initialises at once (1–8). Default 1. |
 | `scheduler.max_runner_lifetime` | `ZOOMIES_MAX_RUNNER_LIFETIME` | at once | Maximum runner lifetime: Drain a runner that has lived this long, next time it is not busy. It bounds how long a runner's credentials live; it never ends a job. |
 | `scheduler.start_charge_percent` | `ZOOMIES_START_CHARGE_PERCENT` | at once | Start charge: How much of a starting runner's size is held against a host's measured free memory and CPU until the host's next sample contains it, in percent (10–100). A job with a history is charged at least what it is known to need. 100 charges the whole size. |
-| `scheduler.cpu_overcommit_percent` | `ZOOMIES_CPU_OVERCOMMIT_PERCENT` | at once | CPU overcommit: How much of each host's allocatable CPU may be booked, in percent (100–800). 100 books the machine once. Runners keep their real CPU quotas, and new starts are still held when the host's real CPU is at 85% or more. |
+| `scheduler.cpu_overcommit_percent` | `ZOOMIES_CPU_OVERCOMMIT_PERCENT` | at once | CPU overcommit: How much of each host's allocatable CPU may be booked, in percent (100–800). 100 books the machine once. Runners keep their real CPU quotas, and new starts are still held at scheduler.cpu_paced_percent (85% by default). |
 | `scheduler.memory_overcommit_percent` | `ZOOMIES_MEMORY_OVERCOMMIT_PERCENT` | at once | Memory overcommit: How much of each host's allocatable memory may be booked, in percent (100–1000). 100 books the machine once. Above it, a runner still starts only where its size and the reserve are measured free on the real host, and containers keep their real limits. |
 | `scheduler.memory_booking` | `ZOOMIES_MEMORY_BOOKING` | at once | Memory booking: What a runner is booked for where memory is overcommitted. History books it at what its job is known to use (the ninetieth percentile of the job's recent peaks plus the booking headroom, or before its job is known the larger of its pool's figure and the heaviest job waiting), never above its size, and at its size where fewer than five runs are known. Typed books every runner at its size. See [the reconciliation invariants](architecture.md#reconciliation-invariants). |
 | `scheduler.working_set_history` | `ZOOMIES_WORKING_SET_HISTORY` | at once | Job history from working set, `off` (default) or `on`. Off, booking, history raise and profiles read every run at its usage peak (`peak_memory_mb`), exactly as 1.4.1-vision.9 did; each job's working-set peak (its memory less reclaimable page cache, `peak_working_set_mb`) is recorded and not read. On, a job with five measured runs is read from those runs at their working set, job by job. A run is measured only where its peak is trusted and carries the agent's final verdict on its coverage (its end was seen, or a remove task took it off the host), and its job is identified by the run's workflow file (from the run lookup) with no other job of the run sharing its name; a job whose runs name two workflow files never switches. In a switched job every run that is not measured keeps its usage peak (untrusted, provisional, from an older agent, or unidentified), and only a record older than every measured run and proven to be of the same workflow file, with a name of its own in its run, is dropped; an older run whose workflow file is unknown keeps its usage peak. Distrust reaches a run however late it arrives. 1.4.1-vision.11 marked every working-set peak recorded before it untrusted. Leave it off until the operator has reviewed the history recorded since. See [the reconciliation invariants](architecture.md#reconciliation-invariants). |
@@ -744,7 +870,7 @@ the validator says so with `limits.loopback`.
 | `security.encryption_key_file` | `ZOOMIES_ENCRYPTION_KEY_FILE` | file or environment only | Encryption key file: Where that key is read from, and written to on a first run. Back it up beside the database: without it the sealed rows cannot be read. |
 | `security.mcp_oauth` | `ZOOMIES_MCP_OAUTH` | live | Sign in to MCP with OAuth: Let an MCP client such as Claude be added by this controller's `/mcp` address alone and sign a person in through the browser, with this controller as its own OAuth authorisation server. The token it receives works on `/mcp` and nowhere else, at a role the person chooses and no higher than their own. Unset turns it on when authentication is on and the controller is reached over https. See [Connect Claude to Zoomies](connect-claude.md). |
 | `security.mcp_open_registration` | `ZOOMIES_MCP_OPEN_REGISTRATION` | live | Let MCP clients register themselves: Let an MCP client register itself (by dynamic client registration or a client ID metadata document) rather than only use a client an administrator created under Settings, MCP clients. A client that registers itself can do nothing until a person signs in and approves it. Off, only the clients an administrator created can ask. |
-| `security.mcp_admin_tools` | `ZOOMIES_MCP_ADMIN_TOOLS` | live | Offer administrator tools over MCP: Let an MCP token or connection whose role is administrator edit a host's name, labels and reserve, cordon it and lift its throttle, and read and change the tuning settings (scheduler, retention, runners, limits, logging, metrics, images, status, UI and the update check interval, never security, sign-in, GitHub, providers, the database, or the update mode and soak). Off, those tools are not offered and an agent that asks is told to turn this on. It changes nothing for a role below administrator. |
+| `security.mcp_admin_tools` | `ZOOMIES_MCP_ADMIN_TOOLS` | live | Offer administrator tools over MCP: Let an MCP token or connection whose role is administrator change a pool's image, pull policy and cache, edit a host's name, labels and reserve, cordon it and lift its throttle, and read and change the tuning settings (scheduler, retention, runners, limits, logging, metrics, images, status, UI and the update check interval, never security, sign-in, GitHub, providers, the database, or the update mode and soak). Off, those tools are not offered and an agent that asks is told to turn this on. It changes nothing for a role below administrator. |
 | `security.auto_apply_remedies` | `ZOOMIES_AUTO_APPLY_REMEDIES` | live | Apply suggested changes automatically: Let the controller make the change a problem proposes -- a sidecar share, a smallest runner, a warm runner -- without anyone clicking it. A change is made only after the same proposal has stood unchanged for two hours, at most once a day for any one pool or host, and never one an administrator has undone. It runs as the pool's or host's own update, so every refusal that route makes still holds, and each change is recorded with what it replaced and can be undone from the problems page. Shadow, the default, works out what it would have changed and when, and records that without changing anything, so what turning it on would do can be read first (`would_apply` in `GET /problems/auto-applied`, and under Problems); off, the controller only proposes. `true` and `false` are still read as `on` and `off`. |
 | `security.public_view` | `ZOOMIES_PUBLIC_VIEW` | next restart | Public read-only view: Let anyone who can reach this controller read its fleet without signing in: pools, hosts, runners, jobs, usage and runner logs. The audit log, accounts, tokens, settings, AI context and Eli stay behind sign-in, and every change still needs somebody signed in. For a fleet that is meant to be public, such as a demo. See [Public view](public-view.md). |
 | `security.rate_limit_logins` | `ZOOMIES_RATE_LIMIT_LOGINS` | next restart | Login attempts per minute: Password attempts allowed per source address per minute, and five times that per account. |
@@ -757,7 +883,7 @@ the validator says so with `limits.loopback`.
 | --- | --- | --- | --- |
 | `server.allow_indexing` | `ZOOMIES_ALLOW_INDEXING` | next restart | Allow search engine indexing: Invite search engines into the UI. Off by default: a controller is somebody's infrastructure rather than somebody's website. |
 | `server.allowed_origins` | `ZOOMIES_ALLOWED_ORIGINS` | next restart | Allowed browser origins: Extra browser origins allowed to make state-changing requests. Empty means same-origin only, which is what the built-in UI needs. |
-| `server.bind` | `ZOOMIES_BIND` | next restart | Listen address: The address the controller listens on. 127.0.0.1:8080 is this machine only; 0.0.0.0:8080 is every interface. |
+| `server.bind` | `ZOOMIES_BIND` | next restart | Address the controller listens on. On a native install, `127.0.0.1:8080` limits access to the host. With Docker port publishing or a proxy in another container, keep listening on the container network (`0.0.0.0:8080` by default). See [Compose listener and published address](compose.md#listener-and-published-address). |
 | `server.external_url` | `ZOOMIES_EXTERNAL_URL` | next restart | External URL: How GitHub and browsers reach this controller. It forms the webhook URL, so webhooks need it. |
 | `server.idle_timeout` | `ZOOMIES_IDLE_TIMEOUT` | next restart | Idle timeout: How long an idle keep-alive connection is held open. |
 | `server.read_timeout` | `ZOOMIES_READ_TIMEOUT` | next restart | Read timeout: How long a client may take to send its request. |
@@ -952,8 +1078,22 @@ Read the result with `GET /api/v1/toolchains`, and start a scan by hand with
 with the reason: `go-version-file: go.mod` reads a file this does not fetch, and
 `${{ inputs.python }}` is only known when the run starts. A matrix is expanded
 the way GitHub expands it, so `python-version: ${{ matrix.python }}` over
-`["3.12", "3.13"]` is two versions. Jobs on GitHub-hosted labels, or labels no
-pool carries, are listed as unmatched rather than guessed onto a pool.
+`["3.12", "3.13"]` is two versions.
+
+A version written once and passed along is followed, in the two ways workflows
+usually do it. A value from `env` is read from the workflow, job or step that
+sets it, so `node-version: ${{ env.NODE_VERSION }}` is the version
+`NODE_VERSION` holds. A step that calls a **local composite action**, such as
+`uses: ./.github/actions/setup-go`, is followed into that action's
+`action.yml`, which the scan reads from the repository's default branch (the
+inputs the step passes, and the action's defaults, are filled in); a version
+pinned inside it counts for every job that calls it. Local actions are followed
+up to three deep, each is read once per repository, and no more than sixteen
+files are fetched for one repository in a scan. A local action that is not
+there, or is not a composite action, is left alone and is not reported.
+
+Jobs on GitHub-hosted labels, or labels no pool carries, are listed as
+unmatched rather than guessed onto a pool.
 
 It needs the App's **Contents: read** permission, which the migration wizard
 already asks for. GitHub answers an App without it exactly as it answers a
@@ -1009,12 +1149,13 @@ lands on, a pool whose `docker_mode` gives jobs a daemon then gets that image's
 Docker variant. See [Naming and platforms](naming.md) for the catalogue and how
 a pool picks from it.
 
-Five images are published to GHCR:
+Six images are published to GHCR:
 
 | Image | What it is |
 | --- | --- |
 | `ghcr.io/eyupio/zoomies` | the controller |
 | `ghcr.io/eyupio/zoomies-agent` | an agent, for a host that runs one in a container |
+| `ghcr.io/eyupio/zoomies-git` | the bounded Git worker for merge-conflict repair; it holds no credentials and is not a host you run anything on. An agent runs it as a one-shot container when the controller asks it to merge a prepared repository |
 | `ghcr.io/eyupio/zoomies-runner` | the runner a pool starts |
 | `ghcr.io/eyupio/zoomies-runner-docker` | the same, plus a Docker CLI; a pool is switched to it when its `docker_mode` gives jobs a daemon, see [Jobs that build container images](#jobs-that-build-container-images) |
 | `ghcr.io/eyupio/zoomies-runner-full` | `zoomies-runner-docker` plus the language toolchains the `setup-*` actions would otherwise download, for the Ubuntu variants; a pool opts in by naming it, see [The full image](#the-full-image) |
@@ -1093,7 +1234,7 @@ and the toolchain a build typically reaches for without saying so:
 | --- | --- |
 | Compilers and build tools | `build-essential` (gcc, g++, make), `cmake`, `pkg-config`, `autoconf`, `automake`, `libtool`, `patch`, `gettext` |
 | Headers native extensions link against | OpenSSL, zlib, libffi, libyaml, libxml2, libxslt, libcurl, SQLite, readline, bzip2, lzma, ncurses, uuid |
-| Interpreters | `python3` with `pip` and `venv`; Node.js 22 with `npm`, `npx` and `corepack` |
+| Interpreters | `python3`, also as `python`, with `pip` and `venv`; Node.js 22 with `npm`, `npx` and `corepack` |
 | Source and transfer | `git`, `git-lfs`, `curl`, `wget`, `rsync`, `openssh-client`, `gnupg` |
 | Archives | `tar`, `gzip`, `xz-utils`, `bzip2`, `zstd`, `zip`, `unzip` |
 | GitHub | the `gh` CLI |
@@ -1103,7 +1244,9 @@ and the toolchain a build typically reaches for without saying so:
 `python3` and `node` are a floor, not a choice about versions: `setup-python`
 and `setup-node` still install what a workflow asks for and take precedence on
 `PATH`. They are here so that a step which uses either **without** a setup
-action first does not fail.
+action first does not fail. `python` is the same interpreter as `python3`, so a
+workflow written for GitHub's hosted runners, which have both names, runs
+unchanged (`shell: python` included).
 
 The default `node` is a long-term-support release, Node.js 22, rather than the
 distribution's package. Those freeze whatever the release shipped (Node 18 on
@@ -1154,6 +1297,17 @@ any job needs it. To keep one tool cache between a pool's runners instead, see
 `ghcr.io/eyupio/zoomies-runner-full` is that image built for you: the Docker
 variant with the toolchains most builds reach for already in place, so the
 first step of a job is its own work rather than a download.
+
+In the pool editor it is the **Runner image** dropdown in the **Runner** section:
+*Standard* (the default), *Full toolchains*, and *Custom image* for a reference
+of your own. Each choice comes with a short account of what is in it, when to
+choose it and what it costs, and the dropdown offers *Full toolchains* only for an
+operating system that has one. The Docker variant is not a fourth choice: a pool
+whose jobs get a Docker daemon is moved onto it for you, as
+[Jobs that build container images](#jobs-that-build-container-images) says.
+Choosing *Full toolchains* writes the pool's `image` as the full image for the
+chosen operating system, so the same pool can be made from the API or the CLI by
+naming that image, which `GET /api/v1/pools/platforms` gives in `full_image`.
 
 | Toolchain | Versions | Where a job finds it |
 | --- | --- | --- |
@@ -1481,6 +1635,24 @@ image: the JSON `{"username":"...","password":"..."}` that `docker login`
 writes, base64url-encoded. Empty means anonymous pulls, which is right for
 public images.
 
+Include `serveraddress` (for example `ghcr.io`). The credential is then sent only
+when an image comes from that registry, and every other pull, such as the
+default docker-in-docker sidecar from Docker Hub, is anonymous. Without it the
+credential goes with every pull, which a second registry may refuse, and the
+token is sent to registries it was not made for.
+
+To use a different credential for each registry, give the `auths` map of a
+`~/.docker/config.json` instead, base64-encoded:
+
+```json
+{"auths": {"ghcr.io": {"auth": "<base64 of user:token>"},
+           "registry.example.com:5000": {"username": "bot", "password": "..."}}}
+```
+
+Each pull then gets the credential for its own registry, and an image on a
+registry the map does not list pulls anonymously. An entry may use `auth`,
+`username` with `password`, or `identitytoken`.
+
 Set it when a pool's image lives in a private registry. Without it such a pool
 cannot use `pull_policy: pinned-only` at all; the pull it needs is the one the
 registry refuses, and the runner never starts.
@@ -1630,6 +1802,30 @@ no cause. Ending a job that hangs is the workflow's `timeout-minutes`.
 `0s` leaves a drain unbounded, which is the behaviour before this setting
 existed.
 
+### `scheduler.drain_grace`
+
+How long a **busy runner** that is drained is given to finish the job
+it is on before it is stopped, and the job with it.
+
+Draining such a runner takes its labels off at GitHub, so it is given no other
+job that asks for one of its pool's own labels, and stops it as soon as its job
+ends. The grace bounds the wait for that
+end: it is what lets a drained host, or a pool scaled down, empty rather than
+wait on the longest job somebody started, and how long that may be is yours to
+say. Five minutes is what every drain gave a running job before this was a
+setting. `0s` waits for the job however long it takes.
+
+GitHub does not let `self-hosted`, the operating system and the architecture
+be taken off a runner, so a job whose `runs-on` asks only for those can still
+be given to a drained runner when its job ends. That runner then works through
+such jobs until the grace has passed, and is stopped with the one it is on, as
+every drain did before. Give the pool's workflows one of its own labels in
+`runs-on` to keep the guarantee.
+
+A runner whose labels cannot be taken off (GitHub is unreachable or
+rate-limiting, or its registration was never recorded) is stopped at once, and
+the runner answers the stop by cancelling the job it is on.
+
 ### `scheduler.default_runner_limits`
 
 Whether a runner whose pool leaves `cpus` or `memory_mb` unset is created with
@@ -1740,8 +1936,9 @@ Each one writes a line on the job's timeline, marked *via recovery* rather
 than as an operator's doing, and counts
 `zoomies_job_reruns_total{trigger="fleet_fault"}`.
 
-Turning it on raises `scheduler.auto_rerun_on`, which is a warning rather than
-an error: it is not a weaker security posture, it is a standing permission to
+Turning it on with `scheduler.auto_rerun_limit` above 2 raises
+`scheduler.auto_rerun_on`; the default of 1, or 2, draws nothing, because the
+bound is the reason to trust it. It is a warning rather than an error: it is not a weaker security posture, it is a standing permission to
 spend the installation's GitHub minutes. A job that got as far as running may
 also have had side effects outside GitHub that its author expected to happen
 once (a deployment, a published package) and Zoomies cannot know which.
@@ -1902,13 +2099,66 @@ from a source you trust.
 
 The image is pulled under the host's pull policy, not the pool's, which governs
 the runner image only, so `pinned-only` does not check the sidecar image.
-Pulls use the one credential in `agent.registry_auth`, so a private sidecar
-image has to be on a registry that credential covers. The images a job pulls
-inside the sidecar do not: the nested daemon never sees `agent.registry_auth`,
+Pulls use the credential in `agent.registry_auth` for the image's own registry,
+so a private sidecar image has to be on a registry that setting covers. A credential that names
+its registry in `serveraddress` is sent only to that registry, so the default
+`docker:27-dind` still pulls anonymously from Docker Hub beside a private runner
+image on ghcr.io. The images a job pulls
+inside the sidecar do not use it: the nested daemon never sees `agent.registry_auth`,
 so a private job image needs a `docker login` in the workflow, or credentials in
 the sidecar image's own `/root/.docker/config.json`. Prewarming prepares the
 host's image only; a pool's own image is pulled when its first runner starts. An agent
 older than the pool field ignores it and runs the host's image.
+
+### `agent.registry_mirror.enabled` and `agent.registry_mirror.max_bytes`: keep what the sidecars pull
+
+```yaml
+agent:
+  registry_mirror:
+    enabled: true
+    max_bytes: 21474836480   # 20 GiB; 0 is the default of 10 GiB
+```
+
+A docker-in-docker sidecar's storage starts empty, so every job pulls again the
+images it names, and Docker Hub limits anonymous pulls by the address they come
+from. With the mirror on, the agent keeps what the sidecars on this host pull
+from Docker Hub, on this host's disk, and serves the next pull from there.
+
+* **Public images only.** The mirror asks Docker Hub anonymously and never holds
+  a credential, so an image that needs one is never fetched and nothing private
+  is ever kept. A private image is pulled as it is today.
+* **It listens on the host's own address on the network the sidecars use** (the
+  default bridge's gateway unless `agent.network` or a pool names another) and on
+  nothing else, so a machine on the host's network cannot reach it, on a port
+  chosen each time it starts. Any job on the host can read what it holds, which
+  is public and content addressed.
+* **Only the default sidecar image uses it.** The sidecar's command gains
+  `--registry-mirror`, and when the agent has a proxy configured the mirror's
+  address is added to `NO_PROXY` and `no_proxy`. A pool whose sidecar runs a
+  custom image, from `agent.dind_image` or the pool's own `dind_image`, is left as
+  it is, because that image is where an operator keeps a `daemon.json` of their
+  own, and a mirror named twice stops the daemon starting.
+* **It can only slow a pull down, never fail a job.** If the mirror cannot start,
+  or stops, or cannot reach Docker Hub, the sidecar pulls from Docker Hub as it
+  does without the mirror, and the agent says why in its log once for each
+  reason. The Problems panel says so too, as `host.registry_mirror_degraded`, but
+  only where a pool would have used the mirror there; and `pool.registry_mirror_unused`
+  says when the mirror is on and a pool's own sidecar image means it is not used
+  for it.
+* **It does not touch the host's own Docker daemon**, and so pools that use the
+  host's socket do not use it. Whether it reaches `docker buildx` builders has not
+  been tested.
+* **`max_bytes` is a bound, not a target.** The mirror keeps the images used most
+  recently and evicts the least recently used first, never one being read, and
+  does not keep a single layer larger than a quarter of the bound. Zero is
+  10 GiB; any other value is at least 1 GiB (1073741824), and a smaller one is
+  refused when it is saved.
+
+The mirror is off by default and was built without being run on a real fleet, so
+it makes no promise about speed yet. Changing either setting takes effect when
+the agent restarts. It is not offered when the agent itself runs in a container,
+or when the host has no shared folder to keep it in, and the agent says so in its
+log.
 
 ### `agent.extra_ca_file`: behind a proxy that re-signs TLS
 
@@ -2075,7 +2325,11 @@ as the host lived.
 
 This setting is what re-runs the prewarm. Every interval, each pool's image is
 prewarmed again on every healthy host that can run the pool, which pulls only
-when the tag has actually moved.
+when the tag has actually moved. A preparation asks the registry about a tag
+whatever the pool's pull policy is, so a host that already has `:dev` still
+catches up; an image named by digest is left alone, since a digest cannot move.
+The same applies when you create or edit a pool, or prewarm it by hand, which is
+what makes moving a pool back onto a tag bring its hosts up to date.
 
 It is deliberately not the same thing as a pool's **pull policy**:
 
@@ -2269,6 +2523,7 @@ same way as the setup inventory above does.
 | `ci.no_timeout` | Executable job declarations without `timeout-minutes`. Reusable-workflow callers are excluded; a declared expression is not treated as missing. | Warning |
 | `ci.no_concurrency` | Workflows triggered only by pull-request events without cancelling concurrency at workflow level or on every job. Mixed push/PR, release and deployment triggers are excluded. | Info |
 | `ci.action_not_pinned` | External action or reusable-workflow references without full commit pins, and Docker actions without image digests. Local actions are excluded. | Warning; info if only `actions/*` or `github/*` references are affected |
+| `ci.cache_key_never_matches` | `actions/cache` steps whose key names `github.sha`, `github.run_id` or `github.run_number`. A step with `restore-keys`, the separate restore and save actions, and a key another cache step in the file shares are excluded; a date computed by an earlier step is not seen. | Info |
 | `token.permissions_unset` | Job declarations that inherit permissions without a declaration at workflow or job level. An explicit empty permissions map is a declaration. | Warning for public repositories; info otherwise |
 
 These findings report counts across the files successfully inspected, not
@@ -2321,16 +2576,16 @@ the CLI or the API. These are their fields:
 | `pull_policy` | `if-not-present` (the default), `always`, or `pinned-only`, which refuses to run anything but the digest the pool names. |
 | `platform` | The machine these runners need: `os` (a distribution, not a kernel), `os_version` and `arch`. It picks the runner image, and it keeps the pool off hosts running something else. Every field is optional; an empty one constrains nothing. See [Naming and platforms](naming.md). |
 | `runner_version` | Pin an `actions/runner` release instead of tracking the latest. |
-| `min_runners` | Kept warm even with nothing queued. `0` is usually right. |
+| `min_runners` | Kept warm even with nothing queued. `0` is usually right, and the only value a pool on a [personal account](many-repositories.md#a-personal-account) accepts. |
 | `max_runners` | Hard ceiling. **Always set this**; it is your backstop against a runaway workflow. |
 | `repository_scale_up_limit` | Best-effort limit on new capacity attributed to one repository; `0` disables it. This is a creation throttle, **not** a strict concurrency or isolation boundary: GitHub can assign any matching queued job to an existing compatible idle runner. Strict isolation requires repository-specific pools and corresponding repository-specific `runs-on` labels in workflows. |
 | `priority` | Higher-priority pools are given creation capacity first when the fleet cannot satisfy every pool at once. Pools at the same priority share it fairly. Under `scheduler.max_creates_per_tick`, a lower-priority pool whose oldest queued job has waited a full `scheduler.interval` is first given one create, so a busy top tier cannot starve it; the higher pool's scaling reason then says it was deferred for fairness across priorities. |
 | `idle_timeout` | How long an idle runner waits before being drained. |
 | `ephemeral` | One job per runner. Leave it on. |
-| `no_default_labels` | Off. On, runners register with only the pool's `labels` (no `self-hosted`, operating system or architecture) as `config.sh --no-default-labels` does, and a job asking for one of those no longer matches the pool unless it lists it. Only a non-ephemeral pool may set it: GitHub adds those labels to every just-in-time runner itself. See [Leaving out the default labels](hosts-and-pools.md#leaving-out-the-default-labels). |
+| `no_default_labels` | Off. On, runners register with only the pool's `labels` (no `self-hosted`, operating system or architecture) as `config.sh --no-default-labels` does, and a job asking for one of those no longer matches the pool unless it lists it. Only a non-ephemeral pool may set it: an ephemeral pool's just-in-time runners are always minted with those labels, since GitHub adds none to a just-in-time runner itself. See [Leaving out the default labels](hosts-and-pools.md#leaving-out-the-default-labels). |
 | `docker_mode` | `none`, `dind`, or `host-socket`. Anything but `none` switches a pool on the stock runner image to its Docker variant, under the same tag, see [below](#jobs-that-build-container-images) and [security.md](security.md). |
 | `resources` | `cpus`, `memory_mb`, `disk_gb`, `pids_limit` per runner. Leaving `cpus` and `memory_mb` out is how a pool says “the host decides”: each runner is then given one slot's share of whichever machine it lands on, charged against that host and applied as a real cgroup limit. Set them for the same size on every host. `disk_gb` is advisory, enforced only where the backend can, and independent of that choice. Left unset, each runner is charged 10 GB of working room against the host's free disk; a typed figure is charged instead. |
-| `cpu_burst` | The elastic CPU policy: `mode` is `off`, `observe` (decide and publish metrics, move nothing) or `automatic` (lend the host's spare CPU to a busy runner above its guarantee), and `max_cpus` is the most one runner may be lent up to, with `0` meaning the host's allocatable CPU. Needs automatic sizing on `docker` or `podman`; a new pool that qualifies starts on `observe`, an existing one stays `off`. See [Elastic CPU zoomies](elastic-cpu.md). |
+| `cpu_burst` | The elastic CPU policy: `mode` is `off`, `observe` (decide and publish metrics, move nothing) or `automatic` (lend the host's spare CPU to a busy runner above its guarantee), and `max_cpus` is the most one runner may be lent up to, with `0` meaning the host's allocatable CPU. Needs the pool's CPU to come from the host (no fixed `cpus`; a typed `memory_mb` is fine) on `docker` or `podman`; a new pool that is sized wholly by the host starts on `observe`, an existing one stays `off`. See [Elastic CPU zoomies](elastic-cpu.md). |
 | `memory_burst` | The [elastic memory](elastic-memory.md) policy: `mode` is `off`, `observe` (decide what would be lent and record it, change nothing) or `automatic` (raise a running container's memory limit out of memory the host has not promised to a runner), `max_memory_mb` is the most one runner may hold, its own share and what it is lent together, with `0` meaning half as much again as it starts with, and `spill_mb` is the swap each container may use as the last resort, with `0` allowing none. Needs the `docker` or `podman` backend; a new pool on one starts on `observe`, an existing one stays `off`. The only setting of a pool the controller keeps that is yours beyond its warm count, cap, pause and idle timeout. A host's `runner_profile.standard.burst_max_memory_mb` can lower the ceiling and never raise it. |
 | `runner_settings` | The fleet settings this pool overrides: `provision_timeout`, `drain_timeout`, `max_runner_lifetime`, `scale_up_delay`, `docker_wait` and `shm_size_mb` (the runner container's /dev/shm in MB, a number rather than a duration, overriding `runners.shm_size_mb`; `0` is Docker's own 64 MB). Every field is optional and a pool follows the fleet on the ones it leaves alone, including after the fleet's own figure changes. Zero is an answer in each rather than an absence, so an absent field, an explicit `null` and `"0s"` are three different things. See [Runner settings a pool can override](hosts-and-pools.md#runner-settings-a-pool-can-override). It also holds `devices`, host devices mapped into the pool's runners (only `/dev/kvm`, on an ephemeral pool whose `host_selector` selects `kvm: ok`, whose `docker_mode` is `none`, with a label of its own and its own workflow-restricted runner group; placed only on agents with `agent.devices_only`), which is not a fleet setting, and `devices_changed_at`, when they last changed, which the server sets: see [Host devices](hosts-and-pools.md#host-devices-devkvm). |
 | `tmpfs` | Keeps the runner's `work` folder, and `tmp` if asked, in memory instead of on the host's disk. Off for every pool. Each is `{enabled, size_mb}`; `size_mb: 0` fits the folder to the memory limit. `daemon` is a Docker-in-Docker pool's image store. A tmpfs is charged to that limit, so it is proposed raised rather than raised for you, see [Keeping the work folder in memory](hosts-and-pools.md#keeping-the-work-folder-in-memory). Docker and Podman only. |
@@ -2408,15 +2663,20 @@ absolute path puts the cache on a disk you chose; anything else is treated as a
 volume-name prefix. Zoomies appends the scope's own identity to whichever you
 give, so two pools never collide, and refuses a source containing `..`.
 
-`size_limit` is enforced, not advisory. As a runner starts, whole cache entries
-are removed, least recently modified first, until the cache is back under the
-limit. Deleting from a cache is only safe while nothing is reading it, so a
-runner that starts to find another runner still using the same cache leaves it
-alone and the next start tries again, on a pool with `max_runners` above one,
-that is most starts, and the eviction happens at the one that finds it idle.
-This bounds how far the cache drifts over the limit from one job to the next.
-It is not a filesystem quota: a single job can still fill the disk before the
-next runner starts, and if that matters, give the cache its own filesystem.
+`size_limit` is one budget per pool on each host: package entries, every
+retained tool image generation and the local Actions cache service share it.
+The agent checks on its reconciliation tick (normally every 30 seconds), even
+when no new runner can be placed. At an idle point it evicts whole package and
+tool entries, oldest first, then gives the service the room left over. Limit
+changes arrive on heartbeats and apply without restarting the agent or service.
+
+A running or starting container, an in-flight tool fill, an unavailable
+inventory or an unreadable directory defers package/tool eviction. This is not
+a filesystem quota: a live job can still fill the disk, and a continuously
+busy pool can remain over its limit until it becomes idle. Host cards show
+measured cache bytes and explain deferrals, including an over-limit cache. If
+a strict quota is needed, give the cache its own filesystem. Zero leaves
+packages and tools unlimited; the Actions service defaults to 10 GiB.
 
 Only a directory can be measured, so a non-zero `size_limit` requires `source`
 to be an absolute host path. On a named volume the bytes are the daemon's, on a
@@ -2474,6 +2734,92 @@ It needs the cache on and a container backend: a process runner uses the host's
 own tool cache already. A host whose shared folder cannot be created starts the
 pool's runners without the kept tool cache and says so in its log, rather than
 not starting them.
+
+#### Serving the Actions cache from the host
+
+`cache.service` runs a cache service on each host for the pool's runners, so
+the Actions cache is kept on the host instead of in GitHub's service. That is
+`actions/cache` and the caches the `setup-*` actions keep, **with no change to
+any workflow**. It is a setting of the pool,
+stored with it (the **Serve the Actions cache from the host** box in the pool
+editor's **Speed-ups** section, or `zoomies pools edit --cache-service`), and it
+is off unless you ask for it.
+
+```yaml
+cache:
+  enabled: true
+  scope: pool          # or: repository
+  service: true
+```
+
+The runner sets the address of GitHub's results service for every JavaScript
+action itself, after the step's own environment, so nothing a pool or a workflow
+sets can change it, and that address is also where `upload-artifact` and
+`download-artifact` find the artifact service, so it cannot be pointed at a cache
+service. The runner image therefore wraps the `node` the runner starts actions
+with. When the agent has given the runner the address of its host's service, in
+`ZOOMIES_CACHE_SERVICE_URL`, the wrapper loads a small script that rewrites the
+calls addressed to the cache service and nothing else: artifacts, and every other
+request an action makes, go where they always did. With the variable unset it
+changes nothing. That is why this needs one of the Zoomies runner images; a pool
+with an image of its own keeps GitHub's cache.
+
+The service listens on the host's address on the network the runners are
+attached to, and on nothing else, on a port of its own for each pool (and each
+repository, for a repository-scoped cache), so it is shared with exactly the
+runners the pool cache is. It keeps its entries in the host's
+[shared folder](#the-shared-folder), under `cache/service`, within the cache's
+remaining `size_limit` after packages and tools, or 10 GiB where no limit is
+set, evicting the least recently used first. An agent restart starts a new service on a new port, and runners that
+were already running keep the old address, so their cache calls miss until they
+finish; a miss is a slower build and never a failed one.
+
+Everything it cannot do is a runner on GitHub's cache, as before, and the host's
+log says why once for the pool: no shared folder, an agent that runs in a
+container, no address for the host on the runners' network, or a firewall that
+does not let the runners' network reach it. Whether the host's own firewall
+allows a container to reach the host on that port is yours to check.
+
+It shares more than a build cache does. What an action saves here, a later job
+restores, and a pull request reads its base branch's entries and writes only its
+own, as GitHub's cache does. That rule reads the job's token and does not check
+it, so it guards against a workflow doing the wrong thing and not against code
+that is trying to. The boundary is the pool: keep untrusted pull requests on a
+pool of their own, as [Security](security.md) says for any self-hosted runner.
+
+What the service does check, without being able to verify GitHub's signature: a
+token that is not shaped like a runtime token (three parts, a JSON payload)
+cannot restore or save anything, and a token with no write scope cannot save. Both
+are a miss or a failed save, never a failed build. What it cannot do is tell a
+real token from a forged one, so code that can reach a pool's address can read
+every entry the pool holds by sending a well-formed token that names no scopes,
+and can write under any ref it names. The `size_limit` holds for the whole pool,
+across the repositories of a repository-scoped cache, and bytes of saves still in
+flight count against it; the number of open saves, the blocks in one save and the
+bytes they hold are bounded too.
+
+It needs the cache on and a container backend. On a docker-in-docker pool it also needs an agent that keeps the runner image's wrapper in the externals volume: agents before that put the real Node over it, so the runner never loaded the redirect and the service sat unused. The volume is refilled once, under a new name, and the old one is swept. Only JavaScript actions are
+redirected, so a Docker action keeps GitHub's cache, and so, by default, does
+Buildx's `type=gha` image-layer cache: BuildKit is a separate program that reads
+the results address for itself.
+
+**Image builds (experimental, off by default).** Set `ZOOMIES_CACHE_SERVICE_BUILDX`
+to `true` in the pool's environment and the `docker` commands a JavaScript action
+starts, which is how `docker/build-push-action` and `docker/bake-action` run
+`docker buildx build`, are given the host's address for their `type=gha` cache.
+The action's own address is not changed, so its artifact calls still go to
+GitHub. A `docker buildx build` typed into a `run:` step is not started by an
+action and is not reached.
+
+It is separate, and off, because it can fail a build where the redirect above
+cannot. A cache export the service refuses fails a build that does not say
+`ignore-error=true`, where the toolkit only warns. The builder also reaches the
+service from inside the sidecar's own network, which an action's calls never
+cross, so the host's firewall has to let that traffic through too. It has been
+checked against BuildKit's own cache client (save, restore by key, ranged reads
+of a large layer, a miss) and against the preload under a real Node. It has not
+been run against a live BuildKit builder, so turn it on for one pool, run an
+image build twice and look for the second one importing layers from the cache.
 
 #### Filling the tool cache
 
@@ -2671,6 +3017,37 @@ Raise this to at most **16** only when measured registration throughput needs it
 an outage may then leave that many requests already in flight. Lowering it takes
 effect as existing requests finish. Admission resumes on a scheduling pass after
 the hold expires. Registration quota exhaustion does not increase pool failure backoff.
+
+Where admission is what limits creation, at one request in flight, a pool whose
+creates were all turned away is served first on the next pass, the one turned
+away longest first, so pools take turns. Without that, a lower-priority pool's
+fairness share (see `priority` on a pool) would be planned first on every pass
+and take every admission while the higher-priority pool waited.
+
+### `scheduler.starts_under_pressure`
+
+How many runners the scheduler may place at once on a host while its CPU is
+under pressure, and how many docker-in-docker runners its agent initialises at
+once whatever the CPU. The default of **1** is what every host had before this
+was a setting: a busy host takes no other runner until the one starting
+registers, and at most one daemon is initialising on it, so a saturated host is
+not asked to bring several up together.
+
+On a host that can carry it, more shortens the wait for that turn. On one host
+at 92–94% CPU, with docker-in-docker runners and jobs of a few minutes, **2**
+took the time from a runner's creation to its job's start from 53 to 27
+seconds at the median (87 to 40 at the 90th percentile), with no runner failing
+to start; the jobs done per hour did not change, because the host's CPU was
+already the limit, so the gain is each job starting sooner. Raise it a step at
+a time and watch the starts that fail.
+
+The agent is told the figure on every heartbeat, so a change reaches it without
+a restart. An agent older than the setting starts one DinD runner at a time
+whatever it says.
+
+On the agent, the figure widens only the docker-in-docker startup lane; runners
+that bring no daemon still start one at a time there, so the gain is mostly a
+shorter wait for daemons under pressure.
 
 ### `agent.prewarm_timeout`
 

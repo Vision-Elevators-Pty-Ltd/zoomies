@@ -128,7 +128,11 @@ In detail:
    for pending and newly planned runners share one budget across pools.
 5. For each `create` action the controller picks the installation, resolves the
    runner image from the pool's own image or its platform, asks GitHub for a JIT
-   configuration, writes a `runners` row in `provisioning`, and queues a task for
+   configuration (on the organisation or the repository the installation targets,
+   or, for a personal account, on the repository the action names: GitHub keeps
+   no runners on a person's account, so the scheduler plans such a pool a
+   repository at a time and each create carries the repository of the job it is
+   for), writes a `runners` row in `provisioning`, and queues a task for
    the chosen host's agent. A JIT configuration registers exactly one
    runner and cannot be replayed, which is what makes it safe to hand to a
    container in its environment; a non-ephemeral pool has to run `config.sh`, so
@@ -152,9 +156,10 @@ In detail:
 Every one of those steps publishes on the event bus, and the UI is watching a
 Server-Sent Events stream, so the operator sees it happen without refreshing.
 So does every change an operator makes through the API, and the two things
-that are computed rather than stored -- the Overview's statistics and the
-problems list -- are worked out again after every pass and sent when they
-differ. Each frame is the resource's `GET` shape, rendered by the same code
+that are computed rather than stored (the Overview's statistics and the
+problems list) are worked out again by the pass, no more often than every few
+seconds, and sent when they differ. Each frame is the resource's `GET` shape,
+rendered by the same code
 (see [api-surface.md](api-surface.md#sse-event-kinds)).
 
 ### Jobs GitHub no longer reports
@@ -294,6 +299,13 @@ stands that installation down and carries on with the rest, because the quota is
 per installation and abandoning the sweep would let one organisation out of
 quota stop every other one from scaling.
 
+Arriving deliveries say webhooks work, not that every one does. GitHub gives a
+delivery up after ten seconds, and the job it announced is then known to nobody;
+with the rest still arriving, the installation would stay skipped and the job
+would wait for webhooks to go quiet, which on a busy fleet they never do. So
+while a delivery has been refused or has failed in the last five minutes, the
+poller lists the queue of every installation, at most once every two minutes.
+
 The poller's repository, run and job reads are conditional, as are the known-job
 and runner-registration reconciliation reads. Every sweep still asks GitHub, so
 there is no stale local answer, but an unchanged `304 Not Modified` response does
@@ -420,8 +432,14 @@ stateDiagram-v2
 * **idle** -- registered with GitHub, waiting for a job.
 * **busy** -- executing a job.
 * **draining** -- told to stop taking work and exit. A busy runner in
-  `draining` is given five minutes to finish the job it is on; if it takes
-  longer the runner is stopped and GitHub marks that job failed. That is what
+  `draining` is given `scheduler.drain_grace` (five minutes by default) to
+  finish the job it is on; if it takes longer the runner is stopped and
+  GitHub marks that job failed. It is taken off GitHub's assignment
+  meanwhile, by removing its labels, so it is given no other job that asks
+  for one of its pool's own labels, and it is stopped as soon as its job
+  ends. GitHub keeps `self-hosted`, the operating system
+  and the architecture on every runner, so a job that asks only for those can
+  still be given to it. That is what
   lets a drained host actually empty rather than waiting on the longest job
   somebody started, and it is why draining a busy runner asks first.
 * **removed** / **failed** -- terminal. A failed runner stays on the Runners
@@ -527,7 +545,7 @@ to one is made knowing the rest. Three tests in `internal/controller`
 | A typed memory size is a floor for a runner whose job is known to need more, never a ceiling, under `scheduler.history_raise=on` (the default). The need is the booking headroom on top of the larger of the ninetieth percentile of the job's finished peaks and the largest limit a run was killed at, from at least five runs (`raiseNeedMB`); not the ledger's figure, which counts a kill at half as much again before adding the headroom and as a size would turn two kills at 24 GB into 45 GB. It is bounded twice: never more than `scheduler.HistoryRaiseMaxFactor` times the typed size, and never past what the host can hold (its memory less the valve's floor, its allocatable memory, its daemon's memory and the host's own runner ceiling, `HistoryRaiseCap`). Before a job is known, runners are placed first for their raised size: on a pool the valve can raise later, as many as there are such jobs waiting, less the pool's raised runners still waiting for a job at a size that serves the need and not being reaped this pass; on a pool that can only be raised at creation (a shared pair on every host that could run it), every runner created while such a job waits, which costs that pool start rate while the job waits, on a host whose booking and measured memory have room for it at that size, and created at it; where no host has, it is placed at the typed size exactly as before, because holding a pool's light jobs for its heaviest one is the deadlock of 1 November. This applies to a pool whose typed figure is the whole runner's limit (no daemon, or a pair held to one limit), since a shared pair's slice is set once, at creation, and the valve cannot raise it; so a heavy job GitHub gives a shared pair created at the typed size is still killed at it, and the raise makes that rarer rather than impossible. Once GitHub has said which job a runner took, the pass names the runner's need (`Plan.RunnerNeeds`) and each heartbeat gives a runner with limits of its own whose need is above what it was created with a memory-valve rule in automatic mode up to that need (`HistoryGrantFor`), whatever its pool's own valve mode; a lending pool's rule keeps the larger ceiling, and an observing pool's becomes an automatic rule at the grant's ceiling. A pass that could not read the jobs' history or which job each runner runs names no needs (nil), and the last pass's stand for at most five minutes (three passes where the interval is longer), after which the grants are dropped. Each kill at a raised size lifts the next need by the headroom, to the cap. The grants are added to the capacity the agent checks its loans against, which the host's measured free memory still bounds, and the agent re-reads free memory before every raise as it always has. In the overcommitted ledger such a runner is booked at its grant's ceiling, above its size. Nothing is granted until the first pass after a controller starts, and an agent told nothing keeps every limit it has already raised. Off, no runner is raised and the plan is the one made before the setting existed, action for action. | `scheduler.HistoryRaiseMaxFactor` 2; `scheduler.BookingMinSamples` 5 | `internal/scheduler` (`history_raise.go`, `grant`, `placeAvoiding`, `booker.runner`); `internal/controller` (`elasticMemoryDirective`, `historyGrant`) |
 | A full fleet hands its room to the oldest waiting job first under `scheduler.oldest_first=on` (the default). Each pass lines up every pool's oldest unserved job (the oldest its idle, starting and new runners do not already cover), oldest first across pools, before any pool is served. A job whose runner fits somewhere has that room held until it is placed, so a younger pool served earlier in the pass cannot take it; the oldest job whose runner fits nowhere, once it has waited two minutes (`reserveAfter`), has its whole size (raised where history raise would raise it) reserved on the host with the smallest shortfall, and it is the only one reserved for among pools that share machines, since a reservation idles the room it fills. A hold is taken out of the ledger exactly as the runner would be (a slot and CPU on its host, its booking and start charge on every agent sharing the machine) while a younger pool is placed, and put back after, so a younger runner starts anywhere in what is left beside the holds older than its own oldest job, and a reservation costs only the room the old job is waiting for. A hold binds pools of its own priority or lower. A pool kept out says `waiting: capacity on <host> reserved for older job <id>` in its reason and job explanation, and both jobs' timelines get one `reserved` entry per change. Off, the plan is the one made before the setting existed, action for action. Without it, 13 Nov 2026 saw a 24 GB job wait 7.6 to 10.3 minutes while 18 to 56 younger jobs started on the same hosts. | `scheduler.reserveAfter` 2 min | `internal/scheduler` (`oldest_first.go`, `allocate`, `grant`); `internal/controller` (`noteHolds`) |
 | A runner is given what it was charged. A pool's own `resources` become its runners' cgroup limits, and each field the pool left unset becomes one slot's share of the host's allocatable machine, the same share `Reserve` charges, as a limit of its own, so the books and the cgroups say the same thing. The share is given only where it would bind: on a container backend whose daemon has said in its probe that it can apply that field, on a host that has reported its size, and never on the `process` backend. The CPU share is floored to the hundredth rather than rounded, so a host's shares never sum past the machine; the reserve under them has a floor of half a core or a twentieth of the machine, so the daemon keeps answering while every runner is flat out. A `dind` pair charged twice, a figure the pool typed, receives that same figure on each container, so the pair and the books agree; a pair charged one share instead splits it between the two, because a slot is one runner however many containers it takes to run it. What a runner was given, and whether the pool or the host gave it, is written on its row at create and never recomputed, because an OOM kill needs to say which limit it was. | `scheduler.Allocation`, `scheduler.HostShare`; `store.MinHostReserveCPUs` 0.5, `store.MinHostReserveCPUFraction` 0.05; `store.AllocationFromPool`, `store.AllocationFromHost`; `scheduler.default_runner_limits` | `internal/scheduler` (`allocation.go`); `internal/store` (`Host.CPUReserve`, `Host.Allocatable`); `internal/controller` (`createRunner`); `internal/backend` (`stampResourceLabels`) |
-| An overwhelmed host is stepped down a ladder, never switched off. The pressure holds refuse new starts while a fresh sample says CPU or memory is acutely short and release on the next sample that does not; the throttle is what outlasts a sample. Each rung takes a quarter of the host's slots and, down to half, a quarter of every runner's CPU quota. It climbs one rung at a time, no sooner than two minutes after the last, while the host stays overwhelmed (a CPU hold with a runner no quota binds, a load average at twice the cores while CPU is at 85% or more, or memory at the reserve) and comes down one rung after five minutes of unbroken calm. The load average is read as CPU pressure only while CPU is at 85% or more, for overwhelmed and for calm alike, because Linux counts a task waiting on disk in it: an IO-heavy host at 45% CPU reads a load of two per core, and judged on load alone it was throttled for its disks and then never calm enough to climb down. A host whose samples stop is lifted after ten minutes, since a host nobody can measure is placed by its configured capacity. The effective capacity never falls below one, because a host taking nothing is a cordon and a cordon is the operator's. The controller owns every field of the throttle and decides it from what the host measured; a heartbeat carries measurements, never a decision, so a host cannot talk its way off its own rung. The agent applies the CPU factor to every runner it tracks on each heartbeat, idempotently, and never lowers a live container's memory: the one thing that raises it is the memory valve, below. | `scheduler.ThrottleStep` 2 min; `scheduler.ThrottleRecovery` 5 min; `scheduler.StaleThrottleReset` 10 min; `scheduler.LoadPerCPUOverwhelmed` 2.0, `scheduler.LoadPerCPUCalm` 1.0; `store.MaxThrottleLevel` 3; `store.MinCPUFactor` 0.5; `store.CPUHoldWindow` 30 s; `scheduler.host_throttling` | `internal/scheduler` (`NextThrottle`, `ThrottleReason`); `internal/store` (`HostThrottle`, `Host.EffectiveCapacity`, `SetHostThrottle`); `internal/controller` (`settleThrottle`, `ClearHostThrottle`); `internal/agent` (`applyThrottle`); `internal/backend` (`UpdateResources`) |
+| An overwhelmed host is stepped down a ladder, never switched off. The pressure holds refuse new starts while a fresh sample says CPU or memory is acutely short and release on the next sample that does not; the throttle is what outlasts a sample. Each rung takes a quarter of the host's slots and, down to half, a quarter of every runner's CPU quota. It climbs one rung at a time, no sooner than two minutes after the last, while the host stays overwhelmed (a CPU hold with a runner no quota binds, a load average at twice the cores while the CPU is at or above 85%, or memory at the reserve) and comes down one rung after five minutes of unbroken calm. A host whose samples stop is lifted after ten minutes, since a host nobody can measure is placed by its configured capacity. The effective capacity never falls below one, because a host taking nothing is a cordon and a cordon is the operator's. The controller owns every field of the throttle and decides it from what the host measured; a heartbeat carries measurements, never a decision, so a host cannot talk its way off its own rung. The agent applies the CPU factor to every runner it tracks on each heartbeat, idempotently, and never lowers a live container's memory: the one thing that raises it is the memory valve, below. | `scheduler.ThrottleStep` 2 min; `scheduler.ThrottleRecovery` 5 min; `scheduler.StaleThrottleReset` 10 min; `scheduler.LoadPerCPUOverwhelmed` 2.0; `store.MaxThrottleLevel` 3; `store.MinCPUFactor` 0.5; `store.CPUHoldWindow` 30 s; `scheduler.host_throttling` | `internal/scheduler` (`NextThrottle`, `ThrottleReason`); `internal/store` (`HostThrottle`, `Host.EffectiveCapacity`, `SetHostThrottle`); `internal/controller` (`settleThrottle`, `ClearHostThrottle`); `internal/agent` (`applyThrottle`); `internal/backend` (`UpdateResources`) |
 | Memory is lent from a pool the controller works out and the agent hands out, and it is the one thing an agent decides for itself between heartbeats. Each heartbeat the controller charges every runner on a host its guarantee (idle ones the largest between them, one compatible queued start held back) takes that and a floor (the host's reserve and a twentieth of the machine) from the machine, limits what is left by the memory the host measured as free, and answers with the rules: that capacity, the floor, and each runner's guarantee, ceiling and swap allowance. A kernel about to kill a compiler does not wait for the next heartbeat, so the agent looks at each container every second when it is using seven tenths of its limit or is climbing fast enough to reach it within ten seconds, and every five otherwise, and raises a limit to a third above its use inside those rules, re-reading the host's free memory before each raise. It only ever raises: lowering a live limit is what kills the job a loan was meant to save, so a loan is never taken back, and is written on the runner's row and charged to the host by the placement ledger until the runner is removed. An agent the controller has stopped answering keeps the last rules, because a controller restart must not be what kills a job. Observe mode makes the same decisions against a virtual limit and records what it would have lent. | `scheduler.MemoryPoolSafetyShare` 0.05; `scheduler.DefaultMemoryCeilingFactor` 1.5; `agent.MemoryMargin` 1.3, `MemoryStepMB` 64, `MemoryMinimumRaiseMB` 128, `MemoryHotShare` 0.70, `MemorySpillShare` 0.90; `memoryBlockedFor` 15 min | `internal/scheduler` (`PlanMemoryPool`, `MemoryCeiling`, `MemoryPoolFloor`); `internal/controller` (`elasticMemoryDirective`, `noteMemoryValve`); `internal/agent` (`GuardMemory`, the guard loop); `internal/backend` (`RaiseMemory`, `PlanScratch`); `internal/store` (`SetRunnerLentMemory`) |
 | An agent asserts no state for a live runner. It says `registering` when its create succeeded and `removed` or `failed` when the workload exited, read from the exit code; in between it reports the phase and leaves the state empty, because whether GitHub has handed the runner a job is not the host's call. The controller reads a running phase on a `registering` row as `idle`, and the webhook is what makes it `busy`. A runner's end is reported once. | - | `internal/agent` (`ReconcileOnce`); `internal/controller` (`applyReports`) |
 | A host may only speak for its own runners. A task result or a runner report from a host that does not own the runner is refused. A host that joins again under its name keeps its id, gets a new token, and drops every runner row recorded against the old one. | - | `internal/controller` (`ReportResult`, `applyReports`, `Join`) |
@@ -770,9 +788,61 @@ staged connection. Setup never invokes agent join or changes runner host state.
 The assistant, the pull request repair, the AI Context verification and the
 optimisation previews follow the rule the kennel loop set: they run outside the
 reconcile lock, and the two that watch for work of their own, AI Context
-verification and Eli's repair loop, each in a bounded loop of its own, because a
+verification and Eli's repair worker, each in a bounded loop of its own, because a
 model answer and a GitHub read are slow and nothing about scaling should wait
-with them. Each is bounded at its edges before anything is written:
+with them. Eli observes published repair commits in a separate guarded loop, so
+a model request cannot hold up their check outcomes. Generation stays serial;
+both loops stop with the controller and respect its fence, lease and transfer
+drain. Comment delivery records only the comment ID, leaving the check outcome
+and polling clock intact.
+
+A durable watch is the separate record that a person asked for one pull request
+to keep being followed. It is admitted explicitly from an enabled Automatic
+policy and a live pull request, never inferred from a policy or a failed job.
+The watch stores its own owner, provider and policy revision, the head and base
+it started from, its capability selection and its next check, and an attempt
+may point back at the watch that authorised it. A short lease keeps one observer
+on a watch at a time; a restart releases a lease left by the previous process
+and makes that interrupted observation due again, because observing a pull
+request is read-only. A separate guarded loop claims one due watch, pauses it if
+the repository policy stops being automatic, stops it when the pull request
+closes, and records the current head, overall check state, bounded check-run and
+legacy-status evidence, and the target tip and merge base GitHub reports. The
+conflict evidence is detection only: no repository code runs and no conflict is
+resolved or published yet. The bounded three-way merge lives in
+`internal/gitmerge` and runs in `zoomies git-worker`, the command in the separate
+Git worker image (`deploy/Dockerfile`'s `gitworker` target, built by
+`make image-gitworker`): one JSON request, one JSON answer, no hooks, no external
+merge driver and no credentials. CI and releases publish it as
+`ghcr.io/eyupio/zoomies-git`. The controller builds the repository from three
+pinned commits and serves it over the agent transport; the agent that was told
+to merge it unpacks the repository into a temporary workspace, runs the worker
+image there with only that workspace mounted and no network, posts the one
+answer back, and removes the workspace whatever happened. The controller removes
+a prepared repository on its answer, at its deadline, or at shutdown. A watch
+that has the conflicts capability starts that worker when GitHub reports the
+head is not mergeable, asks the model to resolve only the conflicted files it
+supplied, and builds a commit from the merged tree with the pull request head
+first and the pinned base second. The branch is advanced without force after the
+watch, policy, provider, installation, head and target tip are read again; a
+movement or a pause discards the work. Repository-wide admission lists open pull requests once, within a page cap, and admits eligible ones without resuming a pause
+recorded on one pull request; forks, drafts and other exclusions are returned as
+reasons. Repository-wide admission records a separate explicit decision for the
+repository, in its own table; a per-PR watch never implies one. A five-minute
+pass revisits the least recently discovered decisions, rotates through them in
+bounded batches and admits newly opened pull requests through the same
+create-only path. A verified `pull_request` opened or reopened delivery wakes
+that admission immediately when the App subscribes to it; the periodic pass
+remains the fallback.
+
+A failed check starts at most one repair for the watched head. The watch keeps
+the chain count, last failure signature and stop reason in SQLite, so a restart
+or redelivered check cannot reset the three-attempt limit; a healthy observation
+resets it. A paused or stopped watch refuses a queued repair and is checked again
+after model work before publication. An uncertain publication is still never
+replayed: the attempt is marked interrupted, as it always was.
+
+Each subsystem is bounded at its edges before anything is written:
 `internal/redact` strips credentials and commit authors' email addresses from
 text bound for a model, and `internal/prrepair` holds the path allow-list, the
 blob caps and the refusal of anything credential-shaped on the server, where

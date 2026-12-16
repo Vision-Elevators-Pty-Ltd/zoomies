@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eyupio/zoomies/internal/gitbare"
 	"github.com/eyupio/zoomies/internal/github"
 	"github.com/eyupio/zoomies/internal/store"
 )
@@ -78,6 +79,9 @@ func (d *demoClient) ListRunners(context.Context) ([]github.Runner, error) { ret
 // DeleteRunner succeeds: the desired end state -- no such registration -- is
 // already true.
 func (d *demoClient) DeleteRunner(context.Context, int64) error { return nil }
+
+// RemoveRunnerLabels succeeds for the same reason: a demo runner takes no job.
+func (d *demoClient) RemoveRunnerLabels(context.Context, int64) error { return nil }
 
 func (d *demoClient) ListRunnerGroups(context.Context) ([]github.RunnerGroup, error) {
 	return []github.RunnerGroup{{ID: 1, Name: "Default"}}, nil
@@ -180,6 +184,11 @@ var _ github.RepoReader = (*demoClient)(nil)
 // workflows at all, which is what the "hide repositories with nothing to move"
 // filter exists for, and one that has already been migrated, which has nothing
 // to move for the opposite reason.
+// ReadFile has no file to give: the demo's workflows refer to no local action.
+func (d *demoClient) ReadFile(_ context.Context, repo, path string) (string, error) {
+	return "", fmt.Errorf("%s in %s: %w", path, repo, github.ErrNotFound)
+}
+
 func (d *demoClient) ListWorkflows(_ context.Context, repo string) ([]github.WorkflowFile, error) {
 	for _, quiet := range demoQuietRepos {
 		if repo == quiet {
@@ -290,4 +299,16 @@ func (d *demoClient) RerunFailedWorkflowJobs(context.Context, string, int64) err
 
 func (d *demoClient) CancelWorkflowRun(context.Context, string, int64, bool) error {
 	return ErrDemoFixture
+}
+
+// ArchiveOf has nothing to serve: a demo repository exists in the fixture, not as
+// commits GitHub would hand over as a tarball.
+func (d *demoClient) ArchiveOf(context.Context, string, string, gitbare.ArchiveOptions) ([]gitbare.File, error) {
+	return nil, ErrDemoFixture
+}
+
+// CommitOf has nothing to serve for the same reason: the demo's commits are
+// fixture strings, not objects GitHub would describe.
+func (d *demoClient) CommitOf(context.Context, string, string) (github.CommitInfo, error) {
+	return github.CommitInfo{}, ErrDemoFixture
 }

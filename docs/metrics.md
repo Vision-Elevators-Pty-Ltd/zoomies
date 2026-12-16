@@ -59,8 +59,9 @@ memory, so they are always current and never drift.
 | `zoomies_host_capacity` | gauge | - | Runner slots across healthy, uncordoned hosts: what their operators set, or (on a host given a standard runner size) what its machine holds of that size, up to the capacity set. |
 | `zoomies_host_effective_capacity` | gauge | - | The same slots as the hosts' throttles leave them. Equal to the previous while no host is throttled; the gap between the two is the throttle. |
 | `zoomies_host_capacity_used` | gauge | - | Slots occupied on healthy, uncordoned hosts; the same hosts the two capacity figures count, so dividing by the effective figure gives utilisation. Runners still finishing on a cordoned or silent host are not in it; `zoomies_runners` counts every live runner. |
-| `zoomies_host_cpu_usage_percent` | gauge | `host` | Recent whole-host CPU occupied, including I/O wait. Missing when stale or unmeasured. |
+| `zoomies_host_cpu_usage_percent` | gauge | `host` | Recent whole-host CPU occupied, including I/O wait and steal. Missing when stale or unmeasured. |
 | `zoomies_host_io_wait_percent` | gauge | `host` | Recent whole-host share of CPU time spent idle with work waiting on disk. `cpu_usage_percent` counts that time as busy, so a build stalled on a saturated disk reads as a host hard at work without this. Missing when stale or unmeasured. |
+| `zoomies_host_steal_percent` | gauge | `host` | Recent whole-host share of CPU time the hypervisor kept from this virtual machine. `cpu_usage_percent` counts that time as busy, so a host that is being starved by its provider reads as one hard at work without this: a host at 70% busy with 40% of it steal is doing about 30% of its own work. Missing when stale or unmeasured, and on a kernel that does not report it, which is not a machine that was never starved. Nothing the scheduler decides is judged on it. |
 | `zoomies_host_disk_total_bytes` | gauge | `host` | Size of the filesystem holding the agent's work directory. Missing when the host has not measured it, which is not a full disk. |
 | `zoomies_host_disk_free_bytes` | gauge | `host` | Space a runner may still write to on that filesystem, which is less than the space unused by the reserve the filesystem keeps for root. Missing when the host has not measured it. |
 | `zoomies_host_disk_bound` | gauge | `host` | 1 while the host has been waiting on its disk for at least ten minutes with I/O wait above 20%, 0 otherwise. Reported for every host, so a threshold rule keeps matching when nothing is wrong; `zoomies_host_usage_fresh` says whether a zero has a recent measurement behind it. The same condition drives the `pool.tmpfs_suggested` advice. |
@@ -69,7 +70,7 @@ memory, so they are always current and never drift.
 | `zoomies_host_memory_lent_bytes` | gauge | `host` | Memory the host's runners hold beyond what they were created with. A loan is not taken back, so it falls only as the runners that hold it go. Missing for a host with no runner on a pool that has the memory valve on. |
 | `zoomies_host_admission_held` | gauge | `host` | 1 while measured CPU or memory pressure holds new starts; running jobs continue. |
 | `zoomies_host_usage_fresh` | gauge | `host` | 1 when usage is less than 90 seconds old; 0 when placement falls back to reservations. |
-| `zoomies_host_load_average_1m` | gauge | `host` | Recent whole-host one-minute load average. Missing when stale or unmeasured. Past twice the host's CPUs, while CPU is at or above 85%, it is what throttles the host; under one per CPU is calm. Below 85% CPU it is not read as pressure, since it also counts tasks waiting on disk. |
+| `zoomies_host_load_average_1m` | gauge | `host` | Recent whole-host one-minute load average. Missing when stale or unmeasured. Past twice the host's CPUs while the CPU is at least 85% busy it is what throttles the host; on its own it is not a pressure signal, because it also counts tasks blocked on I/O. |
 | `zoomies_host_runtime_recovering` | gauge | `host` | 1 while the host's agent reports its container runtime in a recovery cooldown (new starts held until one recovery attempt) and 0 otherwise. Reported for every host. The drawer's `host.runtime_recovering` says which failure it is and when the attempt is due. |
 | `zoomies_host_throttle_level` | gauge | `host` | The rung of the throttle ladder the host is on after sustained pressure, 0 to 3. Reported for every host, throttled or not, so a threshold rule keeps matching when nothing is wrong. |
 | `zoomies_host_os_checks` | gauge | `host`, `state` | The checks on a host's latest [OS report](host-health.md) that need attention, by `warning`, `error`, `skipped`, `suggestion` or `accepted`. The first three count only what `zoomies doctor` counts by default (the safe tier, without optional checks) and are the numbers the host page and the `host.os_health` problem use; a pending reboot is not one of the warnings, because `zoomies_host_reboot_pending` says it. `suggestion` is a warning that is only a choice, from another tier or optional. `accepted` is a counted warning an operator has accepted as deliberate: it is no longer in `warning`, so a rule on `warning` keeps meaning unaccepted checks, and the host page and `zoomies doctor --host --verbose` show who accepted it and why, and `zoomies hosts list` shows how many. All five are reported for every host with a report, zeroes included, so a threshold rule keeps matching when nothing is wrong; there is no `ok` state, so the five do not add up to the number of checks. Missing for a host that is offline, has sent no report or sent only a container's partial one. Counts only, never the name of a check. |
@@ -148,10 +149,24 @@ will not fire when the numbers stop arriving altogether.
 | `zoomies_host_runtime_failures_total` | counter | `kind` | Container-runtime failures agents have reported, each one opening or extending a cooldown on new starts: `unavailable` (the daemon could not be reached) or `timeout` (it did not answer in time). Counted when the controller hears of them, so failures during a controller outage arrive as one step. |
 | `zoomies_image_pull_failures_total` | counter | `pool`, `kind` | Runner starts (`kind="start"`) and prewarms (`kind="prewarm"`) that failed because the pool's image could not be made ready on the host. The registry is on the host card and in `host.image_pull_failed` rather than a label, to keep the series bounded. |
 | `zoomies_image_prewarms_total` | counter | `pool`, `backend`, `outcome` | Background image preparations by outcome: `prepared`, `cache_hit`, `failed`, or `unknown` for a successful older agent. The hit share says whether shared-image coalescing is saving runtime work. |
-| `zoomies_elastic_cpu_decisions_total` | counter | `pool`, `mode`, `outcome` | Elastic CPU plans by pool. `outcome` is `burst`, `base`, `host_busy` (the host was held, throttled, or too busy on CPU, load or memory to lend anything) or `unsupported_agent`; observe mode records the same decisions without changing quotas. |
+| `zoomies_elastic_cpu_decisions_total` | counter | `pool`, `mode`, `outcome` | Elastic CPU plans by pool. `outcome` is `burst`, `base`, `host_busy` (the host was held, throttled, or too busy on CPU or memory to lend anything) or `unsupported_agent`; observe mode records the same decisions without changing quotas. |
+| `zoomies_elastic_cpu_job_history_total` | counter | `pool`, `mode`, `verdict` | What a running job's own history said about its CPU, once per job. `verdict` is `unknown` (too few measured runs to say), `scales` (it was held back by its quota often enough that more cores help) or `capped` (it was not, so more cores were idle). `mode` is `shadow` or `on`; only `on` acts on `capped`. See [Per-job ceilings](elastic-cpu.md#per-job-ceilings-from-history). |
+| `zoomies_elastic_cpu_job_actions_total` | counter | `pool`, `mode`, `action` | What a job's history changed in an elastic CPU plan, per heartbeat plan like the decisions counter. `action` is `ceiling` (a capped job's ceiling was lowered), `early` (a job known to scale was lent CPU on less use than an unknown one) or `weighted` (it was given a larger share of what was spare). In `shadow` mode the plan is worked out without it and the count is what it would have done. See [Per-job ceilings](elastic-cpu.md#per-job-ceilings-from-history). |
 | `zoomies_elastic_memory_decisions_total` | counter | `pool`, `mode`, `outcome` | What the [memory valve](elastic-memory.md) reported of each runner it watches, once per heartbeat. `outcome` is `healthy`, `raised`, `spilled`, `at_ceiling` (a runner held all it may, and wanted more), `pool_empty` or `host_floor` (the host had nothing it could lend), `unmeasured` (the host's memory could not be read, so nothing is lent), `unsupported` (the container runtime cannot raise a live limit), `failed`, or `unreported` for a runner that was not heard from. Observe mode counts what the valve would have done. |
 | `zoomies_elastic_memory_near_limit_total` | counter | `pool`, `mode` | Runners that came within a tenth of a memory limit, counted once per runner. It is the evidence of whether a pool's jobs would use the valve at all: a pool that never moves it has no use for the valve. |
 | `zoomies_update_attempts_total` | counter | `kind`, `result` | Update attempts that have ended, by what was updated (`controller`, or `host`) and how: `succeeded`, `failed` (the request could not be written to the update folder, the helper refused it, or the upgrade failed; `GET /updates` carries the sentence) or `timed_out` (no answer and no new version in 90 minutes). Counted as an attempt ends, so one in flight is not here; `GET /updates` names it. An attempt cancelled because its host was deleted is closed with the host and not counted. |
+| `zoomies_cache_restores_total` | counter | `pool`, `host`, `result` | Cache restore lookups the host's [cache service](persistent-caches.md) answered, as `hit` (the key matched exactly, or a restore key matched as a prefix) or `miss`. Both results are reported for every pool and host that has a service, so a hit ratio needs no `or vector(0)`. Read `hit / (hit + miss)` by pool to see whether a cache is being used. |
+| `zoomies_cache_puts_total` | counter | `pool`, `host`, `outcome` | Cache saves by outcome: `started` (the service agreed to take the save), `finalised` (it became an entry), `duplicate` (the same key and version was already stored or being saved, which is what a warm cache answers and is not a fault) and `failed` (the upload was lost, the archive was not the size the job said, or nobody finished the save before it expired). Each started save ends as exactly one of `finalised` or `failed`, so what is left of `started` is saves in flight. |
+| `zoomies_cache_evictions_total` | counter | `pool`, `host` | Entries removed to keep the service under the pool's cache size limit. Evictions keeping pace with `finalised` saves say the pool's cache is too small for what it keeps. |
+| `zoomies_cache_stored_bytes` | gauge | `pool`, `host` | Bytes of finished entries the host's cache services hold for the pool, as the agent last reported them. A pool with several repository-scoped caches is summed. |
+| `zoomies_registry_mirror_lookups_total` | counter | `host`, `result` | Manifest and blob requests the host's [registry mirror](persistent-caches.md#keeping-the-images-a-docker-in-docker-job-pulls) answered, as `hit` (served from the host's disk) or `miss` (fetched from Docker Hub). Both results are reported for every host whose agent says its mirror is on, so a hit ratio needs no `or vector(0)`. A `HEAD` request for a tag is neither. Read `hit / (hit + miss)` by host to see whether the mirror is being used. |
+| `zoomies_registry_mirror_served_bytes_total` | counter | `host` | Bytes the mirror sent to the docker-in-docker sidecars that asked. |
+| `zoomies_registry_mirror_fetched_bytes_total` | counter | `host` | Bytes the mirror fetched from Docker Hub. Set against the bytes served, the difference is what the sidecars did not have to fetch again, which is the mirror's whole purpose. |
+| `zoomies_registry_mirror_upstream_errors_total` | counter | `host` | Requests the mirror could not satisfy because Docker Hub failed it: a rate limit, a server error, an unreachable registry, a transfer that stalled, or a manifest or blob that did not hash to its digest. The sidecar pulls from Docker Hub itself when this happens, so nothing fails. |
+| `zoomies_registry_mirror_evictions_total` | counter | `host` | Objects removed to keep the mirror under `agent.registry_mirror.max_bytes`. Evictions keeping pace with `miss` lookups say the mirror is too small for what the sidecars pull. |
+| `zoomies_registry_mirror_stored_bytes` | gauge | `host` | Bytes the mirror holds on disk, as the agent last reported them. |
+| `zoomies_registry_mirror_upstream_failing_seconds` | gauge | `host` | How long Docker Hub has failed the mirror without a break; `0` while the last thing it asked came back. The agent raises `host.registry_mirror_degraded` after five minutes of it. |
+| `zoomies_tool_cache_fills_total` | counter | `pool`, `outcome` | Toolchain versions a [tool cache fill](persistent-caches.md) was asked for, by what became of each: `installed`, `present` (already in the cache), `skipped` (not one a fill can serve) or `failed`; `unknown` is an outcome this controller does not recognise, from a newer agent. A fill that fails as a whole counts every version it was sent as `failed`. Counted by the controller as each answer arrives, so it has no `host` label and a restart of an agent does not reset it. |
 
 Every `pool` label is the pool's **name**, so a query can join these against
 the gauges above on `pool`. Work no pool claims is counted under the literal
@@ -164,6 +179,25 @@ another on `host`. The OS health series are counts and nothing else: no check's
 name is ever a label or a value, because a check such as Docker log rotation
 says which setting a host has not changed. With `metrics.public` on, these
 counts are readable by anyone who can reach the endpoint.
+
+The `zoomies_cache_` series are the totals each host's agent keeps for its cache
+services and sends on its heartbeat, so they carry the host: an agent restart
+starts its totals again at zero, and `rate()` and `increase()` read that as a
+counter reset only because the series is the host's own. Sum over `host` after
+taking the rate, never before. The controller holds the latest report in memory
+for the scrape and nowhere else (it is not in the host's API view or the live
+event stream, where it would change with every cache request), so a controller
+restart leaves the series absent until each host's next heartbeat. A pool the
+controller does not have, and a host that has been deleted, are not reported.
+
+The `zoomies_registry_mirror_` series are the same kind of thing for a host's
+registry mirror: the totals its agent keeps, sent on every heartbeat, so they carry
+the host and `rate()` reads an agent restart as a counter reset. Only a host whose
+agent says its mirror is on has any. They are kept in memory for the scrape and are
+not in the host's API view or the live event stream, which carry only whether the
+mirror is on and what is wrong with it, because the figures change with every pull.
+A value an agent reports below zero is exported as zero.
+Hosts whose pools do not use the cache service report none of these series.
 
 `zoomies_image_prewarm_duration_seconds` is the matching histogram, with the
 same `pool`, `backend` and `outcome` labels. It measures the complete agent-side
@@ -182,6 +216,49 @@ backends and watch `failed` rise before reducing refresh intervals.
 | `zoomies_reconcile_duration_seconds` | histogram | One reconcile pass, including its GitHub calls. A rising p99 means the control loop is being held up by GitHub rather than by itself. |
 | `zoomies_provider_operation_seconds` | histogram | One request to a provider, labelled `kind`. It measures the request, not the clone the request starts: a create that takes four minutes at the hypervisor appears here as the second it took to accept the job. |
 | `zoomies_elastic_cpu_target_factor` | histogram | Planned CPU target divided by the runner's guaranteed CPU, labelled by `pool` and policy `mode`. A value of 2 means the planner found room to double the quota. |
+
+## Where the controller's own time goes
+
+The metrics above describe the fleet. These describe the controller: where a
+scheduling pass spends its time, what starts one, who is connected to the live
+event stream, and how the API is used. They are what to read when the
+controller is busy or slow and the fleet is not the reason; the troubleshooting
+page walks through them in
+[the controller itself is busy](troubleshooting.md#the-controller-itself-is-busy).
+
+| Metric | Type | Labels | What it is |
+| --- | --- | --- | --- |
+| `zoomies_loop_step_seconds` | histogram | `loop`, `step` | How long one step of a controller loop took. The scheduling pass is timed in its phases, the housekeeping tick in its jobs and the views worked out for the live stream one by one; the table below lists every `loop` and `step`. Read it beside `zoomies_reconcile_duration_seconds`, which is the whole pass: this says which part of a slow one was slow. |
+| `zoomies_reconcile_passes_total` | counter | `trigger` | Scheduling passes started, by what started them: `startup`, `timer`, `nudge` or `request`. A controller whose passes are nearly all `timer` is keeping its own pace; one whose passes are nearly all `nudge` is being driven by the fleet. |
+| `zoomies_reconcile_nudges_total` | counter | - | Times something asked the scheduler to look again: a heartbeat, a webhook, an API write, or the end of the gap the event stream's figures are paced by. A burst of them costs one pass, so this runs ahead of the `nudge` passes by the number it folded together. |
+| `zoomies_event_subscribers` | gauge | - | Clients connected to the live event stream: open browser tabs, MCP clients, anything following changes. |
+| `zoomies_derived_skipped_total` | counter | - | Times the statistics, problems and host views for the live stream were not worked out because nothing connected to it asked for them: nobody was connected, or everybody who was had named other kinds of event. While it stays flat and `zoomies_event_subscribers` is above zero, those views are being worked out whenever the pacing allows. |
+| `zoomies_derived_paced_total` | counter | - | Times a scheduling pass or housekeeping tick left those views alone because they had been worked out a few seconds before. The gap is five seconds at least and nine times as long as the work took, to at most thirty, so that the work uses about a tenth of the controller's time however large the fleet is. What an operator did skips the gap once, and a pass the gap turns away sets a timer that nudges the scheduler when it ends. Against `zoomies_reconcile_passes_total` it says how many passes found the work done. |
+| `zoomies_api_requests_total` | counter | `group`, `status` | Requests served, by route group and status class (`1xx` to `5xx`). The group is the first part of the API path (`hosts`, `jobs`, `agent`), or `ui`, `health`, `metrics` or `mcp`; an API path no route matched is `unmatched`. It is the route that matched that names the group and never the path that was asked for, so the labels do not grow with traffic. A stream (the event stream, a log tail, an agent's task poll) is counted when it ends. |
+| `zoomies_api_request_seconds` | histogram | `group` | How long a request took to answer, by route group. A route that holds its connection open for its purpose is left out, because how long one lasted is how long its client stayed. |
+
+The access log records the same requests one by one, and is off unless the log
+level is `debug`; these are the version of it that is always on.
+
+The loop and route timings can also be read back without a scraper:
+`GET /api/v1/controller/load`, and the `controller_load` MCP tool, give them
+since the controller started, longest first, with the machine's busy figure and
+the share of it the controller process itself used. That answers "is the busy
+machine Zoomies, and which loop", where a scraper's history answers "when".
+
+### The loops and their steps
+
+Every value `loop` and `step` take is listed here, and a step is only timed
+where it is named.
+
+| `loop` | `step` | What it covers |
+| --- | --- | --- |
+| `reconcile` | `host_cleanup`, `snapshot`, `decide`, `apply`, `fallbacks`, `drain` | The scheduling pass in the order it runs: finishing the cleanup of a host that was removed, reading the fleet, deciding (the part that reads no clock and no database), carrying the decision out, routing work no pool claimed, and finishing a transfer's drain. |
+| `housekeeping` | `sweep_tasks`, `host_health`, `throttles`, `auto_adjust`, `expire_queued`, `expire_running`, `machine` | The jobs on the thirty-second tick that run every time. `machine` samples the machine the controller itself runs on (see `GET /api/v1/controller/machine`): three small reads of procfs, never a request to Docker or the database. |
+| `housekeeping` | `sample`, `prune`, `image_refresh`, `update_check`, `toolchain_scan` | The jobs on that tick that fall due less often: the minute's fleet sample, the hourly retention pass (the one that holds the single writer longest, so read it beside `zoomies_store_write_held_seconds`), and the ones the settings put on an interval. |
+| `derived` | `all`, `stats`, `problems`, `kennel`, `updates`, `transfer`, `hosts`, `machines`, `controller_machine` | The views worked out for the live event stream, which the scheduling pass and the housekeeping tick ask for. `all` is one whole run and the rest are its parts. A run is timed when it happens, which is not while nobody asked for any of it and not when the pacing left it alone (`zoomies_derived_paced_total`), and a part is timed only when some subscriber asked for the kind of event it makes. |
+| `job_attention` | `refresh` | The thirty-second check of failed runs against GitHub. |
+| `enrichment` | `claim`, `work` | The once-a-second look for GitHub lookups to make. `claim` is what the loop costs idle and `work` what it costs when it finds something. |
 
 ## Where a slow start actually goes
 

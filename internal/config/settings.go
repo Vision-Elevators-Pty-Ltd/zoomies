@@ -191,7 +191,10 @@ var registry = buildRegistry([]Setting{
 	// ---------------------------------------------------------------------
 	{
 		Key: "server.bind", Label: "Listen address", Env: "ZOOMIES_BIND", Kind: KindString, Scope: ScopePlatform,
-		Summary:       "The address the controller listens on. 127.0.0.1:8080 is this machine only; 0.0.0.0:8080 is every interface.",
+		Summary: "On a native install, 127.0.0.1:8080 limits access to this host. " +
+			"With Docker port publishing or a proxy in another container, keep listening on the container network (0.0.0.0:8080 by default). " +
+			"Binding to 127.0.0.1 inside the container can cut off access after restart. " +
+			"For host-only access with installer-generated Compose, set ZOOMIES_PUBLISHED_ADDR=127.0.0.1 in .env.",
 		RestartReason: "the listener is already bound, and rebinding it under live connections is how a reload becomes an outage",
 	},
 	{
@@ -376,7 +379,7 @@ var registry = buildRegistry([]Setting{
 	{
 		Key: "github.poll_interval", Label: "Poll interval", Env: "ZOOMIES_POLL_INTERVAL", Kind: KindDuration, Scope: ScopeInstance, Live: true,
 		Floor:   time.Second,
-		Summary: "How often the fallback poller looks for queued jobs.",
+		Summary: "How often the fallback poller looks for queued jobs and checks unfinished ones against GitHub. Each check makes up to 25 GitHub calls, so a short interval spends the App's rate limit quickly.",
 	},
 	{
 		Key: "github.poll_fallback", Label: "Poll for queued jobs", Env: "ZOOMIES_POLL_FALLBACK", Kind: KindBool, Scope: ScopeInstance,
@@ -408,6 +411,18 @@ var registry = buildRegistry([]Setting{
 		Key: "agent.name", Label: "Host name", Env: "ZOOMIES_AGENT_NAME", Kind: KindString, Scope: ScopeInstance,
 		Summary:       "What this host is called in the fleet. Empty names it after the machine it is on. At most 128 characters, with no backtick or control character: the controller refuses a join that breaks that, before the join token is redeemed.",
 		RestartReason: "the host row is claimed under this name when the agent enrols",
+	},
+	{
+		Key: "agent.disk.warn_free_percent", Label: "Free disk warning percentage", Env: "ZOOMIES_AGENT_DISK_WARN_FREE_PERCENT", Kind: KindFloat, Scope: ScopeInstance,
+		Summary: "Warn below this percentage of free work-directory disk. Defaults to 10; 0 disables the percentage warning.", RestartReason: "the agent disk policy is loaded at startup",
+	},
+	{
+		Key: "agent.disk.warn_free_gib", Label: "Free disk warning reserve", Env: "ZOOMIES_AGENT_DISK_WARN_FREE_GIB", Kind: KindFloat, Scope: ScopeInstance,
+		Summary: "Warn below this many GiB of free work-directory disk. Defaults to 10; 0 disables this warning.", RestartReason: "the agent disk policy is loaded at startup",
+	},
+	{
+		Key: "agent.disk.stop_free_gib", Label: "Free disk admission reserve", Env: "ZOOMIES_AGENT_DISK_STOP_FREE_GIB", Kind: KindFloat, Scope: ScopeInstance,
+		Summary: "Pause new runners below this many GiB of free work-directory disk. It measures the filesystem holding agent.work_dir only, which is where the process backend keeps its runners; a container backend's images live under the daemon's own root and are not measured. Running jobs finish; admission resumes when free space recovers. Defaults to 0, disabled.", RestartReason: "the agent disk policy is loaded at startup",
 	},
 	{
 		Key: "agent.capacity", Label: "Runners per host", Env: "ZOOMIES_AGENT_CAPACITY", Kind: KindInt, Scope: ScopeInstance,
@@ -475,8 +490,23 @@ var registry = buildRegistry([]Setting{
 		RestartReason: "the agent is told its cache target when it starts",
 	},
 	{
+		Key: "agent.docker_image_housekeeping", Label: "Automatic Docker image housekeeping", Env: "ZOOMIES_AGENT_DOCKER_IMAGE_HOUSEKEEPING", Kind: KindBool, Scope: ScopeInstance,
+		Summary:       "Periodically remove eligible old Zoomies runner release images from the local Docker daemon. Off by default.",
+		RestartReason: "the agent reads the housekeeping setting when it starts",
+	},
+	{
+		Key: "agent.registry_mirror.enabled", Label: "Registry mirror", Env: "ZOOMIES_AGENT_REGISTRY_MIRROR_ENABLED", Kind: KindBool, Scope: ScopeInstance,
+		Summary:       "Keep the Docker Hub images this host's docker-in-docker sidecars pull, so the next job's pull is served from the host's disk. Public images only; a sidecar that uses a custom image is left alone. Off by default.",
+		RestartReason: "the backend is built with it",
+	},
+	{
+		Key: "agent.registry_mirror.max_bytes", Label: "Registry mirror size", Env: "ZOOMIES_AGENT_REGISTRY_MIRROR_MAX_BYTES", Kind: KindInt, Scope: ScopeInstance,
+		Summary:       "The most the registry mirror keeps on a host's disk, in bytes, least recently used first. 0 is the default of 10 GiB; otherwise at least 1 GiB (1073741824).",
+		RestartReason: "the backend is built with it",
+	},
+	{
 		Key: "agent.registry_auth", Label: "Registry credentials", Env: "ZOOMIES_REGISTRY_AUTH", Kind: KindString, Scope: ScopeInstance, Secret: true,
-		Summary:       "A base64 X-Registry-Auth value the container backends send when they pull. Without it a pool on a private registry cannot use pinned-only pulls at all.",
+		Summary:       "A base64 X-Registry-Auth value, or the auths map of a docker config.json for one credential per registry, that the container backends send when they pull. Without it a pool on a private registry cannot use pinned-only pulls at all.",
 		RestartReason: "the backend is built with it",
 	},
 	{
@@ -628,8 +658,16 @@ var registry = buildRegistry([]Setting{
 		Summary: "Fail a runner that has been draining this long with no job left on it. A runner still finishing a job is never touched by it.",
 	},
 	{
+		Key: "scheduler.drain_grace", Label: "Drain grace", Env: "ZOOMIES_DRAIN_GRACE", Kind: KindDuration, Scope: ScopeInstance, Live: true,
+		Summary: "How long a busy runner that is drained is given to finish its job, taking no other meanwhile, before it is stopped with the job still running. Default `5m`; `0s` waits for the job however long it takes.",
+	},
+	{
 		Key: "scheduler.max_creates_per_tick", Label: "Runners created per pass", Env: "ZOOMIES_MAX_CREATES_PER_TICK", Kind: KindInt, Scope: ScopeInstance, Live: true,
 		Summary: "How many runners may be created in one pass, so a thundering herd of queued jobs cannot exhaust a host in one go.",
+	},
+	{
+		Key: "scheduler.starts_under_pressure", Label: "Starts at once under CPU pressure", Env: "ZOOMIES_STARTS_UNDER_PRESSURE", Kind: KindInt, Scope: ScopeInstance, Live: true,
+		Summary: "How many runners the scheduler may place at once on a host under CPU pressure, and how many docker-in-docker runners its agent initialises at once (1–8). Default 1.",
 	},
 	{
 		Key: "scheduler.placement_mode", Label: "Host placement policy", Env: "ZOOMIES_PLACEMENT_MODE", Kind: KindEnum, Scope: ScopeInstance, Live: true,
@@ -647,14 +685,31 @@ var registry = buildRegistry([]Setting{
 		Summary: "Place a runner only on a host with room for what the jobs waiting on its pool used on their recent runs, and size it up to that where the pool leaves its size to the host. Shadow works it out and records where it would have placed differently without changing anything; off ignores job history. GitHub picks which waiting job a runner takes, so the runner is placed for the largest of them.",
 	},
 	{
+		Key: "scheduler.history_percentile", Label: "History sizing: percentile of the queue", Env: "ZOOMIES_HISTORY_PERCENTILE", Kind: KindInt, Scope: ScopeInstance, Live: true,
+		Summary: "Which of the memory needs of the jobs waiting on a pool a runner is sized for under history sizing, from 1 to 100: the nearest-rank percentile of them, each job counted once. The default, 75, sizes a runner for what three jobs in four need and lets the heaviest quarter lean on elastic memory, so a few heavy jobs do not make every runner big and hold the fleet to a handful of them. 100 sizes for the heaviest, which is how history sizing worked before this setting.",
+	},
+	{
+		Key: "scheduler.history_max_multiple", Label: "History sizing: most of a slot's share", Env: "ZOOMIES_HISTORY_MAX_MULTIPLE", Kind: KindInt, Scope: ScopeInstance, Live: true,
+		Summary: "How many times its slot's share of its host's memory a runner sized from history may be given, from 1 to 8. The default, 2, lets a job that wants half as much again as an ordinary one have it and stops a single enormous one making every runner that big. 1 never raises a runner above its share and leaves history to choose the host alone.",
+	},
+	{
+		Key: "scheduler.elastic_cpu_history", Label: "Elastic CPU from job history", Env: "ZOOMIES_ELASTIC_CPU_HISTORY", Kind: KindEnum, Scope: ScopeInstance, Live: true,
+		Choices: []string{"off", "shadow", "on"},
+		Summary: "Stop lending CPU to a job whose recent runs were never held back by their quota. The runner's cgroup counts the periods its quota held it back, and a job held back in one run in four wants more CPU than it has, so a loan is not withheld from it; a job that never was has a ceiling a little above its heaviest ordinary run, and a loan above that is cores nobody uses. Shadow works out the ceiling and records it without applying it, and is the default; on applies it. It needs a pool with elastic CPU on automatic, and a job with enough measured runs.",
+	},
+	{
 		Key: "scheduler.history_raise", Label: "Raise typed sizes for job history", Env: "ZOOMIES_HISTORY_RAISE", Kind: KindEnum, Scope: ScopeInstance, Live: true,
 		Choices: []string{"on", "off"},
-		Summary: "Let a runner of a pool with a typed memory size hold more than that size when its job's recent runs say it needs more (the booking headroom on top of the larger of the ninetieth percentile of the job's peaks and the limit a run was killed at, from five runs), up to twice the typed size and never past what its host can hold. Runners are created at the larger size where a host has room (one per such job waiting where the memory valve can lend the rest later; every runner created while one waits for a pair held to one shared limit, which can only be raised then), and a runner whose job turns out heavier than it is lent the difference by the memory valve. Off keeps every runner at its pool's typed size.",
+		Summary: "Let a runner of a pool with a typed memory size hold more than that size when its job's recent runs say it needs more (the booking headroom on top of the larger of the ninetieth percentile of the job's peaks and the limit a run was killed at, from five runs), up to scheduler.history_raise_max_factor times the typed size and never past what its host can hold. Runners are created at the larger size where a host has room (one per such job waiting where the memory valve can lend the rest later; every runner created while one waits for a pair held to one shared limit, which can only be raised then), and a runner whose job turns out heavier than it is lent the difference by the memory valve. Off keeps every runner at its pool's typed size.",
+	},
+	{
+		Key: "scheduler.history_raise_max_factor", Label: "Maximum history raise factor", Env: "ZOOMIES_HISTORY_RAISE_MAX_FACTOR", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "Maximum multiple of a pool’s typed memory that job history may grant at creation or through the memory valve. Choose 1 to 2. The default of 1.25 limits a 24 GB pool to 30 GB. A lower host ceiling still applies.",
 	},
 	{
 		Key: "scheduler.oldest_first", Label: "Oldest job first", Env: "ZOOMIES_OLDEST_FIRST", Kind: KindEnum, Scope: ScopeInstance, Live: true,
 		Choices: []string{"on", "off"},
-		Summary: "Whether the room on a full fleet goes to the oldest waiting job first. On, each pass holds room for every pool's oldest waiting job, oldest first across all pools: where its runner fits, until it is placed; for the oldest job that fits nowhere, once it has waited two minutes, its whole size on the host it will fit on soonest (one such reservation among pools that share machines). Younger work starts only in what is left beside those holds, so a large old job is no longer overtaken by smaller younger ones each time a little room frees. Priority still comes first. Off hands room out as before: least recently served pool first. Pool sizes, host capacity and the hosts a pool may use are the same either way.",
+		Summary: "Whether the room on a full fleet goes to the oldest waiting job first. After overdue priority tiers receive their turn, each pass holds room for every pool's oldest waiting job, oldest first across all pools: where its runner fits, until it is placed; for the oldest job that fits nowhere, once it has waited two minutes, its whole size on the host it will fit on soonest (one such reservation among pools that share machines). Younger work starts only in what is left beside those holds, so a large old job is no longer overtaken by smaller younger ones each time a little room frees. Off hands room out as before: least recently served pool first. Pool sizes, host capacity and the hosts a pool may use are the same either way.",
 	},
 	{
 		Key: "scheduler.size_routing", Label: "Route jobs by size class", Env: "ZOOMIES_SIZE_ROUTING", Kind: KindEnum, Scope: ScopeInstance, Live: true,
@@ -718,6 +773,26 @@ var registry = buildRegistry([]Setting{
 		Summary: "Give a runner whose pool sets no CPU or memory limit one slot's share of its host as a real limit. Off, a host's worth of them can each take every core.",
 	},
 	{
+		Key: "scheduler.cpu_hold_percent", Label: "CPU hold: start line", Env: "ZOOMIES_CPU_HOLD_PERCENT", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "The CPU occupancy of a host, with CPU lent to runners taken out, at which the clock towards holding new starts begins, from 1 to 100. Default 95. New starts are held once it has stayed there for scheduler.cpu_hold_window; runners already running are never touched.",
+	},
+	{
+		Key: "scheduler.cpu_hold_window", Label: "CPU hold: how long", Env: "ZOOMIES_CPU_HOLD_WINDOW", Kind: KindDuration, Scope: ScopeInstance, Live: true,
+		Summary: "How long a host's CPU has to stay at or above scheduler.cpu_hold_percent before new starts are held. Default 30s, at most 2m, the throttle ladder's step, which the hold feeds.",
+	},
+	{
+		Key: "scheduler.cpu_release_percent", Label: "CPU hold: release line", Env: "ZOOMIES_CPU_RELEASE_PERCENT", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "The CPU occupancy below which a held host takes new starts again and a throttled host counts as calm, from 1 to 100 and below scheduler.cpu_hold_percent. Default 85.",
+	},
+	{
+		Key: "scheduler.cpu_paced_percent", Label: "Paced starts: CPU line", Env: "ZOOMIES_CPU_PACED_PERCENT", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "The CPU occupancy at or above which runners are started a few at a time, each waiting for the ones before it to come up, from 1 to 100. Default 85.",
+	},
+	{
+		Key: "scheduler.elastic_cpu_busy_percent", Label: "Elastic CPU: busy line", Env: "ZOOMIES_ELASTIC_CPU_BUSY_PERCENT", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "The CPU occupancy at or above which a host lends its runners no spare CPU, from 1 to 100. Default 85.",
+	},
+	{
 		Key: "scheduler.host_throttling", Label: "Throttle hosts under pressure", Env: "ZOOMIES_HOST_THROTTLING", Kind: KindBool, Scope: ScopeInstance, Live: true,
 		Summary: "Let the controller throttle a host its measurements say is overwhelmed, and step it back up after a stretch of calm.",
 	},
@@ -767,11 +842,11 @@ var registry = buildRegistry([]Setting{
 	},
 	{
 		Key: "scheduler.cpu_overcommit_percent", Label: "CPU overcommit", Env: "ZOOMIES_CPU_OVERCOMMIT_PERCENT", Kind: KindInt, Scope: ScopeInstance, Live: true,
-		Summary: "How much of each host's allocatable CPU may be booked, in percent (100-400). 100 books the machine once. Runners keep their real CPU quotas, and new starts are still held when the host's real CPU is at 85% or more.",
+		Summary: "How much of each host's allocatable CPU may be booked, in percent (100-800). 100 books the machine once. Runners keep their real CPU quotas, and new starts are still held at scheduler.cpu_paced_percent (85% by default).",
 	},
 	{
 		Key: "scheduler.memory_overcommit_percent", Label: "Memory overcommit", Env: "ZOOMIES_MEMORY_OVERCOMMIT_PERCENT", Kind: KindInt, Scope: ScopeInstance, Live: true,
-		Summary: "How much of each host's allocatable memory may be booked, in percent (100-300). 100 books the machine once. Above it, a runner still starts only where its size and the reserve are measured free on the real host, and containers keep their real limits.",
+		Summary: "How much of each host's allocatable memory may be booked, in percent (100-1000). 100 books the machine once. Above it, a runner still starts only where its size and the reserve are measured free on the real host, and containers keep their real limits.",
 	},
 
 	// ---------------------------------------------------------------------
@@ -1006,6 +1081,28 @@ var registry = buildRegistry([]Setting{
 	{
 		Key: "backup.keep", Label: "Backups to keep", Env: "ZOOMIES_BACKUP_KEEP", Kind: KindInt, Scope: ScopePlatform, Live: true,
 		Summary: "How many of the controller's own backups are kept; the oldest beyond it go after each new one. 0 keeps every one. Backups somebody uploaded are never counted and never deleted by this.",
+	},
+	{
+		Key: "backup.pre_migration_keep", Label: "Pre-migration copies to keep", Env: "ZOOMIES_BACKUP_PRE_MIGRATION_KEEP", Kind: KindInt, Scope: ScopePlatform, Live: true,
+		Summary: "How many of the copies the controller takes of its database before a migration are kept, newest first. At least 1: a copy taken before an upgrade is the one way back from it, and once the upgrade has run nothing can take it again.",
+	},
+
+	// ---------------------------------------------------------------------
+	// maintenance: the controller tidying its own state directory.
+	// ---------------------------------------------------------------------
+	{
+		Key: "maintenance.interval", Label: "Maintenance interval", Env: "ZOOMIES_MAINTENANCE_INTERVAL", Kind: KindDuration, Scope: ScopePlatform, Live: true,
+		Summary: "How often the controller removes its own backups beyond backup.keep and its pre-migration copies beyond backup.pre_migration_keep, and gives the database file's free pages back to the disk. 0 switches the scheduled pass off. The pre-migration copies are also pruned once when the controller starts, whatever this says, so that switching it off cannot leave copies nothing ever removes.",
+		Floor:   time.Minute,
+	},
+	{
+		Key: "maintenance.compact", Label: "Give free database space back", Env: "ZOOMIES_MAINTENANCE_COMPACT", Kind: KindEnum, Scope: ScopePlatform, Live: true,
+		Choices: []string{"off", "incremental", "convert"},
+		Summary: "Whether the maintenance pass gives the database file's free pages back to the disk. Deleting rows leaves the file as long as it was. Incremental does it for a database made in incremental mode, which every database created by this release is, in short slices that let other writes in between. Convert also rewrites an older database into that mode, once: the rewrite holds the writer, so everything that writes waits for as long as it takes, and it is refused unless the disk has room for a second copy and a backup from the last day exists. Off never does it.",
+	},
+	{
+		Key: "maintenance.compact_free_percent", Label: "Free share before giving space back", Env: "ZOOMIES_MAINTENANCE_COMPACT_FREE_PERCENT", Kind: KindInt, Scope: ScopePlatform, Live: true,
+		Summary: "The share of the database file that has to be free pages before the pass gives any back, and the share it stops at, so a few free pages are left for new rows to reuse. Between 1 and 99. It also acts only when at least 32 MiB is free, whatever the share.",
 	},
 
 	// ---------------------------------------------------------------------
@@ -1261,7 +1358,7 @@ func StoredSettings() []Setting {
 // through the system, rather than alphabetical.
 var SectionOrder = []string{
 	"server", "database", "security", "github", "agent", "runners", "scheduler",
-	"log", "oidc", "metrics", "status", "retention", "limits", "backup", "images", "updates", "capacity_demand",
+	"log", "oidc", "metrics", "status", "retention", "limits", "backup", "maintenance", "images", "updates", "capacity_demand",
 	"provider", "kennel", "optimisation", "ui", "assistant",
 }
 

@@ -12,6 +12,9 @@
  * reasons, live contrast, and the phone width with no page-level overflow.
  */
 import { expect, test, type Page } from '@playwright/test';
+
+// Each contract is checked across four separately loaded style and mode pages.
+test.setTimeout(90_000);
 const COMBINATIONS = [
   { style: 'classic', mode: 'light' },
   { style: 'classic', mode: 'dark' },
@@ -37,6 +40,9 @@ const SECTIONS = [
   'Data grid',
   'Eli repairs',
   'Public pages',
+  'Terminal and facts',
+  'Band pictures',
+  'Command centre',
 ];
 
 function open(page: Page, style: string, mode: string): Promise<unknown> {
@@ -50,6 +56,12 @@ function parseColour(value: string): [number, number, number] {
       ?.split(/[,\s/]+/)
       .map(Number) ?? [];
   return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
+}
+
+/** A token's hex value as the channels getComputedStyle reports. */
+function hexToRgb(hex: string): [number, number, number] {
+  const h = hex.replace('#', '');
+  return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)) as [number, number, number];
 }
 
 function luminance(value: string): number {
@@ -195,10 +207,7 @@ test('a fresh phone grid follows the style fallback: Cards in Mission Control, R
     await open(page, style, 'light');
     await page.setViewportSize({ width: 375, height: 900 });
     const region = page.getByRole('region', { name: 'Data grid' });
-    // The layout choice lives inside the column panel, which is where the rest
-    // of "how this grid is drawn" is: on a phone it was a second control beside
-    // the Columns button, answering the same question twice.
-    await region.getByRole('button', { name: 'Columns', exact: true }).click();
+    // The layout choice is in the grid's toolbar, beside Columns.
     await expect(
       region.getByRole('button', { name: new RegExp(`^${view}`) }),
       `${style} starts a fresh phone grid as ${view}`,
@@ -375,13 +384,13 @@ test('the Eli repair components show every state they can be in', async ({ page 
   await expect(blocked.getByRole('listitem').filter({ hasText: 'Write access' })).toContainText(
     'Your linked GitHub account needs write access',
   );
-  await expect(blocked.getByText('Not checked yet.')).toHaveCount(5);
+  await expect(blocked.getByText('Not checked yet.')).toHaveCount(4);
   await expect(blocked.getByRole('link', { name: /Manage access on GitHub/ })).toHaveAttribute(
     'href',
     'https://github.com/eyupio/zoomies/settings/access',
   );
   await expect(region.locator('[data-gallery="checks-passed"]')).toContainText(
-    'All 9 checks passed',
+    'All 8 checks passed',
   );
 
   // The decision card at each stage.
@@ -410,16 +419,16 @@ test('the Eli repair components show every state they can be in', async ({ page 
     'The controller did not answer',
   );
 
-  // The progress track puts its mark on the step the worker is on, and the steps
-  // either side say what is done and what is to come.
-  for (const name of ['progress-queued', 'progress-preparing', 'progress-watching']) {
-    await region.locator(`[data-gallery="${name}"]`).getByText('Show the steps').click();
-  }
+  // The progress track is shown without being asked for, puts its mark on the
+  // step the worker is on, and the steps either side say what is done and what
+  // is to come.
   const track = (name: string) =>
     region
       .locator(`[data-gallery="${name}"]`)
       .getByRole('list', { name: 'What Eli is doing' })
       .getByRole('listitem');
+  await expect(track('progress-queued')).toHaveCount(5);
+  await expect(track('progress-queued').nth(0)).toBeVisible();
   await expect(track('progress-queued').nth(0)).toHaveAttribute('aria-current', 'step');
   await expect(track('progress-preparing').nth(2)).toHaveAttribute('aria-current', 'step');
   await expect(track('progress-preparing').nth(1)).toContainText('Done');
@@ -484,10 +493,18 @@ test('the Eli repair components show every state they can be in', async ({ page 
       .getByRole('link', { name: /Open pull request/ }),
   ).toHaveCount(0);
 
-  // The facts leave out what the row does not have, and the timeline holds the moments it recorded.
+  // The facts surface the attempt's own details, omit what the row has not got,
+  // and say "None" for a commit that was not pushed. The timeline holds the
+  // moments it recorded.
   const running = region.locator('[data-gallery="facts-running"]');
   await expect(running).toContainText('Personal provider');
-  await expect(running).not.toContainText('Commit pushed');
+  await expect(running).toContainText('Repository');
+  await expect(running).toContainText('Pull request');
+  await expect(running).toContainText('Age');
+  await expect(running).toContainText('Last updated');
+  await expect(running).toContainText('Failing head');
+  await expect(running).toContainText('Commit pushed');
+  await expect(running).toContainText('None');
   const done = region.locator('[data-gallery="facts-finished"]');
   await expect(done.getByRole('link', { name: /b7d3e91/ })).toHaveAttribute(
     'href',
@@ -502,8 +519,8 @@ test('the Eli repair components show every state they can be in', async ({ page 
   const bars = region
     .locator('[data-gallery="setup-bars"]')
     .getByRole('region', { name: 'Repair settings' });
-  await expect(bars.nth(0)).toContainText('Ready to repair');
-  await expect(bars.nth(0)).toContainText('GitHub @dana linked');
+  await expect(bars.nth(0)).toContainText('Repository repairs configured');
+  await expect(bars.nth(0)).toContainText('Readiness is checked for each repair');
   await expect(bars.nth(0)).toContainText('Ask me first on 3 repositories');
   await expect(bars.nth(1)).toContainText('Setup needed');
   await expect(bars.nth(1)).toContainText('repairs not allowed yet');
@@ -566,10 +583,292 @@ test('the Eli repair components show every state they can be in', async ({ page 
     'Could not repair',
     'Needs attention',
     'Interrupted',
-    'Newer commit',
+    'No longer needed',
     'Unverified',
     'a-state-from-a-newer-controller',
   ]) {
     await expect(badges.getByText(label, { exact: true })).toBeVisible();
+  }
+});
+
+// A panel with an icon draws it in a tile beside the title: the Overview's
+// cards share one head, so no page draws its own.
+test('a panel with an icon draws it in a tile beside the title', async ({ page }) => {
+  await open(page, 'mission-control', 'light');
+  const panel = page.locator('.panel', { hasText: 'Panel with a tile' }).first();
+  const tile = panel.locator('header .tile');
+  await expect(tile).toBeVisible();
+  const [w, h, radius] = await tile.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return [r.width, r.height, parseFloat(getComputedStyle(el).borderRadius)];
+  });
+  expect(w).toBe(h);
+  expect(radius).toBeGreaterThan(0);
+  await expect(tile).toHaveAttribute('aria-hidden', 'true');
+});
+
+// The list card the signed-in pages draw: a Panel with a count over its title
+// and the filter chips in a row of their own, holding a grid that has given up
+// its own frame, so the page shows one border and not a box inside a box.
+test('the list card is one frame: an eyebrow over the title, chips in a toolbar, and a bare grid inside', async ({
+  page,
+}) => {
+  await open(page, 'mission-control', 'light');
+  const card = page.getByRole('region', { name: 'Data grid' });
+  const eyebrow = card.locator('header .eyebrow');
+  await expect(eyebrow).toHaveText('11 known, 9 live');
+  await expect(eyebrow.evaluate((el) => getComputedStyle(el).textTransform)).resolves.toBe('none');
+  await expect(
+    card.locator('.toolbar').getByRole('group', { name: 'Filter by runner state' }),
+  ).toBeVisible();
+  const grid = card.locator('.grid');
+  await expect(grid).toHaveClass(/bare/);
+  const [gridBorder, cardBorder] = await Promise.all([
+    grid.evaluate((el) => getComputedStyle(el).borderTopWidth),
+    card.evaluate((el) => getComputedStyle(el).borderTopWidth),
+  ]);
+  expect(gridBorder).toBe('0px');
+  expect(parseFloat(cardBorder)).toBeGreaterThan(0);
+  // The titles keep a readable width only on a list card, whose actions are a
+  // row of controls; an ordinary panel's titles still shrink before its
+  // actions wrap, so a narrow Overview card keeps its badge beside its title.
+  // The computed basis comes back in pixels: 14rem at the root's font size.
+  const basis = (locator: import('@playwright/test').Locator) =>
+    locator.evaluate((el) => {
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+      return parseFloat(getComputedStyle(el).flexBasis) / rem;
+    });
+  expect(await basis(card.locator('header .titles'))).toBeCloseTo(14, 1);
+  expect(
+    await basis(
+      page.locator('.panel', { hasText: 'Panel with a tile' }).first().locator('header .titles'),
+    ),
+  ).toBe(0);
+});
+
+// A filter chip says it is in force three ways, so the state survives greyscale
+// and forced colours: aria-pressed, a tick, and the weight of its words.
+test('filter chips say which are in force with a tick and aria-pressed, in every combination', async ({
+  page,
+}) => {
+  for (const { style, mode } of COMBINATIONS) {
+    await open(page, style, mode);
+    const group = page.getByRole('group', { name: 'Filter by runner state' }).first();
+    const busy = group.getByRole('button', { name: /^Busy/ });
+    await expect(busy).toHaveAttribute('aria-pressed', 'true');
+    await expect(busy.locator('svg')).toHaveCount(1);
+    const idle = group.getByRole('button', { name: /^Idle/ });
+    await expect(idle).toHaveAttribute('aria-pressed', 'false');
+    await expect(idle.locator('svg')).toHaveCount(0);
+    await expect(group.getByRole('button', { name: /^All/ })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    const small = await page
+      .locator(':root')
+      .evaluate((el) => getComputedStyle(el).getPropertyValue('--z-radius-sm').trim());
+    expect(await busy.evaluate((el) => getComputedStyle(el).borderRadius)).toBe(small);
+  }
+});
+
+// A filter the chips cannot say leaves every chip unpressed, All included, and a
+// chip's hint is the shared tooltip, so a word like "Our failures" can explain
+// itself without a word more in the row.
+test('a filter no chip says presses nothing, and a chip with a hint explains itself on hover', async ({
+  page,
+}) => {
+  await open(page, 'mission-control', 'dark');
+  const group = page.getByRole('group', { name: 'Filter jobs by status' }).first();
+  for (const button of await group.getByRole('button').all())
+    await expect(button).toHaveAttribute('aria-pressed', 'false');
+  await group.getByRole('button', { name: /^Our failures/ }).hover();
+  await expect(page.locator('.bubble:popover-open')).toContainText('Failures this fleet caused');
+});
+
+// Primary controls share the medium radius and the brand colours in every theme.
+test('the primary button uses the medium radius in Runner Blue with Zoomies Black text, in every combination', async ({
+  page,
+}) => {
+  for (const { style, mode } of COMBINATIONS) {
+    await open(page, style, mode);
+    const button = page.getByRole('button', { name: 'Create a pool' }).first();
+    const root = page.locator(':root');
+    const [radius, background, colour, runnerBlue, black, medium] = await Promise.all([
+      button.evaluate((el) => getComputedStyle(el).borderRadius),
+      button.evaluate((el) => getComputedStyle(el).backgroundColor),
+      button.evaluate((el) => getComputedStyle(el).color),
+      root.evaluate((el) => getComputedStyle(el).getPropertyValue('--z-brand-runner-blue').trim()),
+      root.evaluate((el) => getComputedStyle(el).getPropertyValue('--z-brand-black').trim()),
+      root.evaluate((el) => getComputedStyle(el).getPropertyValue('--z-radius-md').trim()),
+    ]);
+    expect(radius, `${style} ${mode}`).toBe(medium);
+    expect(parseColour(background), `${style} ${mode}`).toEqual(hexToRgb(runnerBlue));
+    expect(parseColour(colour), `${style} ${mode}`).toEqual(hexToRgb(black));
+  }
+});
+
+// Fields and icon controls share the same geometry in a form.
+test('icon buttons and text fields share the medium radius', async ({ page }) => {
+  await open(page, 'mission-control', 'dark');
+  const medium = await page
+    .locator(':root')
+    .evaluate((el) => getComputedStyle(el).getPropertyValue('--z-radius-md').trim());
+  const icon = page.locator('.icon-btn').first();
+  expect(await icon.evaluate((el) => getComputedStyle(el).borderRadius)).toBe(medium);
+  for (const selector of ['.field input', '.field select', '.field textarea']) {
+    const control = page.locator(selector).first();
+    expect(await control.evaluate((el) => getComputedStyle(el).borderRadius), selector).toBe(
+      medium,
+    );
+  }
+});
+
+// A status badge uses the small radius. Its two heights do not
+// move, so no grid row grows where a small badge sits beside a medium one.
+test('a status badge uses the small radius and keeps its height in both sizes', async ({
+  page,
+}) => {
+  await open(page, 'classic', 'light');
+  const badges = page.locator('.badge');
+  expect(await badges.count()).toBeGreaterThan(1);
+  const first = badges.first();
+  const small = await page
+    .locator(':root')
+    .evaluate((el) => getComputedStyle(el).getPropertyValue('--z-radius-sm').trim());
+  expect(await first.evaluate((el) => getComputedStyle(el).borderRadius)).toBe(small);
+  const heights = await badges.evaluateAll((els) =>
+    els.map((el) => el.getBoundingClientRect().height),
+  );
+  const [md, sm] = await page.locator(':root').evaluate((el) => {
+    const s = getComputedStyle(el);
+    const rem = parseFloat(s.fontSize);
+    return [
+      parseFloat(s.getPropertyValue('--z-space-5')) * rem,
+      parseFloat(s.getPropertyValue('--z-space-4')) * rem,
+    ];
+  });
+  for (const h of heights) expect([Math.round(md), Math.round(sm)]).toContain(Math.round(h));
+});
+
+// A command the operator runs is shown in a window on the dark stage, the
+// same black in every combination, and a long one wraps inside it on a phone
+// rather than widening the page.
+test('the terminal is a window on the dark stage that wraps a long command', async ({ page }) => {
+  for (const { style, mode } of COMBINATIONS) {
+    await open(page, style, mode);
+    const terminal = page.locator('.terminal').first();
+    const [background, black, radius] = await Promise.all([
+      terminal.evaluate((el) => getComputedStyle(el).backgroundColor),
+      page
+        .locator(':root')
+        .evaluate((el) => getComputedStyle(el).getPropertyValue('--z-brand-black').trim()),
+      terminal.evaluate((el) => getComputedStyle(el).borderRadius),
+    ]);
+    expect(parseColour(background), `${style} ${mode}`).toEqual(hexToRgb(black));
+    expect(radius).not.toBe('0px');
+    await expect(terminal.locator('.terminal-bar')).toContainText('sam@lab-vm-2');
+    await expect(terminal.getByRole('button', { name: 'Copy the command' })).toBeVisible();
+  }
+  await page.setViewportSize({ width: 375, height: 800 });
+  await open(page, 'mission-control', 'dark');
+  const overflow = await page
+    .locator('.terminal')
+    .first()
+    .evaluate((el) => el.scrollWidth - el.clientWidth);
+  expect(overflow).toBe(0);
+});
+
+// The copy control inside the window is the one control on the stage, so its
+// edge has to read against the black (the 3:1 bar for a control's edge), and
+// it keeps the same medium radius as the other controls.
+test('the copy control inside the terminal keeps the control radius and a readable edge', async ({
+  page,
+}) => {
+  for (const { style, mode } of COMBINATIONS) {
+    await open(page, style, mode);
+    const terminal = page.locator('.terminal').first();
+    const control = terminal.getByRole('button', { name: 'Copy the command' });
+    const [background, edge, radius, medium] = await Promise.all([
+      terminal.evaluate((el) => getComputedStyle(el).backgroundColor),
+      control.evaluate((el) => getComputedStyle(el).borderTopColor),
+      control.evaluate((el) => parseFloat(getComputedStyle(el).borderTopLeftRadius)),
+      page
+        .locator(':root')
+        .evaluate((el) => parseFloat(getComputedStyle(el).getPropertyValue('--z-radius-md'))),
+    ]);
+    expect(contrast(edge, background), `${style} ${mode} edge`).toBeGreaterThanOrEqual(3);
+    expect(radius, `${style} ${mode} radius`).toBe(medium);
+  }
+});
+
+// A block of facts about one thing stands on the dark stage as the terminal
+// does, and on a phone it is one column in which an unbroken value wraps.
+test('the facts panel is on the dark stage and holds an unbroken value', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 800 });
+  await open(page, 'mission-control', 'light');
+  const facts = page.locator('.facts-panel').first();
+  const [background, black] = await Promise.all([
+    facts.evaluate((el) => getComputedStyle(el).backgroundColor),
+    page
+      .locator(':root')
+      .evaluate((el) => getComputedStyle(el).getPropertyValue('--z-brand-black').trim()),
+  ]);
+  expect(parseColour(background)).toEqual(hexToRgb(black));
+  expect(await facts.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  expect(
+    await facts.evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length),
+  ).toBe(1);
+});
+
+// The rail's lists carry their own look now, not the command centre page's,
+// so the loading rows drawn here away from that page are the rows it draws:
+// bordered boxes with the busy list announced, not bare list items.
+test('the command centre rail shows its loading rows in its own shape', async ({ page }) => {
+  await open(page, 'mission-control', 'dark');
+  const rail = page.getByTestId('gallery-command-rail');
+  await expect(rail.getByTestId('command-rail-skeleton')).toHaveCount(2);
+  await expect(rail.getByRole('region', { name: /^Waiting/ })).toHaveAttribute('aria-busy', 'true');
+  const row = rail.getByTestId('command-rail-skeleton').first().locator('li').first();
+  const [border, radius] = await Promise.all([
+    row.evaluate((el) => getComputedStyle(el).borderTopStyle),
+    row.evaluate((el) => parseFloat(getComputedStyle(el).borderTopLeftRadius)),
+  ]);
+  expect(border).toBe('solid');
+  expect(radius).toBeGreaterThan(0);
+});
+
+// The structured card is the shared tooltip's, so it is reviewed in every
+// combination: a heading and a list of label and value rows, with a job name
+// that is markup drawn as its characters, and inside the window at a phone's
+// width as well as a desktop's.
+test('the structured card is a heading and a list of rows, and markup in it is text', async ({
+  page,
+}) => {
+  for (const { style, mode } of COMBINATIONS) {
+    for (const width of [1440, 375]) {
+      await page.setViewportSize({ width, height: 900 });
+      await open(page, style, mode);
+      const trigger = page.getByRole('button', { name: 'Hover or focus for the card' });
+      await trigger.scrollIntoViewIfNeeded();
+      await trigger.hover();
+      const card = page.locator('.bubble:popover-open');
+      await expect(card).toBeVisible();
+      await expect(card.getByRole('heading', { includeHidden: true })).toHaveText(
+        '<img src=x onerror=alert(1)> build (ubuntu-24.04)',
+      );
+      await expect(card.locator('img')).toHaveCount(0);
+      await expect(card.locator('dt')).toHaveText([
+        'Runner',
+        'Pool',
+        'Running for',
+        'CPU',
+        'Branch',
+      ]);
+      const box = (await card.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+      await page.keyboard.press('Escape');
+      await expect(card).toHaveCount(0);
+    }
   }
 });

@@ -62,6 +62,7 @@ func (c *Controller) elasticCPUTargets(ctx context.Context, h *store.Host, req a
 		}
 	}
 	c.sweepLoans(h.ID, busy)
+	c.forgetCPUDemand(h.ID, busy)
 	// This runs on every heartbeat of every host, so it stops as soon as there
 	// is nothing to decide: before the fleet-wide pool read when the host runs
 	// nothing, and before any plan or record when nothing here is elastic.
@@ -115,13 +116,47 @@ func (c *Controller) elasticCPUTargets(ctx context.Context, h *store.Host, req a
 		if rep, ok := reports[r.ID]; ok {
 			lent += lentInUse(rep.Stats, base, now)
 		}
-		eligible := p.Automatic() && p.CPUBurst.Observes() && (p.Backend == store.BackendDocker || p.Backend == store.BackendPodman) && r.State == store.RunnerBusy && r.AllocatedCPUs > 0
+		eligible := p.CPUFromHost() && p.CPUBurst.Observes() && (p.Backend == store.BackendDocker || p.Backend == store.BackendPodman) && r.State == store.RunnerBusy && r.AllocatedCPUs > 0
 		w := scheduler.ElasticCPUWorkload{ID: r.ID, BaseCPUs: base, MaxCPUs: base, Idle: r.State == store.RunnerIdle}
 		a := w
 		if eligible && base > 0 {
 			w.MaxCPUs = elasticCeiling(p, h, alloc.CPUs)
+			// What the job's own history says about its CPU, read once per job. It
+			// does three things, each by itself only where scheduler.elastic_cpu_history
+			// is on (shadow counts what it would have done and moves nothing):
+			// a job never held back by its quota has its ceiling lowered to a little
+			// above its heaviest ordinary run, because a loan above that is cores
+			// nobody uses; a job that was held back is lent CPU on less use than an
+			// unknown one; and it weighs more when there is not enough for everyone.
+			// The ceiling is only ever lowered, and never below the guarantee.
+			mode := c.cpuHistoryMode()
+			var demand scheduler.CPUDemand
+			var known bool
+			if mode != scheduler.SizeOff {
+				demand, known = c.jobCPUDemand(ctx, r, p, mode, now)
+			}
+			on := mode == scheduler.SizeOn
+			if known && demand.Verdict == scheduler.CPUDemandCapped && demand.Ceiling > 0 {
+				if lowered := max(base, min(w.MaxCPUs, demand.Ceiling)); lowered < w.MaxCPUs-0.01 {
+					c.metrics.elasticCPUJobActions.WithLabelValues(p.Name, mode, "ceiling").Inc()
+					if on {
+						w.MaxCPUs = lowered
+					}
+				}
+			}
+			if known && demand.Weight() > 1 {
+				c.metrics.elasticCPUJobActions.WithLabelValues(p.Name, mode, "weighted").Inc()
+				if on {
+					w.Weight = demand.Weight()
+				}
+			}
 			if rep, ok := reports[r.ID]; ok {
 				w.Demanding = elasticCPUDemanding(r, rep.Stats, base, now)
+				if known && !w.Demanding && demand.Verdict == scheduler.CPUDemandScales &&
+					elasticCPUDemandingAt(r, rep.Stats, base, scheduler.CPUScalesEarlyShare*100, now) {
+					c.metrics.elasticCPUJobActions.WithLabelValues(p.Name, mode, "early").Inc()
+					w.Demanding = on
+				}
 				if p.CPUBurst.Enforces() && supported {
 					// Only a runner that can really be lent CPU has a loan to
 					// waste; an observing one keeps the plain demand test.
@@ -216,8 +251,8 @@ func (c *Controller) elasticCPUTargets(ctx context.Context, h *store.Host, req a
 
 // elasticBase is the guarantee a runner is lent CPU on top of.
 func elasticBase(p *store.Pool, h *store.Host, r *store.Runner) float64 {
-	if p.Automatic() && r.AllocatedCPUs > 0 {
-		// An automatic runner keeps the host share it was actually launched
+	if p.CPUFromHost() && r.AllocatedCPUs > 0 {
+		// A runner whose CPU came from the host keeps the host share it was actually launched
 		// with. Recomputing it after a host-capacity edit would corrupt both
 		// the committed ledger and any factor sent to the agent.
 		return r.AllocatedCPUs
@@ -286,7 +321,7 @@ func (c *Controller) lentCPUPercent(ctx context.Context, h *store.Host, reports 
 }
 
 // elasticHostBusy reports whether the host is too busy to lend CPU: throttled,
-// high on CPU or load, or at its memory reserve.
+// high on CPU, or at its memory reserve.
 //
 // lent is the CPU this plan has already lent and the runners are using, and
 // the CPU test is made without it. A boost is lent from the host's spare CPU,
@@ -302,13 +337,19 @@ func (c *Controller) lentCPUPercent(ctx context.Context, h *store.Host, reports 
 // The same is why the sustained-CPU hold is not consulted here: it is decided
 // on the raw figure, and a host held only because of what it was lent is the
 // same flap a heartbeat later.
+//
+// The load average is not consulted. The kernel counts tasks asleep in an
+// uninterruptible wait on a disk or a network filesystem in it, so it can run
+// past twice the cores while the CPUs are idle; withholding a boost for that
+// takes CPU from a runner that could have used it and does nothing about the
+// task that was blocked. A load with CPU behind it is already refused by the
+// CPU line above.
 func elasticHostBusy(h *store.Host, lent float64) bool {
 	cpu := *h.Usage.CPUPercent
 	if h.CPUs > 0 {
 		cpu = max(cpu-lent/float64(h.CPUs)*100, 0)
 	}
-	return h.Throttle.Active() || cpu >= 85 ||
-		h.Usage.LoadAverage1 != nil && h.CPUs > 0 && *h.Usage.LoadAverage1 >= 2*float64(h.CPUs) ||
+	return h.Throttle.Active() || cpu >= h.Usage.Thresholds().ElasticBusyPercent ||
 		h.Usage.MemoryAvailableMB != nil && *h.Usage.MemoryAvailableMB <= h.MemoryReserve()
 }
 
@@ -326,17 +367,24 @@ func lentInUse(st backend.Stats, base float64, now time.Time) float64 {
 }
 
 func elasticCPUDemanding(r *store.Runner, current backend.Stats, base float64, now time.Time) bool {
+	return elasticCPUDemandingAt(r, current, base, elasticDemandPercent, now)
+}
+
+// elasticCPUDemandingAt is the demand test with the share of its guarantee a
+// runner must be using set by the caller: 80% for a job nothing is known about,
+// and less for one whose history says it scales.
+func elasticCPUDemandingAt(r *store.Runner, current backend.Stats, base, percent float64, now time.Time) bool {
 	if current.SampledAt == nil || current.SampledAt.After(now) || now.Sub(*current.SampledAt) > store.HostUsageMaxAge {
 		return false
 	}
-	if current.CPUPercent >= base*elasticDemandPercent {
+	if current.CPUPercent >= base*percent {
 		return true
 	}
 	// A docker-in-docker pair is judged by its busier half as well. The build
 	// runs in the daemon, which saturates its own half of the slot while the
 	// pair together reads barely half busy -- judged on the sum alone, a
 	// build waited most of its run before it was lent anything.
-	if current.BusiestHalfPercent >= elasticDemandPercent {
+	if current.BusiestHalfPercent >= percent {
 		return true
 	}
 	return throttlingRose(r, current)

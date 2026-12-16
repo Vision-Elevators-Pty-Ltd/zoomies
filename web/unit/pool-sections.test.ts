@@ -155,6 +155,12 @@ test('the runner says what it is made of, and only what was changed from the def
     summarise(tuned).runner,
     'Podman · Debian 12 · your own image · runner 2.330.0 · runs as root',
   );
+  // The toolchain image is named for what it is rather than called "your own":
+  // it is one of ours, and the line is how an operator reads what a pool boots.
+  assert.equal(
+    summarise(draft({ image: 'ghcr.io/eyupio/zoomies-runner-full:ubuntu-2404' })).runner,
+    'Docker · default image · full toolchains image',
+  );
   // A process runner has no image to speak of.
   assert.equal(summarise(draft({ backend: 'process' })).runner, 'Process');
 });
@@ -262,6 +268,16 @@ test('speed-ups say what is kept in memory and whether there is a cache', () => 
       }),
     ).speed,
     'image store in memory where there is room · per-repository cache with tools',
+  );
+  // The host serving the cache is worth a phrase in the row, and only for a
+  // container runner with the cache on, which is all the server accepts.
+  assert.equal(
+    summarise(draft({ cache_enabled: true, cache_service: true })).speed,
+    'Scratch space on disk · shared cache, served from the host',
+  );
+  assert.equal(
+    summarise(draft({ cache_enabled: false, cache_service: true })).speed,
+    'Scratch space on disk · no cache',
   );
   // A process runner has nothing to mount over.
   assert.equal(

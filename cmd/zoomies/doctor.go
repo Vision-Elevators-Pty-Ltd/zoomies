@@ -18,6 +18,7 @@ import (
 	"github.com/eyupio/zoomies/internal/config"
 	"github.com/eyupio/zoomies/internal/hosttune"
 	"github.com/eyupio/zoomies/internal/installer"
+	"github.com/eyupio/zoomies/internal/terminalui"
 	"golang.org/x/term"
 )
 
@@ -33,12 +34,38 @@ func tierValue(s string) (hosttune.Tier, error) {
 	}
 	return "", fmt.Errorf("tier must be safe, aggressive or dedicated")
 }
-func localDoctor(path string) (*hosttune.Engine, error) {
+
+func diskLevelsOf(cfg *config.Config) *hosttune.DiskThresholds {
+	return &hosttune.DiskThresholds{WarnFreePercent: cfg.Agent.Disk.WarnFreePercent, WarnFreeGiB: cfg.Agent.Disk.WarnFreeGiB}
+}
+
+// savedDiskLevels is the free-space warning levels this host runs with now, read
+// again each time it is asked, or nil when the configuration or a database that
+// is there cannot be read. The
+// watching reporter asks once a minute, so a level changed on the Settings page
+// reaches the report without the service being restarted.
+func savedDiskLevels(path, workDir string) *hosttune.DiskThresholds {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil
+	}
+	if layerSavedSettings(cfg, workDir) {
+		return nil
+	}
+	return diskLevelsOf(cfg)
+}
+
+// localDoctorAt is the engine for this host, judged by the deployment's settings.
+// workDir is the work directory named on the command line, if one was, which is
+// where a container deployment's database is looked for.
+func localDoctorAt(path, workDir string) (*hosttune.Engine, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return nil, err
 	}
+	layerSavedSettings(cfg, workDir)
 	o := hosttune.LocalOptions(cfg.Agent.WorkDir)
+	o.Disk = diskLevelsOf(cfg)
 	o.DockerHost = cfg.Agent.DockerHost
 	if path == "" {
 		if b, err := o.System.ReadFile(filepath.Join(config.SharedDir(), "host-health", "report.json")); err == nil {
@@ -53,6 +80,7 @@ func localDoctor(path string) (*hosttune.Engine, error) {
 func runDoctor(ctx context.Context, e *env, args []string) error {
 	fs := newFlagSet(e, "zoomies doctor [--verbose] [--json] [--tier safe|aggressive|dedicated] [--host <id>]", "Check host OS settings and explain recommended changes. No host settings are changed.")
 	verbose := fs.Bool("verbose", false, "show all checks, values and explanations")
+	noAnimation := fs.Bool("no-animation", false, "disable terminal animations")
 	interactive := fs.Bool("interactive", false, "offer individual local fixes after showing the report")
 	force := fs.Bool("force", false, "with --interactive: where an approved fix needs Docker restarted, take this host out of service, wait for running jobs to finish, restart Docker and bring the host back (see zoomies tune --force)")
 	wait := fs.Duration("wait", hosttune.DefaultMaintenanceWait, "with --force, how long running jobs are given to finish")
@@ -86,7 +114,7 @@ func runDoctor(ctx context.Context, e *env, args []string) error {
 		if *reportFile == "" {
 			return usagef("doctor", "--watch requires --report-file")
 		}
-		engine, err := localDoctor(*cfg)
+		engine, err := localDoctorAt(*cfg, *work)
 		if err != nil {
 			return err
 		}
@@ -99,7 +127,7 @@ func runDoctor(ctx context.Context, e *env, args []string) error {
 		if engine.Container {
 			return fmt.Errorf("run the host health reporter using the native binary on the host")
 		}
-		return watchDoctor(ctx, e, engine, t, *reportFile)
+		return watchDoctor(ctx, e, engine, t, *reportFile, func() *hosttune.DiskThresholds { return savedDiskLevels(*cfg, *work) })
 	}
 	if (*force || *killRunning || *background || fs.changed("wait") || fs.changed("give-up-after")) && !*interactive {
 		return usagef("doctor", "--force, --wait, --kill-running, --background and --give-up-after change the host, so they apply only with --interactive")
@@ -125,7 +153,10 @@ func runDoctor(ctx context.Context, e *env, args []string) error {
 		var h struct {
 			Doctor *hosttune.Report `json:"doctor"`
 		}
-		if _, err = client.get(ctx, "/hosts/"+url.PathEscape(*host), nil, &h); err != nil {
+		if err = terminalui.Task(ctx, e.out, "Reading the latest host health report", *js || *noAnimation, func(ctx context.Context, _ io.Writer) error {
+			_, err := client.get(ctx, "/hosts/"+url.PathEscape(*host), nil, &h)
+			return err
+		}); err != nil {
 			var refused *apiError
 			if errors.As(err, &refused) && refused.status == http.StatusUnauthorized {
 				// The one thing this command needs that a person cannot be expected to
@@ -141,7 +172,7 @@ func runDoctor(ctx context.Context, e *env, args []string) error {
 		r = *h.Doctor
 		r.Results = filterDoctor(r.Results, t)
 	} else {
-		engine, err := localDoctor(*cfg)
+		engine, err := localDoctorAt(*cfg, *work)
 		if err != nil {
 			return err
 		}
@@ -151,7 +182,12 @@ func runDoctor(ctx context.Context, e *env, args []string) error {
 		if *dockerHost != "" {
 			engine.DockerHost = *dockerHost
 		}
-		r = engine.Run(ctx, t)
+		if err := terminalui.Task(ctx, e.out, "Checking kernel, runtime and host settings", *js || *noAnimation, func(ctx context.Context, _ io.Writer) error {
+			r = engine.Run(ctx, t)
+			return ctx.Err()
+		}); err != nil {
+			return err
+		}
 	}
 	if *js {
 		err = json.NewEncoder(e.out).Encode(r)
@@ -199,7 +235,7 @@ func runDoctor(ctx context.Context, e *env, args []string) error {
 		if err = runTune(ctx, e, a); err != nil {
 			return err
 		}
-		engine, err := localDoctor(*cfg)
+		engine, err := localDoctorAt(*cfg, *work)
 		if err != nil {
 			return err
 		}
@@ -393,10 +429,15 @@ func plainCell(s string) string {
 	}, s)
 }
 
-func watchDoctor(ctx context.Context, e *env, engine *hosttune.Engine, t hosttune.Tier, path string) error {
+func watchDoctor(ctx context.Context, e *env, engine *hosttune.Engine, t hosttune.Tier, path string, levels func() *hosttune.DiskThresholds) error {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
+		if levels != nil {
+			if d := levels(); d != nil {
+				engine.Disk = d
+			}
+		}
 		r := engine.Run(ctx, t)
 		b, err := json.Marshal(r)
 		if err != nil {
@@ -415,7 +456,7 @@ func watchDoctor(ctx context.Context, e *env, engine *hosttune.Engine, t hosttun
 	}
 }
 func afterHostSetup(ctx context.Context, e *env, fresh, tune, noTune, interactive bool, work string) error {
-	engine, err := localDoctor("")
+	engine, err := localDoctorAt("", work)
 	if err != nil {
 		return err
 	}
@@ -448,8 +489,10 @@ func afterHostSetup(ctx context.Context, e *env, fresh, tune, noTune, interactiv
 
 // Upgrade ends with observations, never a tuning menu. Software approval and
 // permission to change the OS remain separate even at an interactive terminal.
-func upgradeDoctor(ctx context.Context, e *env, cfg *config.Config) {
+func upgradeDoctor(ctx context.Context, e *env, cfg *config.Config, noAnimation bool) {
 	options := hosttune.LocalOptions(cfg.Agent.WorkDir)
+	// cfg is the deployment's own, read from its database by the upgrade.
+	options.Disk = &hosttune.DiskThresholds{WarnFreePercent: cfg.Agent.Disk.WarnFreePercent, WarnFreeGiB: cfg.Agent.Disk.WarnFreeGiB}
 	options.DockerHost = cfg.Agent.DockerHost
 	if b, err := options.System.ReadFile(filepath.Join(config.SharedDir(), "host-health", "report.json")); err == nil {
 		var r hosttune.Report
@@ -458,7 +501,14 @@ func upgradeDoctor(ctx context.Context, e *env, cfg *config.Config) {
 		}
 	}
 	engine := hosttune.New(options)
-	r := engine.Run(ctx, hosttune.Safe)
+	var r hosttune.Report
+	err := terminalui.Task(ctx, e.out, "Checking host health", noAnimation, func(ctx context.Context, _ io.Writer) error {
+		r = engine.Run(ctx, hosttune.Safe)
+		return ctx.Err()
+	})
+	if err != nil {
+		return
+	}
 	printUpgradeHealth(e.out, r)
 }
 
@@ -502,6 +552,15 @@ func actionableCount(r hosttune.Report) (n int) {
 func printDoctorBrief(w io.Writer, r hosttune.Report, fresh int) {
 	ui := installer.PaletteFor(w)
 	warnings, errs, skipped := r.Counts()
+	if terminalWriter(w) {
+		passed := 0
+		for _, result := range r.Results {
+			if result.Status == hosttune.OK {
+				passed++
+			}
+		}
+		fmt.Fprintf(w, "\n %s   %s   %s   %s\n\n", ui.Green(fmt.Sprintf("%d passed", passed)), ui.Yellow(fmt.Sprintf("%d warnings", warnings)), ui.Red(fmt.Sprintf("%d errors", errs)), ui.Dim(fmt.Sprintf("%d unavailable", skipped)))
+	}
 	skippedNote := func() {
 		if skipped > 0 {
 			ui.Hint(w, "%d checks unavailable; see --verbose for details.", skipped)

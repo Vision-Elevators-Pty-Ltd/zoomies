@@ -22,6 +22,14 @@ terminal; container deployments complete them in the **web UI**. The UI is
 where you can operate either fleet afterwards. [Other ways in](#other-ways-in)
 collects the Docker Compose, CLI and API equivalents.
 
+!!! note "Using Zoomies Cloud?"
+
+    Your controller is already hosted. Open your [Cloud instance](https://cloud.zoomies.sh/),
+    connect GitHub and follow its instructions to add a runner host. [What Cloud
+    includes and what stays yours](cloud.md) is on its own page. This guide walks
+    through installing and running the controller yourself. Your machines supply
+    the runner compute in either setup.
+
 !!! note "Before you start"
 
     * **A Linux host you can reach.** A small cloud VM, a home server or a spare
@@ -63,7 +71,7 @@ no `sudo`, writes nothing outside the temporary folder, and deletes both when
 you press Ctrl-C. `--port` picks the port. If the binary is already installed,
 `zoomies demo` does the same without the download.
 
-**Try Eli too:** under **Settings → Eli AI Assistant**, edit the built-in demo
+**Try Eli too:** under **Settings → Eli assistant**, edit the built-in demo
 provider and enable **Let Eli read this fleet through this provider**. Open
 Eli and ask about “the fleet” to see its tools read the fixture data without
 an API key. With the switch off the demo provider only echoes your question.
@@ -198,18 +206,20 @@ you add them later. The details below explain each grant.
     | Permission | Why |
     | --- | --- |
     | `organization_self_hosted_runners: write` | register and remove runners (org targets) |
-    | `administration: write` | the same, for a repository target (a single repository, which is also how a personal account is used) |
+    | `administration: write` | the same, for a personal account or a single repository: GitHub registers those runners on a repository |
     | `actions: write` | read workflow jobs and let operators cancel workflow runs from Zoomies; set `github.allow_workflow_cancellation: false` to request read-only access instead |
     | `checks: read` | read a pull request's check runs, so Eli can tell a failing one from a fixed one |
     | `statuses: read` | read commit statuses for the same reason |
     | `metadata: read` | required by GitHub for any App |
     | `workflow_job` event | the webhook that makes scaling instant |
-    | `issue_comment` event | the webhook that carries a maintainer's `/eli fix` request |
+    | `issue_comment` event | only with the migration answer below, which also asks for `issues: read`, because GitHub sends this event only to an App with Issues access: the webhook that carries a maintainer's `/eli fix` request |
+    | `pull_request` event | optional: tells repository-wide watching about a newly opened PR immediately. Periodic discovery still finds it within five minutes without this event. |
 
     That is the whole list, and none of it is access to your repositories' contents.
     Before it opens GitHub, Zoomies asks one more question: **Also let Zoomies open migration
     pull requests?** The answer is no unless you say otherwise. Yes adds three more
-    permissions (`contents: write`, `pull_requests: write` and `workflows: write`)
+    permissions (`contents: write`, `pull_requests: write` and `workflows: write`),
+    plus `issues: read` for the `issue_comment` event,
     so the [migration wizard](migration.md) can rewrite `runs-on` and open one pull
     request per repository. Nothing else in Zoomies writes to a repository, so a
     fleet that never migrates never needs them. Decide now if you can: adding a
@@ -233,9 +243,9 @@ you add them later. The details below explain each grant.
     that read files still run on public repositories and show a private repository
     as **not granted**.
 
-Create the App, install it on your organisation -- or, for a repository target,
-on your own account scoped to that repository, which is how a personal account
-is used -- and the credentials come back to the installer automatically. The
+Create the App and install it on your organisation, or on your own account for
+a personal account or a single repository of yours, and the credentials come
+back to the installer automatically. The
 private key is sealed with your instance encryption key before it touches the
 database, and is never returned by the API.
 
@@ -341,8 +351,8 @@ If the job waits, use [the queued-job guide](queued-job.md). If setup fails,
 use [troubleshooting](troubleshooting.md). Get this test working before moving
 an existing build.
 
-![The Jobs page: a band saying what is running and waiting, then status buttons and filters above the job grid, with the fleet context folded under it](screenshots/jobs-dark.webp#only-dark){ .zoomies-shot }
-![The Jobs page: a band saying what is running and waiting, then status buttons and filters above the job grid, with the fleet context folded under it](screenshots/jobs-light.webp#only-light){ .zoomies-shot }
+![The Jobs page: a band saying what is running and waiting, the job filters, then one card with the job count over its title, the status views as chips and the job grid inside, with the fleet context folded under it](screenshots/jobs-dark.webp#only-dark){ .zoomies-shot }
+![The Jobs page: a band saying what is running and waiting, the job filters, then one card with the job count over its title, the status views as chips and the job grid inside, with the fleet context folded under it](screenshots/jobs-light.webp#only-light){ .zoomies-shot }
 
 In a workflow you already have, the one line that changes is `runs-on`:
 

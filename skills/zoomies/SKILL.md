@@ -103,6 +103,7 @@ These change nothing. Run them as the question needs.
 * `zoomies providers list`, `zoomies providers kinds`, `zoomies providers check`, `zoomies providers machines`, `zoomies providers orphans`
 * `zoomies installations list`
 * `zoomies audit list`
+* `zoomies storage` (what is in the controller's state directory and how big each entry is; it changes nothing, and needs a token that may read backups)
 * `zoomies users list`, `zoomies tokens list`, `zoomies mcp-clients list`
 * `zoomies config check`, `zoomies config print`, `zoomies config list`, `zoomies config get`
 * `zoomies transfer status`
@@ -142,11 +143,12 @@ minutes.
 * `zoomies transfer prepare`, `zoomies transfer cancel`, `zoomies transfer export`
 * `zoomies release keygen`, `zoomies release sign` (the first mints a key pair and writes both halves to files, one of them a credential; the second signs a checksums file with a private key)
 * `zoomies tune`
+* `zoomies housekeeping`. Show its preview before asking to run it with `--apply`.
 
 Some MCP tools are not offered until the controller has been told to offer
-them. `apply_remedy`, `update_pool`, `update_host`, `rerun_job` and
+them. `apply_remedy`, `prewarm_pool`, `update_pool`, `update_host`, `rerun_job` and
 `drain_runner` change the fleet, `context_publish` publishes a note about a
-repository, and `edit_host`, `clear_host_throttle`, `get_settings` and
+repository, and `edit_pool`, `edit_host`, `clear_host_throttle`, `get_settings` and
 `update_settings` are the administrator's. Hold every one of them to the rule
 above: say what it will do, and call it only after the user agrees. The rest of
 the MCP tools read.
@@ -154,8 +156,8 @@ the MCP tools read.
 ### Leave to the user
 
 These run on, or reshape, the machine Zoomies is installed on, start and stop
-the fleet itself, or (`zoomies audit tail`, `zoomies tui`) follow a stream or
-take over the terminal and never return.
+the fleet itself, follow a stream (`zoomies audit tail`), or take over the
+terminal (the interactive home, opened by running `zoomies` without a command).
 Do not run them. If the user needs one, say what it is, what it will do, and
 the command, and let them run it. That includes a command's read-only form,
 such as `zoomies upgrade --check`: say what it is for and let them run it. To
@@ -163,7 +165,7 @@ find out whether a release is on offer, read `zoomies updates status`. For
 output that keeps coming, ask for a bounded read instead: `zoomies audit list`,
 or `zoomies runners logs` without `--follow`.
 
-* `zoomies controller`, `zoomies agent`, `zoomies gateway`, `zoomies mcp`, `zoomies demo`, `zoomies audit tail`, `zoomies tui`
+* `zoomies controller`, `zoomies agent`, `zoomies gateway`, `zoomies git-worker`, `zoomies mcp`, `zoomies demo`, `zoomies audit tail`
 * `zoomies transfer import`
 * `zoomies init`, `zoomies upgrade`, `zoomies update`, `zoomies uninstall`, `zoomies restore`
 * `zoomies updates helper`

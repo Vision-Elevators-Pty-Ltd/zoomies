@@ -52,6 +52,7 @@ func TestReconcileIsIdempotent(t *testing.T) {
 // as GitHub took to answer -- the same argument that moved a slow provider
 // call, and capacity-demand delivery, out of their own locks.
 func TestASlowCredentialMintDoesNotHoldTheReconcilePass(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.fleet()
 	h.gh.SetDelay("", "generate-jitconfig", 2*time.Second)
@@ -88,6 +89,7 @@ func TestASlowCredentialMintDoesNotHoldTheReconcilePass(t *testing.T) {
 // per runner in the same pass, so this is the call whose sequential cost a
 // bulk drain actually pays.
 func TestASlowRegistrationDeleteDoesNotHoldTheCaller(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	_, pool, host := h.fleet()
 	r := h.runnerRow(pool, host, store.RunnerIdle)
@@ -119,6 +121,7 @@ func TestASlowRegistrationDeleteDoesNotHoldTheCaller(t *testing.T) {
 // finishes, so without a claim the next pass would redecide the identical
 // ActionRemove and delete the same registration twice.
 func TestASlowRemovalDoesNotStartASecondOne(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	_, pool, host := h.fleet()
 	r := h.runnerRow(pool, host, store.RunnerIdle)
@@ -155,6 +158,7 @@ func TestASlowRemovalDoesNotStartASecondOne(t *testing.T) {
 // Many nudges in quick succession must cost one reconcile, not one each. The
 // channel holds a single token, which is the whole mechanism.
 func TestNudgesCoalesce(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	for range 50 {
 		h.c.Nudge()
@@ -184,7 +188,18 @@ func TestNudgesCoalesce(t *testing.T) {
 	eventually(t, 10*time.Second, "the first reconcile pass", func() bool {
 		return h2.c.passes.Load() >= 1
 	})
+	// The controller nudges itself while it starts, and on a slow runner one of
+	// those can land after the first pass and be counted against the burst
+	// below, which is how this failed on a loaded arm64 runner (three passes for
+	// fifty nudges). Take the baseline once the loop has gone quiet, so that only
+	// the burst is measured.
 	base := h2.c.passes.Load()
+	for quiet := time.Now(); time.Since(quiet) < 500*time.Millisecond; {
+		time.Sleep(20 * time.Millisecond)
+		if now := h2.c.passes.Load(); now != base {
+			base, quiet = now, time.Now()
+		}
+	}
 	for range 50 {
 		h2.c.Nudge()
 	}

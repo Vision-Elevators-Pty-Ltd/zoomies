@@ -64,9 +64,16 @@
     keys?: readonly string[];
     placement?: Side;
     ariaLabel?: string;
+    /** For a toggle: renders `aria-pressed`, so the state is said, not only drawn. */
+    pressed?: boolean;
     ariaExpanded?: boolean;
     ariaControls?: string;
     ariaHaspopup?: 'menu' | 'dialog' | 'listbox' | 'true';
+    /**
+     * With `href`, it runs before the link is followed, so a page can take a
+     * plain click for itself (and call `preventDefault`) while a modified one
+     * still opens the address in a new tab.
+     */
     onclick?: (event: MouseEvent) => void;
     class?: string;
     children: Snippet;
@@ -91,6 +98,7 @@
     keys,
     placement,
     ariaLabel,
+    pressed,
     ariaExpanded,
     ariaControls,
     ariaHaspopup,
@@ -153,6 +161,7 @@
       aria-label={ariaLabel}
       aria-disabled={inert ? 'true' : undefined}
       aria-busy={loading || iconSpin ? 'true' : undefined}
+      onclick={inert ? undefined : onclick}
     >
       {@render body()}
       {#if newTab}<span class="sr-only"> (opens in a new tab)</span>{/if}
@@ -176,6 +185,7 @@
       class:refused
       disabled={disabled && !refused}
       aria-disabled={loading || refused ? 'true' : undefined}
+      aria-pressed={pressed}
       aria-label={ariaLabel}
       aria-busy={loading || iconSpin ? 'true' : undefined}
       aria-expanded={ariaExpanded}
@@ -257,17 +267,21 @@
     opacity: 0.55;
   }
 
+  /* The brand's own blue under Zoomies Black, 7.3:1 in both themes, where the
+     darkened accent existed to carry white text (docs/brand.md). It names the
+     brand constants and not --z-text, so a band that remaps the text tokens
+     to the panel's cannot turn the label white on blue. */
   .primary {
-    background: var(--z-accent);
-    color: var(--z-accent-contrast);
+    background: var(--z-brand-runner-blue);
+    color: var(--z-brand-black);
   }
   .primary:hover:not(:disabled):not([aria-disabled='true']) {
-    background: var(--z-accent-hover);
+    filter: brightness(1.12);
   }
   /* Held down. Without it a click on a slow action gives no feedback at all
      until the request comes back. */
   .primary:active:not(:disabled):not([aria-disabled='true']) {
-    background: var(--z-accent-active);
+    filter: brightness(0.94);
   }
   .secondary {
     background: var(--z-surface);

@@ -14,6 +14,8 @@
   modified date comes from git by way of hooks/seo.py.
 #}
 {% extends "base.html" %}
+{% from "partials/icons-zoomies.html" import icon %}
+{% set layout = page.meta.layout if page else "notfound" %}
 
 {#
   Locally hosted faces, so the page makes no third-party font request. Material
@@ -23,7 +25,8 @@
   in stylesheets/ beside this theme's CSS.
 #}
 {% block fonts %}
-  <style>:root{--md-text-font:"InterVariable";--md-code-font:"JetBrains Mono"}</style>
+  <style>:root{--md-text-font:"Plex";--md-code-font:"PlexMono"}</style>
+  <link rel="preload" href="{{ 'stylesheets/fonts/showcase/fraunces-latin-600-normal.woff2' | url }}" as="font" type="font/woff2" crossorigin>
 {% endblock %}
 
 {#
@@ -46,6 +49,18 @@
 {% endblock %}
 
 {% block extrahead %}
+  {#
+    The full-width layouts have no sidebar on a desktop screen. The rule that
+    hides it in showcase-material.css is `:has(> .site-home)`, and the sidebar
+    comes before the content in the markup, so while the browser is still
+    parsing the page that selector has nothing to match and the unstyled
+    navigation flashes on the left of a blank page. The layout is known here, in
+    the head, before any of the body arrives, so say it plainly instead of
+    waiting for the parser to find out.
+  #}
+  {% if layout in ['home', 'hub', 'guides', 'compare', 'article', 'cloud'] %}
+  <style>@media (min-width:76.25em){.md-sidebar[id=zoomies-navigation]{display:none}}</style>
+  {% endif %}
   {#
     Cloudflare Web Analytics: a cookieless page-view counter that sets nothing
     on the reader's device and keeps no per-visitor profile. It is the only
@@ -122,6 +137,13 @@
     The page as Markdown, for an assistant that would rather read the source
     than the theme. hooks/seo.py writes the copy beside the page, and a 404
     has no page and so no copy.
+
+    The theme's script reads every rel="alternate" link as a translation of
+    the site and asks for a sitemap.xml beside it, so each page but the home
+    page logs one 404 in the console for <page>/sitemap.xml. The script
+    swallows the failure and nothing a reader sees depends on it. It is left
+    alone on purpose: every way of silencing it changes the link assistants
+    find the copy by.
   #}
   {% if page and page.file %}<link rel="alternate" type="text/markdown" href="{{ canonical }}index.md" />{% endif %}
   {#
@@ -133,10 +155,11 @@
   <link rel="api-catalog" href="/.well-known/api-catalog" />
   <link rel="ai-catalog" href="/.well-known/ai-catalog.json" />
   <meta property="og:image" content="{{ image }}" />
+  <meta property="og:image:secure_url" content="{{ image }}" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="The Zoomies logo: a cocker spaniel curling through a circular motion path" />
+  <meta property="og:image:alt" content="The Zoomies logo: a running cocker spaniel inside a circular swish" />
   {% if modified %}
   <meta property="article:modified_time" content="{{ modified }}" />
   {% endif %}
@@ -144,7 +167,7 @@
   <meta name="twitter:title" content="{{ title }}" />
   <meta name="twitter:description" content="{{ description | striptags | trim }}" />
   <meta name="twitter:image" content="{{ image }}" />
-  <meta name="twitter:image:alt" content="The Zoomies logo: a cocker spaniel curling through a circular motion path" />
+  <meta name="twitter:image:alt" content="The Zoomies logo: a running cocker spaniel inside a circular swish" />
 
   {#
     The structured description search engines and AI assistants read. It says
@@ -155,9 +178,10 @@
     every page of its documentation is how a site ends up with fifteen
     competing answers to "what is this".
 
-    The WebSite entry beside it describes the site's own search for consumers
-    of the markup. Material reads ?q= on load, so the URL runs the query.
-    Google retired the sitelinks search box; this does not enable one in Search.
+    The WebSite entry beside it names the site. It deliberately carries no
+    SearchAction: Google retired the sitelinks search box, and advertising a
+    ?q= template made crawlers fetch one address per page with a query on the
+    end, which Search Console then reports as alternates of the page.
   #}
   {% if page and page.is_homepage %}
   <script type="application/ld+json">
@@ -212,15 +236,7 @@
           "name": "{{ config.site_name }}",
           "description": {{ description | striptags | trim | tojson }},
           "inLanguage": "en-GB",
-          "about": { "@id": "{{ config.site_url }}#software" },
-          "potentialAction": {
-            "@type": "SearchAction",
-            "target": {
-              "@type": "EntryPoint",
-              "urlTemplate": "{{ config.site_url }}?q={search_term_string}"
-            },
-            "query-input": "required name=search_term_string"
-          }
+          "about": { "@id": "{{ config.site_url }}#software" }
         }
       ]
     }
@@ -300,4 +316,35 @@
       }
     })();
   </script>
+{% endblock %}
+
+
+{% block tabs %}{% endblock %}
+{% block scripts %}
+  {% if page and ('class="mermaid"' in page.content or page.meta.pack_diagram) %}
+    <script src="{{ config.extra.showcase_mermaid | url }}"></script>
+  {% endif %}
+  {{ super() }}
+{% endblock %}
+{% block site_nav %}
+  <div id="zoomies-navigation" class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation">
+    <div class="md-sidebar__scrollwrap"><div class="md-sidebar__inner">{% include "partials/nav.html" %}</div></div>
+  </div>
+  {% if layout not in ['home', 'hub', 'guides', 'compare', 'article', 'cloud'] %}
+    <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc"><div class="md-sidebar__scrollwrap"><div class="md-sidebar__inner">{% include "partials/toc.html" %}</div></div></div>
+  {% endif %}
+{% endblock %}
+
+{% block container %}
+  {% if layout in ['home', 'hub', 'guides', 'compare', 'cloud'] %}
+    <div class="site-{{ layout }}" data-md-component="content" id="main" tabindex="-1">{% include "partials/showcase-" ~ layout ~ ".html" %}</div>
+  {% elif layout == 'article' %}
+    <div class="site-article" data-md-component="content" id="main" tabindex="-1">{% include "partials/field-article.html" %}</div>
+  {% else %}
+    <div class="md-content z-doc" data-md-component="content" id="main" tabindex="-1"><article class="md-content__inner md-typeset">
+      {% if page %}{% include "partials/crumbs-zoomies.html" %}<div class="eyebrow">The Zoomies handbook</div>{% endif %}
+      {% block content %}{% include "partials/content.html" %}{% endblock %}
+      {% if page %}{% include "partials/page-tools-zoomies.html" %}{% endif %}
+    </article></div>
+  {% endif %}
 {% endblock %}

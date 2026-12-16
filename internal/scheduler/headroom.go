@@ -1,7 +1,9 @@
 package scheduler
 
 import (
+	"fmt"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/eyupio/zoomies/internal/store"
@@ -14,7 +16,8 @@ func HostAdmissionReason(h *store.Host, now time.Time) string {
 		return ""
 	}
 	if h.Usage.CPUHeld {
-		return "new starts held after sustained CPU pressure; they resume when CPU usage falls below 85%"
+		return fmt.Sprintf("new starts held after sustained CPU pressure; they resume when CPU usage falls below %s%%",
+			strconv.FormatFloat(h.Usage.Thresholds().ReleasePercent, 'f', -1, 64))
 	}
 	if v := h.Usage.MemoryAvailableMB; v != nil && *v <= h.MemoryReserve() {
 		return "new starts held because available memory is at or below the host reserve"
@@ -26,7 +29,7 @@ func hostUnderCPUPressure(h *store.Host, now time.Time) bool {
 	// Lent CPU in use is load the elastic plan chose, and the next plan
 	// takes it back for a start, so it is not pressure.
 	v := h.Usage.UnlentCPUPercent()
-	return h.Usage.Fresh(now) && v != nil && *v >= 85
+	return h.Usage.Fresh(now) && v != nil && *v >= h.Usage.Thresholds().PacedPercent
 }
 
 func (hs *hostSet) score(h *store.Host, p *store.Pool) float64 {
@@ -115,7 +118,9 @@ func (hs *hostSet) readyDelay(h *store.Host, p *store.Pool) time.Duration {
 	// Counting the whole host made a host look slow to every pool whenever its
 	// DinD lane was busy, and could place a runner elsewhere for no reason.
 	if p.DockerMode == store.DockerDinD {
-		warming = hs.warmingDinD[h.ID]
+		// The DinD lane admits as many at once as scheduler.starts_under_pressure
+		// tells the agent, so the runners ahead are served that many at a time.
+		warming = hs.warmingDinD[h.ID] / max(hs.startsUnderPressure, 1)
 	} else {
 		warming -= hs.warmingDinD[h.ID]
 	}

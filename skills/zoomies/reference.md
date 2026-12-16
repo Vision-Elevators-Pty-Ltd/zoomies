@@ -67,6 +67,27 @@ Examples:
   zoomies gateway --target pve.lan:8006 --state-dir /var/lib/zoomies
 ```
 
+### zoomies git-worker
+
+Merge one conflict for a controller, in the bounded Git worker image that holds no credentials
+
+```text
+The bounded Git merge worker that conflict repair runs in its own image. It reads one JSON merge request, on standard input or from --request, and writes one JSON answer, on standard output or to --answer, then exits. It holds no credentials and runs no repository code.
+
+Usage:
+  zoomies git-worker [--request path] [--answer path] [--check]
+
+Flags:
+  --answer                   write the answer to this file instead of standard output
+  --check                    say whether this image's Git can run the bounded merge, then exit: the worker image's last build step
+  --request                  read the request from this file instead of standard input
+
+Examples:
+  echo '{"dir":"/work/repo","ancestor":"<sha>","base":"<sha>","head":"<sha>"}' | zoomies git-worker
+  zoomies git-worker --request /work/request.json --answer /work/answer.json
+  zoomies git-worker --check
+```
+
 ## Your fleet (these talk to a controller over its API)
 
 ### zoomies status
@@ -93,33 +114,6 @@ Examples:
   zoomies status
   zoomies status --window 24h
   zoomies status --output json
-```
-
-### zoomies tui
-
-A live dashboard for the fleet, in this terminal
-
-```text
-A live dashboard for a controller: counts, pools, runners, hosts, jobs and problems.
-
-It keeps itself current from the controller's event stream and falls back to the held
-long poll when a proxy will not carry a stream. Operator actions ask for confirmation
-before they change anything.
-
-Usage:
-  zoomies tui [--window 1h]
-
-Flags:
-  --ca-file                  PEM file holding the controller's certificate
-  --insecure                 do not verify the controller's certificate
-  --timeout=30s              how long to wait for one request
-  --token                    an API token (or ZOOMIES_TOKEN)
-  --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)
-  --window=1h                the window the completed/failed counts and queue waits cover
-
-Examples:
-  zoomies tui
-  zoomies tui --window 24h
 ```
 
 ### zoomies events
@@ -253,6 +247,7 @@ Flags:
   --cache                    mount a disposable performance cache (not workflow storage)
   --cache-repository         owner/name for a repository-scoped cache under an organisation installation
   --cache-scope=pool         cache isolation: pool or repository
+  --cache-service            run a cache service on each host for this pool's runners, so the Actions cache (actions/cache, setup-*) is kept on the host with no workflow change; needs --cache and a container backend
   --cache-size=0             cache limit in bytes, enforced by eviction; needs an absolute cache-source (0 is unlimited)
   --cache-source             absolute host path or named-volume prefix
   --cpu-burst                elastic CPU: off, observe (measure without moving a quota) or automatic (lend spare host CPU to busy runners); needs automatic sizing on docker or podman
@@ -261,7 +256,7 @@ Flags:
   --cpus=0                   CPU limit per runner; 0 leaves the size to the host, which gives each runner one slot's share of its machine
   --daemon-cpu-share=0       the daemon's share of a slot's CPU, 10 to 90, where it differs from --daemon-share; a build is CPU in the daemon, so this is usually the one to raise
   --daemon-memory-share=0    the daemon's share of a slot's memory, 10 to 90, where it differs from --daemon-share; the runner holds the checkout and any in-memory work folder, so this is often the one to lower
-  --daemon-share=0           for a --docker-mode dind pool sized by its host: the percentage of one slot given to the Docker daemon, for CPU and memory alike, 10 to 90; 0 is an even split
+  --daemon-share=0           for a --docker-mode dind pool sized by its host, or with --pair-size: the percentage of one slot given to the Docker daemon, for CPU and memory alike, 10 to 90; 0 is an even split
   --dind-image               the docker-in-docker sidecar image (default: the host's agent.dind_image, else docker:27-dind)
   --disk-gb=0                disk limit per runner, in GiB
   --docker-mode=none         none, dind or host-socket (host-socket gives jobs root on the host)
@@ -291,6 +286,7 @@ Flags:
   --os                       the distribution these runners need: ubuntu, debian, fedora or rocky. It picks the runner image and restricts placement to hosts that match
   --os-version               the release, e.g. 24.04
   --output=table             table, json or yaml
+  --pair-size                for a --docker-mode dind pool: make --cpus and --memory-mb the size of the runner and its Docker daemon together, divided by the daemon's share and charged once, where otherwise each container is given the whole figure and the host is charged twice
   --pids-limit=0             the container's pids cgroup limit (0 is no limit)
   --priority=0               scheduling priority; higher-priority pools receive create slots first
   --provider-selector        only let providers that match rent machines for this pool, e.g. site=garage or kind=proxmox; name and kind need no label; empty means any provider
@@ -335,6 +331,7 @@ Flags:
   --cache                    mount a disposable performance cache (not workflow storage)
   --cache-repository         owner/name for a repository-scoped cache under an organisation installation
   --cache-scope=pool         cache isolation: pool or repository
+  --cache-service            run a cache service on each host for this pool's runners, so the Actions cache (actions/cache, setup-*) is kept on the host with no workflow change; needs --cache and a container backend
   --cache-size=0             cache limit in bytes, enforced by eviction; needs an absolute cache-source (0 is unlimited)
   --cache-source             absolute host path or named-volume prefix
   --cap=0                    on a pool the controller keeps: the most runners to allow, however many slots its hosts give (0 for no cap)
@@ -345,7 +342,7 @@ Flags:
   --cpus=0                   CPU limit per runner; 0 leaves the size to the host, which gives each runner one slot's share of its machine
   --daemon-cpu-share=0       the daemon's share of a slot's CPU, 10 to 90, where it differs from --daemon-share; a build is CPU in the daemon, so this is usually the one to raise
   --daemon-memory-share=0    the daemon's share of a slot's memory, 10 to 90, where it differs from --daemon-share; the runner holds the checkout and any in-memory work folder, so this is often the one to lower
-  --daemon-share=0           for a --docker-mode dind pool sized by its host: the percentage of one slot given to the Docker daemon, for CPU and memory alike, 10 to 90; 0 is an even split
+  --daemon-share=0           for a --docker-mode dind pool sized by its host, or with --pair-size: the percentage of one slot given to the Docker daemon, for CPU and memory alike, 10 to 90; 0 is an even split
   --dind-image               the docker-in-docker sidecar image (default: the host's agent.dind_image, else docker:27-dind)
   --disk-gb=0                disk limit per runner, in GiB
   --docker-mode=none         none, dind or host-socket (host-socket gives jobs root on the host)
@@ -374,6 +371,7 @@ Flags:
   --os                       the distribution these runners need: ubuntu, debian, fedora or rocky. It picks the runner image and restricts placement to hosts that match
   --os-version               the release, e.g. 24.04
   --output=table             table, json or yaml
+  --pair-size                for a --docker-mode dind pool: make --cpus and --memory-mb the size of the runner and its Docker daemon together, divided by the daemon's share and charged once, where otherwise each container is given the whole figure and the host is charged twice
   --pids-limit=0             the container's pids cgroup limit (0 is no limit)
   --priority=0               scheduling priority; higher-priority pools receive create slots first
   --provider-selector        only let providers that match rent machines for this pool, e.g. site=garage or kind=proxmox; name and kind need no label; empty means any provider
@@ -546,7 +544,7 @@ Usage:
 Subcommands:
   list                               List runners, with filters
   get <runner-id>                    One runner in full, with its timeline
-  drain <runner-id>...               Stop taking work; a job still running is given five minutes
+  drain <runner-id>...               Stop taking work; a job still running is given scheduler.drain_grace
   delete <runner-id>...              Remove a runner and deregister it from GitHub
   logs <runner-id>                   The runner's output, optionally followed
 
@@ -606,10 +604,10 @@ Flags:
 
 #### zoomies runners drain
 
-Stop taking work; a job still running is given five minutes
+Stop taking work; a job still running is given scheduler.drain_grace
 
 ```text
-Ask runners to stop taking work and exit. A job still running is given five minutes to finish and the runner is then stopped, so draining a busy runner needs --yes.
+Ask runners to stop taking work and exit. A job still running is given scheduler.drain_grace (five minutes by default) to finish, and no other job meanwhile that asks for one of its pool's own labels; the runner is then stopped, so draining a busy runner needs --yes.
 
 Usage:
   zoomies runners drain <runner-id>...
@@ -620,7 +618,7 @@ Flags:
   --timeout=30s              how long to wait for one request
   --token                    an API token (or ZOOMIES_TOKEN)
   --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)
-  --yes                      accept that a busy runner's job is stopped if it is still running after five minutes
+  --yes                      accept that a busy runner's job is stopped if it is still running after scheduler.drain_grace
 
 Examples:
   zoomies runners drain run_k3f9qz2m
@@ -645,7 +643,7 @@ Flags:
   --timeout=30s              how long to wait for one request
   --token                    an API token (or ZOOMIES_TOKEN)
   --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)
-  --yes                      accept that a busy runner's job is stopped if it is still running after five minutes
+  --yes                      accept that a busy runner's job is stopped if it is still running after scheduler.drain_grace
 
 Examples:
   zoomies runners delete run_k3f9qz2m
@@ -1855,7 +1853,7 @@ Flags:
   --timeout=30s              how long to wait for one request
   --token                    an API token (or ZOOMIES_TOKEN)
   --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)
-  --yes                      accept that a busy runner's job is stopped if it is still running after five minutes
+  --yes                      accept that a busy runner's job is stopped if it is still running after scheduler.drain_grace
 
 Examples:
   zoomies hosts drain hst_k3f9qz2m
@@ -2612,6 +2610,30 @@ Examples:
   zoomies diagnostics --stdout
 ```
 
+### zoomies storage
+
+What is in the controller's state directory, and what it could make again
+
+```text
+Say what is in the controller's state directory, how big each entry is, and which of it
+a move would have to carry and which the controller could make again.
+
+Usage:
+  zoomies storage
+
+Flags:
+  --ca-file                  PEM file holding the controller's certificate
+  --insecure                 do not verify the controller's certificate
+  --output=table             table, json or yaml
+  --timeout=30s              how long to wait for one request
+  --token                    an API token (or ZOOMIES_TOKEN)
+  --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)
+
+Examples:
+  zoomies storage
+  zoomies storage --output json
+```
+
 ### zoomies users
 
 User accounts
@@ -2888,7 +2910,7 @@ Usage:
   zoomies mcp [--allow-actions] [--describe [--output json|markdown]]
 
 Flags:
-  --allow-actions            also offer rerun_job, drain_runner, update_pool, update_host, apply_remedy and context_publish; the token's role must permit them too
+  --allow-actions            also offer rerun_job, drain_runner, prewarm_pool, update_pool, update_host, apply_remedy and context_publish; the token's role must permit them too
   --allow-admin              with --allow-actions, also offer edit_host, clear_host_throttle, get_settings and update_settings; the token must be an administrator's
   --ca-file                  PEM file holding the controller's certificate
   --describe                 print the tools, resources and prompts this server has and exit, without serving
@@ -3053,7 +3075,7 @@ Flags:
   --installed-binary         where the binary lives, which is what the service unit will exec
   --join-token               for --mode agent: a join token from the UI
   --mode                     single (a controller with an embedded agent), controller, or agent; empty asks
-  --no-animation             skip the short branded terminal splash
+  --no-animation             disable terminal animations
   --no-tune                  do not offer or apply tuning
   --non-interactive          never prompt; a missing answer is an error naming the key
   --port=0                   host port for the controller; 0 asks interactively or uses the detected default
@@ -3089,7 +3111,7 @@ Flags:
   --image                    replacement image for a custom container deployment
   --installed-binary         the binary path used by the existing service
   --mode                     select agent, controller or single; empty detects installed services
-  --no-animation             skip the short branded terminal splash
+  --no-animation             disable terminal animations
   --no-backup                go without the verified copy of the database the upgrade takes before it changes anything
   --no-download              apply the binary that is already installed; do not look for a newer one
   --non-interactive          never prompt; optional deployment changes require --yes
@@ -3125,7 +3147,7 @@ Flags:
   --image                    replacement image for a custom container deployment
   --installed-binary         the binary path used by the existing service
   --mode                     select agent, controller or single; empty detects installed services
-  --no-animation             skip the short branded terminal splash
+  --no-animation             disable terminal animations
   --no-backup                go without the verified copy of the database the upgrade takes before it changes anything
   --no-download              apply the binary that is already installed; do not look for a newer one
   --non-interactive          never prompt; optional deployment changes require --yes
@@ -3291,7 +3313,7 @@ Flags:
   --image                    replacement image for a custom container deployment
   --installed-binary         the binary path used by the existing service
   --mode                     select agent, controller or single; empty detects installed services
-  --no-animation             skip the short branded terminal splash
+  --no-animation             disable terminal animations
   --no-backup                go without the verified copy of the database the upgrade takes before it changes anything
   --no-download              apply the binary that is already installed; do not look for a newer one
   --non-interactive          never prompt; optional deployment changes require --yes
@@ -3778,6 +3800,30 @@ Examples:
   sudo zoomies tune --dedicated --only service.snapd
 ```
 
+### zoomies housekeeping
+
+Review and remove old Docker release images on this host
+
+```text
+Review old Docker release images on this host, or remove them with explicit approval.
+
+Usage:
+  zoomies housekeeping --repository <image-repository> [--apply]
+
+Flags:
+  --apply                    remove eligible images after reviewing the preview and draining the host
+  --config                   local Zoomies configuration file
+  --docker-host              local Docker UNIX socket
+  --keep=2                   number of recent releases to retain per image variant (minimum 2)
+  --older-than=168h0m0s      minimum age since the image was built
+  --protect                  image tag, digest reference or image ID to retain (repeatable)
+  --repository               exact image repository, without a tag or digest
+
+Examples:
+  zoomies housekeeping --repository ghcr.io/eyupio/zoomies-runner-docker
+  zoomies housekeeping --repository ghcr.io/eyupio/zoomies-runner-docker --apply
+```
+
 ### zoomies doctor
 
 Check host OS health and explain recommended changes
@@ -3800,6 +3846,7 @@ Flags:
   --interactive              offer individual local fixes after showing the report
   --json                     print a machine-readable report
   --kill-running             with --force, stop containers still running when --wait is over, which ends their jobs
+  --no-animation             disable terminal animations
   --report-file              with --watch: observation JSON file, readable by the container
   --tier=safe                safe, aggressive or dedicated; kernel checks appear in every tier
   --timeout=30s              how long to wait for one request

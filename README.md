@@ -59,6 +59,14 @@ you press Ctrl-C.
 [API](https://zoomies.sh/api-surface/) ·
 [FAQ](https://zoomies.sh/faq/)
 
+Which page do I want? [Costs](https://zoomies.sh/costs/) ·
+[Compared with ARC](https://zoomies.sh/actions-runner-controller/) ·
+[Compared with runner services](https://zoomies.sh/hosted-runner-services/) ·
+[Runners in Docker](https://zoomies.sh/docker/) ·
+[Home lab](https://zoomies.sh/home-lab/) ·
+[Many repositories](https://zoomies.sh/many-repositories/) ·
+[GitHub Actions alternatives](https://zoomies.sh/github-actions-alternatives/)
+
 <br>
 
 <picture>
@@ -99,7 +107,7 @@ flowchart LR
     q --> w --> d --> s --> a --> e
 ```
 
-* **A live web UI.** Fourteen pages, one job each, all updating in place from the
+* **A live web UI.** Fifteen pages, one job each, all updating in place from the
   controller's event stream; you never have to press refresh, though there is a
   button where you want to be sure. Light and dark, a command palette, and a log
   viewer built for a hundred thousand lines.
@@ -360,9 +368,10 @@ See [docs/migration.md](docs/migration.md).
 
 ## The UI
 
-Fourteen pages, one job each: **Overview** (fleet health, queue depth, scaling
+Fifteen pages, one job each: **Overview** (fleet health, queue depth, scaling
 decisions in plain words, and a problems panel that is quiet when nothing is
-wrong), **Pools**, **Runners**, **Queue**, **Workflows** (one row per
+wrong), **Command centre** (the whole fleet on one screen, for a second
+monitor or a wall), **Pools**, **Runners**, **Queue**, **Workflows** (one row per
 workflow run, opening to the jobs inside it), **Usage**, **Hosts**,
 **Providers**, **Installations**, **Eli repairs**, **Migrate**, **Kennel Club** (the repositories this fleet
 serves, checked against what affects CI, with **AI Context** inside it), **Audit**, **Settings**. It is
@@ -529,8 +538,8 @@ make build        # builds the UI and embeds it
 ./zoomies version
 ```
 
-Go 1.27.1 or later, and Node 22 or later. `go.mod` sets the floor a
-contributor needs; CI builds and releases with Go 1.27.2. Node is a build-time
+Go 1.27.4 or later, and Node 22 or later. `go.mod` sets the floor a
+contributor needs; CI builds and releases with Go 1.27.4. Node is a build-time
 dependency only; the binary is self-contained. `--single-branch` keeps the
 generated `zoomies-ai-context` branch out of the clone: it is large and a
 contributor does not need it.

@@ -1,5 +1,18 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { goto } from './support/fixtures';
+
+/**
+ * What the Overview has recorded of a disclosure the operator opened or shut.
+ *
+ * The page writes it from the element's `toggle` event, which the browser fires in
+ * a task of its own after the click, not during it. A spec that reloads straight
+ * after the click can therefore reload before the choice is written, and the page
+ * then comes back as it was before the click; it did so in about one run in twenty.
+ * A person cannot reload that fast, so the spec waits for the record instead.
+ */
+async function recordedChoice(page: Page, id: string): Promise<string | null> {
+  return page.evaluate((key) => localStorage.getItem(key), `zoomies.overview.${id}.open`);
+}
 
 for (const style of ['classic', 'mission-control']) {
   for (const mode of ['light', 'dark']) {
@@ -27,8 +40,19 @@ for (const style of ['classic', 'mission-control']) {
       for (const id of ['history', 'capacity', 'startup'])
         await expect(page.locator(`#${id}`)).not.toHaveAttribute('open');
       await expect(page.locator('#history > summary')).toContainText(/finished/);
+      // The problems card is shut too, and its header says what it holds; a
+      // phone has no card and keeps the one-line summary.
+      if (width > 768) {
+        await expect(page.locator('#attention')).not.toHaveAttribute('open');
+        await expect(page.locator('#attention > summary')).toContainText(
+          /\d+ (error|warning|note)s?.* · /,
+        );
+      }
+      // A phone draws the slim band that carries the week of hours (decision 0015's
+      // addendum), so its first pool begins under that and not on the first screen:
+      // within the second one, with the sections' tabs and the problems line above.
       expect((await pools.getByRole('listitem').first().boundingBox())!.y).toBeLessThan(
-        width === 375 ? 800 : 1000,
+        width === 375 ? 1300 : 1000,
       );
       const order = await page
         .locator('#now, #pools, #jobs, #events, #history, #diagnostics')
@@ -42,26 +66,14 @@ for (const style of ['classic', 'mission-control']) {
       ).toHaveCount(3);
       const launcher = page.getByRole('button', { name: 'Ask Eli', exact: true });
       const before = (await launcher.boundingBox())!;
-      const rightClearance = width - before.x - before.width;
-      expect(rightClearance).toBeGreaterThanOrEqual(16);
-      expect(rightClearance).toBeLessThan(32);
-      const clearance = 900 - before.y - before.height;
-      expect(clearance).toBeGreaterThanOrEqual(16);
-      expect(clearance).toBeLessThanOrEqual(96);
-      if (width === 375) {
-        const nav = (await page
-          .getByRole('navigation', { name: 'Sections', exact: true })
-          .boundingBox())!;
-        expect(before.y + before.height).toBeLessThan(nav.y);
-      }
+      // Eli lives in the top bar now, so nothing has to be kept clear at the
+      // foot of the page; the button should simply not have moved.
+      expect(before.y).toBeLessThan(120);
       await page.screenshot({ path: info.outputPath(`${style}-${mode}-${width}.png`) });
       await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
-      await expect
-        .poll(async () => {
-          const after = (await launcher.boundingBox())!;
-          return Math.abs(after.x - before.x) + Math.abs(after.y - before.y);
-        })
-        .toBeLessThan(1);
+      // A sticky bar moves from its natural place to the window's top; what
+      // matters is that it stays in the bar and does not scroll away.
+      await expect.poll(async () => (await launcher.boundingBox())!.y).toBeLessThan(120);
       if (style === 'mission-control' && mode === 'dark') {
         await page.screenshot({ path: info.outputPath(`${style}-${mode}-${width}-scrolled.png`) });
       }
@@ -91,6 +103,7 @@ test('jump links reveal history, retain its range and remember explicit disclosu
     .click();
   await history.locator('summary').click();
   await expect(history).not.toHaveAttribute('open');
+  await expect.poll(() => recordedChoice(page, 'history')).toBe('false');
   // Clear the fragment: following it on reload intentionally opens its target.
   await page.evaluate(() => window.history.replaceState(null, '', '/'));
   await page.reload();
@@ -99,6 +112,7 @@ test('jump links reveal history, retain its range and remember explicit disclosu
   await expect(
     history.getByRole('button', { name: 'The last 7 days, by the hour' }),
   ).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => recordedChoice(page, 'history')).toBe('true');
   await page.reload();
   await expect(history).toHaveAttribute('open');
 });
@@ -173,9 +187,14 @@ test('a failed first fetch offers a retry instead of presenting current figures'
     }),
   );
   await goto(page, '/', 'Overview');
-  await expect(
-    page.getByRole('alert').getByText('The fleet could not be loaded', { exact: true }),
-  ).toBeVisible();
+  const alert = page.getByRole('alert');
+  await expect(alert.getByText('The fleet could not be loaded', { exact: true })).toBeVisible();
+  // The server's sentence says the same thing as the title, so it is dropped
+  // rather than printed twice; what replaces it says what to do.
+  await expect(alert.getByText('The fleet could not be read.', { exact: true })).toHaveCount(0);
+  await expect(alert.locator('.body')).toHaveText(
+    'The controller did not answer with the fleet. Check that it is running and reachable, then try again.',
+  );
   await expect(page.getByRole('button', { name: 'Try again', exact: true })).toBeVisible();
   await expect(page.getByRole('link', { name: /^Queued jobs/ })).toHaveCount(0);
 });
@@ -214,7 +233,7 @@ test('page navigation follows the section reached by a jump or scrolling', async
 });
 
 test('a silenced preview keeps category settings reachable', async ({ page }) => {
-  await goto(page, '/settings/events', 'Events');
+  await goto(page, '/settings/events', 'Event feed');
   const categories = page.getByRole('switch');
   expect(await categories.count()).toBeGreaterThan(0);
   for (const category of await categories.all()) {
@@ -224,7 +243,7 @@ test('a silenced preview keeps category settings reachable', async ({ page }) =>
   const preview = page.getByRole('region', { name: 'Recent events', exact: true });
   await expect(preview).toContainText('Nothing in the kinds you are watching');
   await preview.getByRole('link', { name: 'Choose', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Events', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Event feed', exact: true })).toBeVisible();
 });
 
 // The default must not override an explicit side chosen in this browser.
@@ -233,8 +252,15 @@ test('Eli retains an explicitly saved side', async ({ page }) => {
     localStorage.setItem('zoomies.eli.layout', JSON.stringify({ side: 'left' })),
   );
   await goto(page, '/', 'Overview');
-  const launcher = page.getByRole('button', { name: 'Ask Eli', exact: true });
-  await expect.poll(async () => (await launcher.boundingBox())!.x).toBeLessThan(32);
+  const openAtTheSavedSide = async () => {
+    await page.getByRole('button', { name: 'Ask Eli', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: 'Eli assistant' })).toHaveAttribute(
+      'data-side',
+      'left',
+    );
+    await page.keyboard.press('Escape');
+  };
+  await openAtTheSavedSide();
   await page.reload();
-  await expect.poll(async () => (await launcher.boundingBox())!.x).toBeLessThan(32);
+  await openAtTheSavedSide();
 });

@@ -398,6 +398,14 @@ export const getPoolDefaults = (signal?: AbortSignal) =>
   api.get<Result<'getPoolDefaults'>>('/pools/defaults', { signal });
 
 /**
+ * Whether the runner size could be smaller, to give the hosts more slots, read
+ * from what the fleet measured of itself. Leave the pool out for one that does
+ * not exist yet.
+ */
+export const getPoolPerformance = (query: Query<'getPoolPerformance'>, signal?: AbortSignal) =>
+  api.get<Result<'getPoolPerformance'>>('/pools/performance', { query, signal });
+
+/**
  * The operating systems a pool may ask for. Served rather than hard-coded so
  * the wizard cannot offer one no runner image is published for.
  */
@@ -574,6 +582,8 @@ export const updateHost = (id: string, body: Body<'updateHost'>, query?: Query<'
 
 export const cordonHost = (id: string, body: Body<'cordonHost'>) =>
   api.post<Result<'cordonHost'>>(`/hosts/${enc(id)}/cordon`, { body });
+export const requestHostImageHousekeeping = (id: string) =>
+  api.post<Result<'requestHostImageHousekeeping'>>(`/hosts/${enc(id)}/image-housekeeping`);
 /** Ask the host's agent to run its read-only OS checks once. Answers 202 with the host, not the report. */
 export const checkHostHealth = (id: string) =>
   api.post<Result<'checkHostHealth'>>(`/hosts/${enc(id)}/health-check`);
@@ -747,6 +757,9 @@ export const revokeMCPClient = (id: string) =>
  * Reads, and the one write a person makes without a form: asking for a
  * repository to be read again. Waivers come with the dialog that makes them.
  * ------------------------------------------------------------------------ */
+
+export const getControllerMachine = (signal?: AbortSignal) =>
+  api.get<Result<'getControllerMachine'>>('/controller/machine', { signal });
 
 export const getKennelOverview = (signal?: AbortSignal) =>
   api.get<Result<'getKennelOverview'>>('/kennel', { signal });
@@ -1446,6 +1459,47 @@ export const listEliRepairRepositories = (
     query,
     signal,
   });
+
+/*
+  Durable watching: one pull request, or a repository's open ones. The three
+  behaviours a person chooses are pairs of these capabilities, so the API takes
+  the capabilities and the page names the behaviour.
+*/
+
+/** The per-PR watches, newest first. A filter of `repo` is an exact name. */
+export const listEliWatches = (query?: Query<'listEliWatches'>, signal?: AbortSignal) =>
+  api.get<Result<'listEliWatches'>>('/assistant/repairs/watches', { query, signal });
+export const admitEliWatch = (body: Body<'admitEliWatch'>) =>
+  api.post<Result<'admitEliWatch'>>('/assistant/repairs/watches', { body });
+export const pauseEliWatch = (id: string, body?: OptionalBody<'pauseEliWatch'>) =>
+  api.post<Result<'pauseEliWatch'>>(`/assistant/repairs/watches/${enc(id)}/pause`, { body });
+export const resumeEliWatch = (id: string) =>
+  api.post<Result<'resumeEliWatch'>>(`/assistant/repairs/watches/${enc(id)}/resume`, {});
+export const stopEliWatch = (id: string, body?: OptionalBody<'stopEliWatch'>) =>
+  api.post<Result<'stopEliWatch'>>(`/assistant/repairs/watches/${enc(id)}/stop`, { body });
+
+/** The repository-wide decisions: what a repository admits, and whether it is paused. */
+export const listEliWatchRepositories = (
+  query?: Query<'listEliWatchRepositories'>,
+  signal?: AbortSignal,
+) =>
+  api.get<Result<'listEliWatchRepositories'>>('/assistant/repairs/watches/repositories', {
+    query,
+    signal,
+  });
+export const admitEliWatchRepository = (body: Body<'admitEliWatchRepository'>) =>
+  api.post<Result<'admitEliWatchRepository'>>('/assistant/repairs/watches/repositories', { body });
+export const pauseEliWatchRepository = (id: string) =>
+  api.post<Result<'pauseEliWatchRepository'>>(
+    `/assistant/repairs/watches/repositories/${enc(id)}/pause`,
+    {},
+  );
+export const resumeEliWatchRepository = (id: string) =>
+  api.post<Result<'resumeEliWatchRepository'>>(
+    `/assistant/repairs/watches/repositories/${enc(id)}/resume`,
+    {},
+  );
+
 export const getEliReadiness = (query: Query<'getEliReadiness'>, signal?: AbortSignal) =>
   api.get<Result<'getEliReadiness'>>('/assistant/repairs/readiness', { query, signal });
 export const getEliRepair = (id: string, signal?: AbortSignal) =>

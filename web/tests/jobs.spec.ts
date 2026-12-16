@@ -280,7 +280,6 @@ test('the unmatched filter finds the job no pool claims and explains it', async 
   await expect(row).toContainText('Unmatched');
   // The seeded job asks for labels no pool answers, so nothing claims it.
   await expect(row).toContainText('Unclaimed');
-  await expect(row).toContainText('cuda12');
 
   // And the explanation, which is the part an operator cannot infer.
   const note = page.getByRole('note');
@@ -291,6 +290,11 @@ test('the unmatched filter finds the job no pool claims and explains it', async 
   await expect(note).toContainText('typo in');
   await expect(note).toContainText('another runner provider');
   await expect(note.getByRole('link', { name: 'Check the pools and their labels' })).toBeVisible();
+
+  // The labels that went unanswered are in the drawer, one click away, rather
+  // than a column every job on the list pays for.
+  await row.click();
+  await expect(page.getByRole('dialog')).toContainText('cuda12');
 });
 
 /*
@@ -309,7 +313,7 @@ test('the page opens on what is running, and the status row moves between views'
   page,
 }) => {
   await goto(page, '/jobs', 'Jobs');
-  const running = statusFilter(page).getByRole('button', { name: 'Running', exact: true });
+  const running = statusFilter(page).getByRole('button', { name: /^Running/ });
   await expect(running).toHaveAttribute('aria-pressed', 'true');
   await expect(rowCount(page)).toContainText(`of ${FIXTURE.runningJobs} jobs`);
   await statesSettle(page, /^Running$/);
@@ -320,7 +324,9 @@ test('the page opens on what is running, and the status row moves between views'
   await expect(page.getByRole('group', { name: 'Filters in effect' })).toHaveCount(0);
 
   // Another view is one press, and it is a link somebody else can open.
-  await statusFilter(page).getByRole('button', { name: 'Queued', exact: true }).click();
+  await statusFilter(page)
+    .getByRole('button', { name: /^Queued/ })
+    .click();
   await expect(page).toHaveURL(/[?&]state=queued/);
   await expect(running).toHaveAttribute('aria-pressed', 'false');
   await statesSettle(page, /Queued/);
@@ -359,9 +365,10 @@ test('narrowing something else keeps the status the page is showing', async ({ p
   await page.keyboard.press('Escape');
 
   await expect(page).toHaveURL(/[?&]state=in_progress/);
-  await expect(
-    statusFilter(page).getByRole('button', { name: 'Running', exact: true }),
-  ).toHaveAttribute('aria-pressed', 'true');
+  await expect(statusFilter(page).getByRole('button', { name: /^Running/ })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
 });
 
 /*
@@ -469,7 +476,10 @@ test('other runners are hidden by default and one switch brings them back', asyn
   await openFilters(page);
   await expect(dataRows(jobs(page)).first()).toBeVisible();
   await everyStatus(page);
-  await expect(jobs(page).getByText('blacksmith-4vcpu-ubuntu-2404')).toHaveCount(0);
+  // The default row count is the fleet's own work; the vendor's job is not in
+  // it. Labels and runner are columns a click away, so the count is what says
+  // the row is absent.
+  await expect(rowCount(page)).toContainText(`of ${FIXTURE.managedJobs} jobs`);
 
   await page.getByRole('switch', { name: 'Include other runners' }).click();
 
@@ -482,15 +492,15 @@ test('other runners are hidden by default and one switch brings them back', asyn
   // Including the one still queued, which is what the switch being off used to
   // fail to hide: GitHub reports a vendor's job the moment it is queued, and
   // "nothing here has run it" is true of it for a few seconds.
-  const vendorQueued = dataRows(jobs(page)).filter({ hasText: 'blacksmith-4vcpu-ubuntu-2404' });
-  await expect(vendorQueued.filter({ hasText: 'Queued' })).toHaveCount(1);
-  await expect(vendorQueued.filter({ hasText: 'Queued' })).toContainText('Hosted elsewhere');
+  const vendorQueued = dataRows(jobs(page))
+    .filter({ hasText: 'Hosted elsewhere' })
+    .filter({ hasText: 'Queued' });
+  await expect(vendorQueued).toHaveCount(1);
 
   // A queued job nothing claims is listed whichever runners are shown: nothing
   // ran it, so it is this fleet's problem to see. The row is how it is seen --
   // the explanation above the grid waits for the filter.
   await goto(page, '/jobs?state=queued', 'Jobs');
-  await expect(jobs(page).getByText('cuda12')).toBeVisible();
   await expect(jobs(page)).toContainText('Unmatched');
 });
 
@@ -535,6 +545,26 @@ test('opening a failed job names the step and tells the story', async ({ page })
   await expect(entries.first()).toContainText('via webhook');
   await expect(entries.last()).toContainText(/failed at step \d+/);
   await expect(timeline).toContainText('started on runner');
+});
+
+test('a rerun asks before it runs the job again', async ({ page }) => {
+  await goto(page, '/jobs?failed=true', 'Jobs');
+  const rows = dataRows(jobs(page));
+  await expect(rows.first()).toBeVisible();
+  const row = rows.filter({ hasText: 'Failure' }).filter({ hasNotText: 'Runner lost' }).first();
+  await row.click();
+
+  const drawer = page.getByRole('dialog');
+  await drawer.getByRole('button', { name: 'Run it again' }).click();
+  // The seeded job has a GitHub job ID, so this is GitHub's job-level re-run:
+  // the job and whatever needs it, not every failure in the run.
+  const confirm = page.getByRole('dialog', { name: 'Run this job again' });
+  await expect(confirm).toBeVisible();
+  await expect(confirm).toContainText('together with any job that needs it');
+  await confirm.getByRole('button', { name: 'Cancel' }).click();
+  await expect(confirm).toBeHidden();
+  // Nothing was asked of GitHub; the drawer is still where the operator was.
+  await expect(drawer).toBeVisible();
 });
 
 test("a job whose runner died under it is called the fleet's failure", async ({ page }) => {
@@ -584,7 +614,9 @@ test("the fleet's own failures are one click from everything that failed", async
   await expect(dataRows(jobs(page)).first()).toBeVisible();
   const everything = await dataRows(jobs(page)).count();
 
-  await page.getByRole('button', { name: 'Our failures' }).click();
+  await statusFilter(page)
+    .getByRole('button', { name: /^Our failures/ })
+    .click();
   await expect(page).toHaveURL(/faulted=true/);
   // Polled rather than counted once: the rows already on the page are the
   // previous view's until the refetch lands, and a count taken before it does
@@ -596,10 +628,14 @@ test("the fleet's own failures are one click from everything that failed", async
   for (const row of await ours.all()) {
     await expect(row).toContainText('Runner lost');
   }
+  // And the view says how each one failed. Its rows are all failures, so it
+  // gets the column the Failed view does; without it this list said that the
+  // fleet had broken jobs and not where.
+  await expect(await cellUnder(jobs(page), ours.first(), 'Failed at')).not.toBeEmpty();
 
   // A copied link reproduces it, which is how this gets sent to somebody.
   await page.reload();
-  await expect(page.getByRole('button', { name: 'Our failures' })).toHaveAttribute(
+  await expect(statusFilter(page).getByRole('button', { name: /^Our failures/ })).toHaveAttribute(
     'aria-pressed',
     'true',
   );
@@ -799,7 +835,7 @@ test('a failure can be marked as known and put back, from the row or the drawer'
 }) => {
   await goto(page, '/jobs?attention=true', 'Jobs');
   await expect(
-    statusFilter(page).getByRole('button', { name: 'Needs attention', exact: true }),
+    statusFilter(page).getByRole('button', { name: /^Needs attention/ }),
   ).toHaveAttribute('aria-pressed', 'true');
 
   const rows = dataRows(jobs(page));
@@ -831,4 +867,86 @@ test('a failure can be marked as known and put back, from the row or the drawer'
   await expect(drawer.getByText('Known', { exact: true })).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(rows).toHaveCount(before);
+});
+
+/*
+ * The list card. The Jobs page is band, the shared job filters, the card and
+ * one fold under it: the card has the workflows' tile, a count over its
+ * title, the level switch opposite, the status views as chips pressed one at
+ * a time, and the grid bare inside. The chips read and write the same keys
+ * the row of buttons did.
+ */
+test('the card counts the jobs the view leaves, and the view chips press one at a time', async ({
+  page,
+}) => {
+  await goto(page, '/jobs', 'Jobs');
+  const card = page.locator('section.list-card');
+  await expect(card.getByRole('heading', { name: 'All jobs' })).toBeVisible();
+  await expect(card.locator('.eyebrow')).toHaveText(`${FIXTURE.runningJobs} jobs`);
+  await expect(card.locator('.grid.bare')).toHaveCount(1);
+  const chips = statusFilter(page);
+  const running = chips.getByRole('button', { name: /^Running/ });
+  await expect(running).toHaveAttribute('aria-pressed', 'true');
+  // Running and Queued carry the band's figures; the rest have no count the
+  // fleet keeps.
+  await expect(running.locator('.count')).toHaveText(String(FIXTURE.runningJobs));
+  await expect(chips.getByRole('button', { name: /^Failed/ }).locator('.count')).toHaveCount(0);
+
+  // A second view replaces the first rather than joining it.
+  await chips.getByRole('button', { name: /^Finished/ }).click();
+  await expect(page).toHaveURL(/[?&]state=completed/);
+  await expect(page).not.toHaveURL(/state=in_progress/);
+  await expect(running).toHaveAttribute('aria-pressed', 'false');
+
+  // The pressed chip again is All, written out in full as the All view is.
+  await chips.getByRole('button', { name: /^Finished/ }).click();
+  await expect(page).toHaveURL(/state=queued.*state=completed|state=completed.*state=queued/);
+  await expect(chips.getByRole('button', { name: /^All/ })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('a filter no view says leaves every chip unpressed, and a chip explains itself on hover', async ({
+  page,
+}) => {
+  test.skip(Boolean(test.info().project.use.isMobile), 'a hover has no finger');
+  // Two states at once is nothing a button ever said.
+  await goto(page, '/jobs?state=queued&state=in_progress', 'Jobs');
+  for (const button of await statusFilter(page).getByRole('button').all())
+    await expect(button).toHaveAttribute('aria-pressed', 'false');
+  await statusFilter(page)
+    .getByRole('button', { name: /^Our failures/ })
+    .hover();
+  await expect(page.locator('.bubble:popover-open')).toContainText('Failures this fleet caused');
+});
+
+test("anything that narrows the rows takes the counts off the chips, since the figures are the fleet's", async ({
+  page,
+}) => {
+  // Every key that leaves the rows narrower than the fleet, the completion
+  // window a pressed hour on the band writes included.
+  const narrowing = [
+    `repo=${encodeURIComponent(FIXTURE.repos[0])}`,
+    'hosted=false',
+    'all=true',
+    'unmatched=true',
+    'since=2026-01-01',
+    'completed_since=2026-01-01T00:00&completed_until=2026-01-01T01:00',
+    'state=queued&provisioning=deleted',
+  ];
+  for (const query of narrowing) {
+    await goto(page, `/jobs?${query}`, 'Jobs');
+    await expect(statusFilter(page).getByRole('button', { name: /^Running/ })).toBeVisible();
+    await expect(statusFilter(page).locator('.count'), query).toHaveCount(0);
+  }
+});
+
+test('the eyebrow is not left standing over an error', async ({ page }) => {
+  await goto(page, '/jobs', 'Jobs');
+  const eyebrow = page.locator('section.list-card .eyebrow');
+  await expect(eyebrow).toContainText(/\d+ jobs?/);
+  await page.route('**/api/v1/jobs?*', (route) => route.abort('connectionfailed'));
+  await statusFilter(page)
+    .getByRole('button', { name: /^Finished/ })
+    .click();
+  await expect(page.locator('section.list-card').getByRole('alert')).toBeVisible();
+  await expect(eyebrow).toHaveCount(0);
 });

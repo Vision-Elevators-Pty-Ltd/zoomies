@@ -30,7 +30,10 @@ import {
   SECTIONS,
   useClassic,
   withoutTheStream,
+  openFleetContext,
+  layoutChoice,
 } from './support/fixtures';
+import { plantProblem } from './support/command';
 import {
   automaticPolicy,
   automaticRow,
@@ -181,6 +184,11 @@ test('the navigation is a bar at the bottom, aligned and reaching every page', a
     // Choosing a section closes the menu: nobody wants to dismiss a menu they
     // have already used.
     await expect(navMenu(page)).toHaveCount(0);
+    // A page that is its own chrome has no bottom bar to open the menu from.
+    if ('immersive' in section) {
+      await expect(nav(page)).toHaveCount(0);
+      continue;
+    }
     // And the menu says where you are when it is opened again.
     await openNavMenu(page);
     await expect(menuEntry(page, section.path)).toHaveAttribute('aria-current', 'page');
@@ -543,7 +551,7 @@ test('the pool editor never scrolls sideways, in any section or state', async ({
   await expectNoSidewaysScroll(page, 'a cache per repository');
 
   // One long word, in the field that takes one, and in the written-out pool.
-  await page.locator('summary', { hasText: 'Your own image' }).click();
+  await page.getByLabel('Runner image').selectOption('custom');
   await page
     .getByRole('textbox', { name: 'Image', exact: true })
     .fill('registry.example.invalid/some/very/long/image/name/that/goes/on/and/on:and-on-latest');
@@ -677,6 +685,10 @@ test('an overlay covers the window, not a page that has outgrown it', async ({ p
  * laid out against it, with it.
  */
 test('every section fits a 360px phone, not just the one these tests emulate', async ({ page }) => {
+  // Every section and every settings page, one navigation after another: the
+  // sum is what runs out of thirty seconds on the fleet's slowest runners, not
+  // any one page.
+  test.slow();
   await page.setViewportSize({ width: 360, height: 780 });
 
   for (const section of SECTIONS) {
@@ -689,7 +701,7 @@ test('every section fits a 360px phone, not just the one these tests emulate', a
   for (const [path, heading] of [
     ['/settings/account', 'Account'],
     ['/settings/appearance', 'Appearance'],
-    ['/settings/events', 'Events'],
+    ['/settings/events', 'Event feed'],
     ['/settings/users', 'Users'],
     ['/settings/tokens', 'API tokens'],
     ['/settings/configuration', 'Configuration'],
@@ -716,7 +728,7 @@ test('a settings switch sits under the sentence it belongs to, not a screen belo
   await page.setViewportSize({ width: 360, height: 780 });
 
   for (const [path, heading] of [
-    ['/settings/events', 'Events'],
+    ['/settings/events', 'Event feed'],
     ['/settings/appearance', 'Appearance'],
   ] as const) {
     await goto(page, path, heading);
@@ -914,8 +926,8 @@ test('the capacity reading keeps its figures on the card whatever the hosts are 
 test('the runner lifecycle keeps its steps in columns when it wraps', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 });
   await goto(page, '/runners', 'Runners');
-  // The lifecycle sits behind a disclosure on the Runners page.
-  await page.getByText('How runners move through their states', { exact: true }).click();
+  // The lifecycle sits inside the Fleet context disclosure under the list.
+  await page.getByText('Fleet context', { exact: true }).click();
 
   const steps = page.getByRole('list', { name: 'Runner lifecycle, in order' });
   const cards = steps.getByRole('link');
@@ -987,19 +999,18 @@ async function gridOverflow(
  * that is free to change.
  */
 function layout(page: Page, choice: 'Cards' | 'Rows'): Locator {
-  return page.getByRole('group', { name: 'Column layout' }).getByRole('button', {
-    name: new RegExp(`^${choice}\\b`),
-  });
+  return layoutChoice(page, choice);
 }
 
 /*
  * A phone's Jobs page opened on three wrapped rows of status buttons, then the
  * search, then "Filters (0)", then two controls about how the grid is drawn. The
  * first record was 748px down an 812px screen. The chips are one row that
- * scrolls now, and the layout choice has moved into the column panel that
- * already answers how the grid is drawn.
+ * scrolls now, and the layout choice shares the grid's one toolbar line with
+ * Focus and Columns: in the column panel it cost no height at all, and was
+ * reported missing by an operator who never looked there.
  */
-test('a phone’s status row is one line, and the grid has one control for its shape', async ({
+test('a phone’s status row is one line, and the layout choice shares the toolbar’s', async ({
   page,
 }) => {
   await goto(page, '/jobs', 'Jobs');
@@ -1011,12 +1022,19 @@ test('a phone’s status row is one line, and the grid has one control for its s
     first!.height * 1.75,
   );
 
-  // One control, not two: the layout choice is inside the panel the Columns
-  // button already opens.
-  await expect(page.getByRole('button', { name: /^Cards\b/ })).toHaveCount(0);
+  // On the screen, and on the line Columns is on: a row of its own above
+  // the records is what this page was cut down from.
+  await expect(layout(page, 'Cards')).toBeVisible();
+  await expect(layout(page, 'Rows')).toBeVisible();
+  const choice = await layout(page, 'Cards').boundingBox();
+  const columns = await page.getByRole('button', { name: 'Columns', exact: true }).boundingBox();
+  expect(
+    Math.abs(choice!.y + choice!.height / 2 - (columns!.y + columns!.height / 2)),
+    'the layout choice is on a line of its own, not beside Columns',
+  ).toBeLessThan(choice!.height / 2);
+  // And in one place only.
   const panel = await openColumnPanel(page);
-  await expect(panel.getByRole('button', { name: /^Cards\b/ })).toBeVisible();
-  await expect(panel.getByRole('button', { name: /^Rows\b/ })).toBeVisible();
+  await expect(panel.getByRole('button', { name: /^Cards\b/ })).toHaveCount(0);
 });
 
 test('a grid can be read as cards instead of rows, and remembers which', async ({ page }) => {
@@ -1161,6 +1179,8 @@ test('the host capacity map is read by touch', async ({ page }) => {
  */
 test('fleet activity is read by touch', async ({ page }) => {
   await goto(page, '/runners', 'Runners');
+  // The activity disclosure sits inside Fleet context, under the list.
+  await openFleetContext(page);
   await page.getByText('Explore fleet activity over the last 24 hours', { exact: true }).tap();
   const trend = page.getByRole('region', { name: 'Fleet activity', exact: true });
   const chart = trend.getByRole('img').first();
@@ -1368,7 +1388,7 @@ test('every text control on the Eli repair pages is at least 16px', async ({ pag
   // The setup forms are the real controller's.
   await page.unrouteAll();
   await goto(page, '/repairs/setup', 'Repair settings');
-  await expect(page.getByRole('heading', { name: 'Your GitHub account' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Choose repositories' })).toBeVisible();
   audited += await page.locator('input, select, textarea').count();
   expect(await smallControls(), '/repairs/setup: every text control is 16px or more').toEqual([]);
   // An audit that found nothing to audit passes for the wrong reason.
@@ -1379,7 +1399,7 @@ test('the setup page stays inside the screen at 375 and 360px', async ({ page })
   for (const width of [375, 360]) {
     await page.setViewportSize({ width, height: 800 });
     await goto(page, '/repairs/setup', 'Repair settings');
-    await expect(page.getByRole('heading', { name: 'Your GitHub account' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Choose repositories' })).toBeVisible();
     await expectNoSidewaysScroll(page, `/repairs/setup at ${width}px`);
   }
 });
@@ -1414,10 +1434,8 @@ test('the automatic repair panel, card, note and dialog stay inside the screen w
         repo,
         provider_name: long,
         model: long,
-        used: 5,
         running: 1,
         problem: `The installation provider ${long} is disabled, so automatic repairs cannot start.`,
-        next_free_at: new Date(Date.now() + 40 * 60_000).toISOString(),
         last: { id: 'rep-auto', state: 'failed', pull_number: 17, updated_at: attempt.updated_at },
       }),
       automaticRow({ repo: 'acme/short' }),
@@ -1456,4 +1474,74 @@ test('the automatic repair panel, card, note and dialog stay inside the screen w
     ).toBeVisible();
     await expectNoSidewaysScroll(page, `the repair page at ${width}px with a long repository name`);
   }
+});
+
+/*
+ * The command centre on a phone is the same bands in one column, in the order
+ * a glance wants them: the verdict, then what waits and what is wrong, then
+ * the hosts, then what finished, with the ticker last. And a page made to be
+ * looked at is still pressed with a finger, so every link and button on it is
+ * a fingertip tall.
+ */
+test('the command centre stacks in the order a glance wants, and every target takes a finger', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  // A problem is planted, so Needs attention is there to be put in its place;
+  // the fixture's fleet has nothing wrong with it most of the time.
+  await plantProblem(page);
+  await goto(page, '/command', 'Command centre');
+  await expect(page.getByTestId('command-lane').first()).toBeVisible();
+  await expect(page.getByRole('region', { name: /^Needs attention/ })).toBeVisible();
+  await expect(page.getByRole('region', { name: /^Waiting/ })).toHaveAttribute(
+    'aria-busy',
+    'false',
+  );
+
+  const order = await page.evaluate(() => {
+    const top = (el: Element | null | undefined) =>
+      el ? el.getBoundingClientRect().top + scrollY : null;
+    const bands = [
+      ['hero', document.getElementById('command-verdict')?.closest('section')],
+      ['waiting', document.getElementById('command-waiting')?.closest('section')],
+      ['attention', document.getElementById('command-attention')?.closest('section')],
+      ['lanes', document.querySelector('[data-testid="command-deck"]')],
+      ['finished', document.getElementById('command-finished')?.closest('section')],
+      ['ticker', document.getElementById('command-ticker')?.closest('section')],
+    ] as const;
+    return bands
+      .map(([name, el]) => ({ name, top: top(el) }))
+      .filter((band): band is { name: (typeof bands)[number][0]; top: number } => band.top !== null)
+      .sort((a, b) => a.top - b.top)
+      .map((band) => band.name);
+  });
+  // Needs attention comes after what waits and before the hosts.
+  expect(order).toEqual(['hero', 'waiting', 'attention', 'lanes', 'finished', 'ticker']);
+  // The document order is the same, so Tab and a screen reader meet them so.
+  const domOrder = await page
+    .locator(
+      '#command-verdict, #command-waiting, #command-attention, #command-hosts, #command-finished, #command-ticker',
+    )
+    .evaluateAll((nodes) => nodes.map((n) => n.id));
+  expect(domOrder).toEqual([
+    'command-verdict',
+    'command-waiting',
+    'command-attention',
+    'command-hosts',
+    'command-finished',
+    'command-ticker',
+  ]);
+
+  await expectNoSidewaysScroll(page, 'the command centre at 375px');
+
+  const short = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('.command a[href], .command button'))
+      .filter((el) => !el.closest('[inert]'))
+      .map((el) => ({
+        what: (el.textContent ?? '').trim().slice(0, 40) || el.getAttribute('aria-label'),
+        height: el.getBoundingClientRect().height,
+      }))
+      .filter(({ height }) => height > 0 && height < 44),
+  );
+  expect(short, 'links and buttons under 44px tall on a phone').toEqual([]);
 });

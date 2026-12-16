@@ -260,6 +260,10 @@ func (c *APIClient) doRaw(ctx context.Context, method, path string, q url.Values
 		rdr = strings.NewReader(string(b))
 	}
 
+	// What the caller passed, kept because ctx is replaced just below by a context
+	// that this attempt cancels when it returns. A retry has to be made under the
+	// caller's, or its answer comes back bound to one that is already cancelled.
+	callerCtx := ctx
 	var cancel context.CancelFunc
 	if !stream {
 		if _, ok := ctx.Deadline(); !ok {
@@ -303,8 +307,11 @@ func (c *APIClient) doRaw(ctx context.Context, method, path string, q url.Values
 			// The daemon refused our API version and named the one it wants.
 			// Asked again at that version, so the call that found out is not
 			// the one that fails. A second refusal names the same version,
-			// which raiseVersion declines, so this cannot loop.
-			return c.doRaw(ctx, method, path, q, body, headers, stream)
+			// which raiseVersion declines, so this cannot loop. Under the
+			// caller's context and not this attempt's: this attempt's is
+			// cancelled as it returns, and the retried response's body is read
+			// after that.
+			return c.doRaw(callerCtx, method, path, q, body, headers, stream)
 		}
 		return nil, &APIError{Status: resp.StatusCode, Method: method, Path: path, Message: msg}
 	}
@@ -602,9 +609,13 @@ type ContainerInspect struct {
 
 // ContainerSummary is one entry of GET /containers/json.
 type ContainerSummary struct {
+	Mounts []struct {
+		Source string `json:"Source"`
+	} `json:"Mounts,omitempty"`
 	ID      string            `json:"Id"`
 	Names   []string          `json:"Names"`
 	Image   string            `json:"Image"`
+	ImageID string            `json:"ImageID"`
 	State   string            `json:"State"`
 	Status  string            `json:"Status"`
 	Labels  map[string]string `json:"Labels"`
@@ -1223,6 +1234,43 @@ func (c *APIClient) NetworkEnsure(ctx context.Context, name string) error {
 	return err
 }
 
+// NetworkGateway is the address the host itself has on a network: the one a
+// container on it reaches the host by. The daemon's built-in bridge is asked
+// for when no name is given, and host networking has no gateway to find: a
+// container on the host's network reaches the host on loopback.
+func (c *APIClient) NetworkGateway(ctx context.Context, name string) (string, error) {
+	switch name {
+	case "", "default", "bridge":
+		name = "bridge"
+	case "host":
+		return "127.0.0.1", nil
+	case "none":
+		return "", errors.New("docker api: a runner with no network cannot reach the host")
+	}
+	var out struct {
+		IPAM struct {
+			Config []struct {
+				Subnet  string `json:"Subnet"`
+				Gateway string `json:"Gateway"`
+			} `json:"Config"`
+		} `json:"IPAM"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/networks/"+name, nil, nil, &out); err != nil {
+		return "", err
+	}
+	for _, cfg := range out.IPAM.Config {
+		if ip := net.ParseIP(cfg.Gateway); ip != nil && ip.To4() != nil {
+			return cfg.Gateway, nil
+		}
+		// A daemon that does not say takes the first address of the subnet.
+		if _, subnet, err := net.ParseCIDR(cfg.Subnet); err == nil && subnet.IP.To4() != nil {
+			first := subnet.IP.To4()
+			return net.IPv4(first[0], first[1], first[2], first[3]+1).String(), nil
+		}
+	}
+	return "", fmt.Errorf("docker api: network %s has no IPv4 gateway to reach the host by", name)
+}
+
 // Volume is the part of a volume the agent reads: its name, when it was
 // created, and the labels that say whether it is the agent's at all.
 type Volume struct {
@@ -1279,6 +1327,42 @@ func (c *APIClient) VolumeList(ctx context.Context, filters map[string][]string)
 // labelled; agent_owns_test.go fails if another appears.
 func (c *APIClient) VolumeRemove(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/volumes/"+name, nil, nil, nil)
+}
+
+// ImageSummary is the part of an image listing the agent reads: the image's
+// ID, the tags that still name it, and the repository digests that say where
+// it was pulled from. A locally built image has no repository digest.
+type ImageSummary struct {
+	ID          string   `json:"Id"`
+	Created     int64    `json:"Created"`
+	RepoTags    []string `json:"RepoTags"`
+	RepoDigests []string `json:"RepoDigests"`
+}
+
+// ImageList lists images matching filters such as {"dangling": {"true"}}.
+func (c *APIClient) ImageList(ctx context.Context, filters map[string][]string) ([]ImageSummary, error) {
+	q := url.Values{}
+	if len(filters) > 0 {
+		b, err := json.Marshal(filters)
+		if err != nil {
+			return nil, fmt.Errorf("docker api: encoding image filters: %w", err)
+		}
+		q.Set("filters", string(b))
+	}
+	var out []ImageSummary
+	if err := c.do(ctx, http.MethodGet, "/images/json", q, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ImageRemove deletes one image by ID, without force and without pruning its
+// untagged parents. The daemon refuses, with a 409, an image that any container
+// still uses, running or stopped, and that refusal is the guard this relies on.
+// The agent uses it for superseded images. Release housekeeping uses it to
+// apply the configured or requested release retention policy.
+func (c *APIClient) ImageRemove(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/images/"+id, url.Values{"noprune": {"true"}}, nil, nil)
 }
 
 // ---------------------------------------------------------------------------

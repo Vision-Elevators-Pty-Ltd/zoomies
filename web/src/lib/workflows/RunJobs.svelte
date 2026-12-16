@@ -13,7 +13,7 @@
 -->
 <script lang="ts">
   import Tooltip from '$lib/components/Tooltip.svelte';
-  import { readableJobText } from '$lib/jobs/name';
+  import { readableJobName, readableJobText } from '$lib/jobs/name';
   import { CircleX, RotateCcw } from '@lucide/svelte';
   import {
     cancelJobWorkflow,
@@ -23,6 +23,7 @@
   } from '$lib/api/client';
   import type { Job, WorkflowRun } from '$lib/api/types';
   import { events } from '$lib/api/sse';
+  import { FrameLayer } from '$lib/frame-layer';
   import { faultLabel, fleetFailed } from '$lib/faults';
   import { NO_VALUE, formatDuration } from '$lib/format';
   import { session } from '$lib/state/session.svelte';
@@ -98,19 +99,26 @@
     }
   }
 
+  /** Frames that arrive while the jobs are being read, so a late answer does not undo them. */
+  const layer = new FrameLayer<Job>();
+
   $effect(() => {
     void attempt;
     const controller = new AbortController();
     loading = true;
     error = null;
+    const mark = layer.begin();
+    let settled = false;
     fetchAll(controller.signal)
       .then((all) => {
-        jobs = all;
+        settled = true;
+        jobs = layer.settle(mark, all, () => true);
       })
       .catch((err: unknown) => {
         if (!controller.signal.aborted) error = err;
       })
       .finally(() => {
+        if (!settled) layer.end(mark);
         if (!controller.signal.aborted) loading = false;
       });
     return () => controller.abort();
@@ -119,6 +127,7 @@
   $effect(() =>
     events.subscribe('job.updated', (job) => {
       if (job.repo !== repo || job.github_run_id !== runId) return;
+      layer.note(job);
       const index = jobs.findIndex((known) => known.id === job.id);
       jobs = index >= 0 ? jobs.map((known, i) => (i === index ? job : known)) : [...jobs, job];
     }),
@@ -316,7 +325,7 @@
             </td>
             <td data-label="Job">
               <button type="button" class="job-name" onclick={() => onopen(job)}>
-                {readableJobText(job.job_name) || 'Unnamed job'}
+                {readableJobName(job.job_name)}
               </button>
               {#if reran && job.run_attempt}
                 <span class="attempt">attempt {job.run_attempt}</span>
@@ -437,11 +446,9 @@
   th {
     padding: 0 var(--z-space-3) var(--z-space-2);
     color: var(--z-text-muted);
-    font-size: var(--z-text-2xs);
+    font-size: var(--z-text-xs);
     font-weight: var(--z-weight-medium);
     text-align: left;
-    text-transform: uppercase;
-    letter-spacing: var(--z-tracking-wide);
     white-space: nowrap;
   }
   td {
@@ -541,10 +548,8 @@
       content: attr(data-label);
       flex: none;
       color: var(--z-text-muted);
-      font-size: var(--z-text-2xs);
+      font-size: var(--z-text-xs);
       font-weight: var(--z-weight-medium);
-      text-transform: uppercase;
-      letter-spacing: var(--z-tracking-wide);
       text-align: left;
     }
     /*

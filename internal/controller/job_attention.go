@@ -15,7 +15,9 @@ func (c *Controller) jobAttentionLoop(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		if c.mayAct() && !c.transferDraining.Load() {
+			done := c.stepTimer(loopJobAttention, stepRefresh)
 			c.refreshJobAttention(ctx)
+			done()
 		}
 		select {
 		case <-ctx.Done():
@@ -25,27 +27,8 @@ func (c *Controller) jobAttentionLoop(ctx context.Context) {
 	}
 }
 
-// The budgets of one job-attention sweep. Variables so a test can make a slow
-// GitHub batch run out of its budget without waiting twenty seconds.
-var (
-	// jobAttentionPruneTimeout bounds the prune, a single indexed DELETE.
-	jobAttentionPruneTimeout = 5 * time.Second
-	// jobAttentionCheckTimeout bounds the GitHub checks of one batch.
-	jobAttentionCheckTimeout = 20 * time.Second
-)
-
 func (c *Controller) refreshJobAttention(parent context.Context) {
-	// The prune goes first, on a budget of its own: after the GitHub checks
-	// it ran on whatever of their budget they left, which a slow batch
-	// spent, and it then failed every pass (finding 65).
-	pctx, pcancel := context.WithTimeout(parent, jobAttentionPruneTimeout)
-	if n, err := c.st.PruneJobAttentionRuns(pctx); err != nil {
-		c.log.Warn("could not prune the records of runs checked on GitHub", "error", err)
-	} else if n > 0 {
-		c.log.Debug("pruned the records of runs checked on GitHub", "records", n)
-	}
-	pcancel()
-	ctx, cancel := context.WithTimeout(parent, jobAttentionCheckTimeout)
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	runs, err := c.st.JobAttentionRunsToCheck(ctx, 5)
 	if err != nil {
@@ -69,6 +52,9 @@ func (c *Controller) refreshJobAttention(parent context.Context) {
 			c.log.Warn("could not record what GitHub said about a failed run", "repo", run.Repo, "run", run.RunID, "error", err)
 			return
 		}
+	}
+	if err := c.st.PruneJobAttentionRuns(ctx); err != nil {
+		c.log.Warn("could not prune the records of runs checked on GitHub", "error", err)
 	}
 }
 
@@ -119,6 +105,25 @@ func (c *Controller) jobAttentionOnGitHub(ctx context.Context, repo string, run 
 		return "", false, false
 	}
 	pr, err := client.RepairPullForRun(ctx, repo, run)
+	if errors.Is(err, github.ErrRepairUnsupported) && state != nil {
+		// A run GitHub starts itself on a pull request, as code scanning's
+		// default setup does, links no pull request and is not a pull_request
+		// event, so the lookup above has nothing to go on and its failure sat
+		// in the list for the week after the PR merged. Its ref names the pull
+		// request exactly, which is why this is safe where resolving a push
+		// run by its commit is not.
+		if number, ok := github.PullOfRef(state.HeadBranch); ok {
+			pr, err = client.RepairPull(ctx, repo, number)
+			// A draft or a fork cannot be repaired, but GitHub still said
+			// where its head is, and that is all that is asked here.
+			if errors.Is(err, github.ErrRepairUnsupported) && pr.HeadSHA != "" {
+				err = nil
+			}
+			if err == nil && state.HeadSHA != "" && pr.HeadSHA != state.HeadSHA {
+				return "superseded", true, false
+			}
+		}
+	}
 	var changed *github.RepairTargetChanged
 	if errors.As(err, &changed) {
 		return changed.Code, true, false

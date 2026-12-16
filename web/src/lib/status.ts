@@ -708,7 +708,10 @@ export function throttleCpuPercent(throttle: HostThrottle | undefined | null): n
   return Math.max(50, 100 - 25 * level);
 }
 
-export function hostStatus(host: Pick<Host, 'healthy' | 'cordoned' | 'throttle'>): StatusMeta {
+export function hostStatus(
+  host: Pick<Host, 'healthy' | 'cordoned' | 'throttle'>,
+  diskBlocked = false,
+): StatusMeta {
   if (host.healthy === false) {
     return meta(
       'unreachable',
@@ -727,6 +730,16 @@ export function hostStatus(host: Pick<Host, 'healthy' | 'cordoned' | 'throttle'>
       'slash',
       CircleSlash,
       'Existing runners keep going; no new ones are placed here.',
+    );
+  }
+  if (diskBlocked) {
+    return meta(
+      'disk-blocked',
+      'Disk blocked',
+      'danger',
+      'triangle',
+      TriangleAlert,
+      'Spare slots cannot take runners of one or more pools because of disk. Open the host for its disk requirements and next steps. Running jobs continue.',
     );
   }
   if (throttled(host.throttle)) {
@@ -960,7 +973,7 @@ const REPAIR: Record<string, StatusMeta> = {
     'neutral',
     'square',
     CircleMinus,
-    'The pull request has a newer commit.',
+    'The pull request moved on or no longer needs this repair.',
   ),
   unverified: meta(
     'unverified',
@@ -1030,12 +1043,11 @@ export function repairSetupStatus(state: 'ready' | 'needed' | 'off' | 'loading')
 
 /**
  * The health of a repository that repairs itself, in the rows of the hub's
- * Automatic repairs panel. Ready is the healthy green, a spent allowance is the
- * amber of something that will start again by itself, and a provider that cannot
+ * Automatic repairs panel. Ready is the healthy green, and a provider that cannot
  * pay is the red of something a person has to fix, because nothing will change
  * until they do.
  */
-export function automaticStatus(state: 'ready' | 'waiting' | 'problem'): StatusMeta {
+export function automaticStatus(state: 'ready' | 'problem'): StatusMeta {
   switch (state) {
     case 'ready':
       return meta(
@@ -1046,15 +1058,6 @@ export function automaticStatus(state: 'ready' | 'waiting' | 'problem'): StatusM
         CircleCheck,
         'Automatic repairs can start here when a check fails.',
       );
-    case 'waiting':
-      return meta(
-        'waiting',
-        'Allowance used',
-        'pending',
-        'dashed',
-        Hourglass,
-        'Every attempt in the last 24 hours is used. Automatic repairs here start again when a place frees.',
-      );
     default:
       return meta(
         'problem',
@@ -1063,6 +1066,54 @@ export function automaticStatus(state: 'ready' | 'waiting' | 'problem'): StatusM
         'triangle',
         TriangleAlert,
         'Automatic repairs cannot start here until this is fixed.',
+      );
+  }
+}
+
+/**
+ * The state of a watched pull request, in the hub's Watching rows. Watching is
+ * the healthy green and a person being needed is red, because nothing moves
+ * until they look; paused and stopped are neutral, since neither is a fault and
+ * an operator chose them. The shapes follow the map, so the four read apart
+ * without the colour.
+ */
+export function watchStatus(state: 'watching' | 'attention' | 'paused' | 'stopped'): StatusMeta {
+  switch (state) {
+    case 'watching':
+      return meta(
+        'watching',
+        'Watching',
+        'idle',
+        'filled',
+        CircleCheck,
+        'Eli is following this pull request and will act when something needs it.',
+      );
+    case 'attention':
+      return meta(
+        'attention',
+        'Needs a person',
+        'danger',
+        'triangle',
+        TriangleAlert,
+        'Eli cannot finish this on its own, so somebody has to look.',
+      );
+    case 'paused':
+      return meta(
+        'paused',
+        'Paused',
+        'neutral',
+        'dashed',
+        OctagonPause,
+        'Watching is paused and its settings are kept for a resume.',
+      );
+    default:
+      return meta(
+        'stopped',
+        'Stopped',
+        'neutral',
+        'square',
+        CircleMinus,
+        'Watching stopped and cannot be resumed; admitting the pull request starts it afresh.',
       );
   }
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/eyupio/zoomies/internal/config"
 	"github.com/eyupio/zoomies/internal/cryptox"
 	"github.com/eyupio/zoomies/internal/events"
+	"github.com/eyupio/zoomies/internal/gitmerge"
 	"github.com/eyupio/zoomies/internal/naming"
 	"github.com/eyupio/zoomies/internal/scheduler"
 	"github.com/eyupio/zoomies/internal/store"
@@ -33,6 +34,9 @@ import (
 // the others are quick. Log tasks are never re-queued -- see requeueAfter.
 const (
 	createLease = 20 * time.Minute
+	// mergeLease gives a host time to pull the worker image on a cold cache and
+	// still answer; a merge itself is seconds.
+	mergeLease  = 10 * time.Minute
 	stopLease   = 10 * time.Minute
 	removeLease = 5 * time.Minute
 	// A prewarm is a cold image pull like a create, and gets the same room. It
@@ -188,6 +192,11 @@ func taskKey(t agent.Task) string {
 	if t.Kind == agent.TaskUpdateAgent {
 		return string(t.Kind) + ":" + t.UpdateID
 	}
+	// One per merge attempt for the same reason: a repair that gave up leaves a
+	// task in flight, and the next conflict on the same host must not wait for it.
+	if t.Kind == agent.TaskMergeConflict {
+		return string(t.Kind) + ":" + t.MergeID
+	}
 	if t.StreamID != "" {
 		return string(t.Kind) + "|stream:" + t.StreamID
 	}
@@ -229,8 +238,14 @@ func requeueAfter(kind agent.TaskKind) time.Duration {
 		return toolFillLease
 	case agent.TaskCheckHost:
 		return hostCheckLease
+	case agent.TaskImageHousekeeping:
+		return imageHousekeepingLease
 	case agent.TaskUpdateAgent:
 		return updateLease
+	case agent.TaskMergeConflict:
+		// A merge is seconds of work once the image is there, and minutes when it
+		// is being pulled for the first time on a host.
+		return mergeLease
 	default:
 		// Log relays are tied to a browser that has since gone away, so
 		// redelivering one would open a stream nobody is reading.
@@ -243,7 +258,7 @@ func requeueAfter(kind agent.TaskKind) time.Duration {
 // before a third delivery, so it gets one; every other kind keeps the shared
 // bound.
 func maxAttempts(kind agent.TaskKind) int {
-	if kind == agent.TaskCheckHost {
+	if kind == agent.TaskCheckHost || kind == agent.TaskImageHousekeeping {
 		return 1
 	}
 	return maxTaskAttempts
@@ -289,6 +304,9 @@ func (q *taskQueue) take(n int, now time.Time) []agent.Task {
 	n = min(n, len(q.pending))
 	out := make([]agent.Task, 0, n)
 	for _, lt := range q.pending[:n] {
+		if lt.task.Kind == agent.TaskImageHousekeeping && now.Sub(lt.task.IssuedAt) >= imageHousekeepingPending {
+			continue
+		}
 		lt.attempts++
 		lt.task.IssuedAt = now
 		lt.task.Attempt = lt.attempts
@@ -446,7 +464,8 @@ func (q *taskQueue) sweep(now time.Time) (requeued int, dropped []agent.Task) {
 	// only ever sees one that has not been delivered.
 	kept := q.pending[:0]
 	for _, lt := range q.pending {
-		if lt.task.Kind == agent.TaskCheckHost && now.Sub(lt.task.IssuedAt) > hostCheckPendingTTL {
+		if (lt.task.Kind == agent.TaskCheckHost && now.Sub(lt.task.IssuedAt) > hostCheckPendingTTL) ||
+			(lt.task.Kind == agent.TaskImageHousekeeping && now.Sub(lt.task.IssuedAt) >= imageHousekeepingPending) {
 			dropped = append(dropped, lt.task)
 			continue
 		}
@@ -548,11 +567,36 @@ func (c *Controller) PrewarmPool(ctx context.Context, p *store.Pool) (int, error
 			continue
 		}
 		_ = c.st.SetPoolPrewarm(ctx, p.ID, h.ID, image, "pending", "", "")
-		if c.enqueue(h.ID, agent.Task{Kind: agent.TaskPrewarmImage, PoolID: p.ID, Backend: p.Backend, Image: image, PullPolicy: p.PullPolicy, Spec: &backend.Spec{DockerMode: p.DockerMode}, IssuedAt: c.Now()}) {
+		if c.enqueue(h.ID, agent.Task{Kind: agent.TaskPrewarmImage, PoolID: p.ID, Backend: p.Backend, Image: image, PullPolicy: prewarmPullPolicy(p.PullPolicy, image), Spec: &backend.Spec{DockerMode: p.DockerMode}, IssuedAt: c.Now()}) {
 			n++
 		}
 	}
 	return n, nil
+}
+
+// prewarmPullPolicy is the policy a background preparation applies, which is
+// not always the pool's own.
+//
+// The pool's policy decides what happens when a runner is created, where the
+// default if-not-present is right: a registry round trip in front of a job is
+// the queue wait ephemeral runners exist to avoid. A preparation is nobody's
+// critical path, and its whole purpose is to catch a moving tag up. Applied
+// literally, if-not-present makes it do nothing on exactly the hosts that need
+// it, because a host that pulled :dev once already has a :dev and never looks
+// again. That is how a host came to keep a runner image two builds old after
+// the pool was moved back onto the tag.
+//
+// So a tag is pulled, which costs the registry a manifest check when nothing has
+// moved, and a digest keeps the pool's policy, since a digest cannot move.
+// always and pinned-only already say what they mean.
+func prewarmPullPolicy(policy store.PullPolicy, image string) store.PullPolicy {
+	if policy != store.PullIfNotPresent {
+		return policy
+	}
+	if _, _, digest := naming.SplitImage(image); digest != "" {
+		return policy
+	}
+	return store.PullAlways
 }
 
 // ---------------------------------------------------------------------------
@@ -672,7 +716,15 @@ func (c *Controller) join(ctx context.Context, req agent.JoinRequest, ip string,
 	// written before the row would name a host that may never appear.
 	machineID, joinTokenID := "", ""
 	if !embedded {
-		tok, err := c.authsvc.RedeemJoinToken(ctx, req.JoinToken, store.JoinClaim{HostID: hostID, Name: name})
+		joinToken := req.JoinToken
+		if joinToken == agent.ClaimToken {
+			// Placed here, after every refusal that keeps a token usable, so a
+			// claim that is turned away has minted nothing.
+			if joinToken, err = c.claimJoinToken(ctx, name, ip); err != nil {
+				return nil, err
+			}
+		}
+		tok, err := c.authsvc.RedeemJoinToken(ctx, joinToken, store.JoinClaim{HostID: hostID, Name: name})
 		if err != nil {
 			return nil, err
 		}
@@ -756,12 +808,32 @@ func (c *Controller) join(ctx context.Context, req agent.JoinRequest, ip string,
 		var dropped []string
 		var err error
 		if !existing.RecoveryRequired {
-			dropped, err = c.st.DeleteHost(ctx, existing.ID)
+			// The delete takes a rented machine's link to this row with it, and a
+			// ready machine with no host is released, so the link is made again below.
+			if machineID == "" {
+				var rented []*store.Machine
+				rented, _, err = c.st.ListMachines(ctx, store.MachineFilter{HostIDs: []string{existing.ID}}, store.Page{Limit: 1})
+				if len(rented) > 0 {
+					machineID, joinTokenID = rented[0].ID, rented[0].JoinTokenID
+				}
+			}
+			if err == nil {
+				dropped, err = c.st.DeleteHost(ctx, existing.ID)
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("replacing the previous registration of host %s: %w", name, err)
 		}
 		c.publishRunnersDeleted(dropped)
+		// The rows went with the row, so the tasks queued for them are for runners
+		// that no longer exist: a start, stop or remove, still pending or held by
+		// the agent that went away and offered again when its lease ran out. They
+		// would be handed to the machine joining now, which would act on a
+		// workload nothing records. Deleting a host explicitly drops its queue for
+		// the same reason; a carried-over host keeps its rows and so its queue.
+		if !existing.RecoveryRequired {
+			c.queues.forget(existing.ID)
+		}
 		// The delete cancelled the old registration's open update attempt. A task
 		// for it still queued, or held by the agent that went away, would update
 		// the machine joining now with nothing recording it.
@@ -1070,7 +1142,7 @@ func (c *Controller) Heartbeat(ctx context.Context, hostID string, req agent.Hea
 	c.noteHelperUnsupported(hostID, req.UpdateUnsupported)
 
 	if req.Usage != nil {
-		usage := store.ObserveHostUsage(h.Usage, *req.Usage, c.lentCPUPercent(ctx, h, req.Runners, now), h.MemoryMB, now)
+		usage := store.ObserveHostUsage(h.Usage, *req.Usage, c.lentCPUPercent(ctx, h, req.Runners, now), h.MemoryMB, now, c.cpuThresholds())
 		if err := c.st.SetHostUsage(ctx, hostID, usage); err != nil {
 			return nil, err
 		}
@@ -1081,6 +1153,15 @@ func (c *Controller) Heartbeat(ctx context.Context, hostID string, req agent.Hea
 		c.Nudge()
 	}
 	c.noteRuntime(ctx, h, req.Runtime, now)
+	// Telemetry only: kept in memory for the metrics endpoint and never put on
+	// the host row or a view, because it changes with every cache request.
+	c.noteCaches(hostID, req.Caches)
+	// The same, for the registry mirror: what the agent said at this beat, and
+	// nothing when it said nothing.
+	c.noteRegistryMirror(hostID, req.RegistryMirror)
+	// And the disk reserve: a pause the agent reported at this beat, or the end
+	// of one when it reported none.
+	c.noteDiskPause(hostID, req.DiskPause)
 	// The ladder runs on the measurements just recorded, and on every beat
 	// rather than only the ones that carry a sample: a host whose agent has
 	// stopped measuring is lifted here after StaleThrottleReset, not left on a
@@ -1125,7 +1206,10 @@ func (c *Controller) Heartbeat(ctx context.Context, hostID string, req agent.Hea
 		UnknownRunners:     c.unknownRunners(ctx, hostID, req.Runners),
 		Throttle:           c.throttleDirective(ctx, h),
 		ElasticCPU:         elasticCPU,
+		DinDStartsAtOnce:   c.cfg().Scheduler.StartsUnderPressure,
 		ElasticMemory:      elasticMemory,
+		CachePolicies:      c.cachePolicies(ctx, h),
+		ImageProtection:    c.imageProtection(ctx, h, req.RequestImageProtection),
 		UpdateHeld:         updateHeld,
 		// The 10-second working-set readings, stopped live where they cost
 		// a host's daemon more than they are worth.
@@ -1387,6 +1471,13 @@ func (c *Controller) ReportResult(ctx context.Context, hostID string, res agent.
 		// honest answer for a host that never stays up long enough.
 	}
 	task, known := c.queues.get(hostID).peek(res.TaskID)
+	if known && task.Kind == agent.TaskImageHousekeeping {
+		c.finishImageHousekeeping(ctx, hostID, task.ID, res.OK, res.ImagesRemoved)
+		return nil
+	}
+	if res.Kind == agent.TaskImageHousekeeping {
+		return nil
+	}
 	if known && task.Kind == agent.TaskFillToolCache {
 		c.recordToolFill(hostID, task, res)
 		return nil
@@ -1424,6 +1515,20 @@ func (c *Controller) ReportResult(ctx context.Context, hostID string, res agent.
 	kind := res.Kind
 	if kind == "" && known {
 		kind = task.Kind
+	}
+	if kind == agent.TaskMergeConflict {
+		// A merge task names no runner, so its result changes no runner state.
+		// The answer endpoint is what records the work; this only says in the
+		// log that a host could not run the worker, and the prepared repository
+		// is left to its deadline rather than deleted under a late answer.
+		if res.OK {
+			c.log.Debug("a host ran the merge worker", "host", hostID, "merge", task.MergeID)
+		} else {
+			c.log.Warn("a host could not run the merge worker",
+				"host", hostID, "merge", task.MergeID, "said", res.Error,
+				"next", "the prepared repository is removed when its deadline passes")
+		}
+		return nil
 	}
 	if kind == agent.TaskCheckHost {
 		// hostID is the authenticated agent's, never the body's. Returning nil
@@ -1704,12 +1809,8 @@ func (c *Controller) applyReports(ctx context.Context, hostID string, reports []
 				continue
 			}
 		}
-		if rep.GitHubRunnerID != 0 && r.GitHubRunnerID == 0 {
-			if err := c.st.SetRunnerGitHubID(ctx, r.ID, rep.GitHubRunnerID); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-		}
+		// rep.GitHubRunnerID is not taken: a registration is deleted by that id,
+		// so GitHub says which one a runner has (runnerOnline), never its host.
 		resourcesMoved := false
 		if rep.Stats.SampledAt != nil || rep.Stats.CPUPercent != 0 || rep.Stats.MemoryBytes != 0 {
 			sample, _ := json.Marshal(rep.Stats)
@@ -1747,8 +1848,10 @@ func (c *Controller) applyReports(ctx context.Context, hostID string, reports []
 				}
 				// How often the runner was held back by its CPU quota, which is
 				// what tells a job that wants more CPU from one that is merely
-				// busy. An agent that sends no counters leaves the job as it was.
-				if t := rep.Stats.CPUThrottling; t != nil && c.sizeMode() != scheduler.SizeOff {
+				// busy. Kept for size routing and for elastic CPU's job history, which
+				// is how a job that never wanted more is told from one that did. An
+				// agent that sends no counters leaves the job as it was.
+				if t := rep.Stats.CPUThrottling; t != nil && (c.sizeMode() != scheduler.SizeOff || c.cpuHistoryMode() != scheduler.SizeOff) {
 					if err := c.st.RecordJobThrottle(ctx, r.ID, int64(t.Periods), int64(t.ThrottledPeriods)); err != nil {
 						c.log.Debug("could not record a job's CPU throttling", "runner", r.ID, "error", err)
 					}
@@ -2099,11 +2202,17 @@ func (c *Controller) markHostSeen(id string, force bool) bool {
 	return true
 }
 
+// fallbackHeartbeatInterval is what agents are told to use when the
+// configuration carries no positive value. It matches the shipped default, so a
+// config that was written by hand with the key zeroed behaves like one that
+// never mentioned it.
+const fallbackHeartbeatInterval = 30 * time.Second
+
 func (c *Controller) heartbeatInterval() time.Duration {
 	if d := c.cfg().Agent.HeartbeatInterval; d > 0 {
 		return d
 	}
-	return 30 * time.Second
+	return fallbackHeartbeatInterval
 }
 
 // diskFreeTolerance is how far free disk may drift before the host row is
@@ -2184,6 +2293,8 @@ func hostBackends(infos []backend.Info) store.HostBackends {
 			SupportsDinD: i.SupportsDinD,
 			CPUs:         i.CPUs,
 			MemoryMB:     i.MemoryMB,
+			OS:           i.OS,
+			Arch:         i.Arch,
 			Limits:       i.Limits,
 			SharedFolder: i.SharedFolder,
 		})
@@ -2260,6 +2371,18 @@ func (t *embeddedTransport) ReportRunners(ctx context.Context, reports []agent.R
 	return t.c.ReportRunners(ctx, t.host(), reports)
 }
 
+func (t *embeddedTransport) PullMergeRepository(ctx context.Context, mergeID string) (agent.MergeRepository, error) {
+	held, err := t.c.PullMergeRepository(ctx, t.host(), mergeID)
+	if err != nil {
+		return agent.MergeRepository{}, err
+	}
+	return agent.MergeRepository{Ancestor: held.Ancestor, Base: held.Base, Head: held.Head, Repository: held.Repository}, nil
+}
+
+func (t *embeddedTransport) ReportMergeAnswer(ctx context.Context, mergeID string, answer gitmerge.WorkerResponse) error {
+	return t.c.ReportMergeAnswer(ctx, t.host(), mergeID, answer)
+}
+
 // OpenLogStream hands the agent a pipe whose read half goes straight into the
 // relay, which is the in-process equivalent of the chunked POST a standalone
 // agent makes.
@@ -2305,22 +2428,24 @@ func (c *Controller) StartEmbeddedAgent(ctx context.Context, cfg *config.Config)
 
 	tr := c.EmbeddedTransport()
 	a, err := agent.New(agent.Options{
-		Doctor:             c.doctor,
-		Name:               cfg.Agent.Name,
-		WorkDir:            cfg.Agent.WorkDir,
-		Capacity:           cfg.Agent.Capacity,
-		Labels:             cfg.Agent.Labels,
-		Backends:           c.backends,
-		DefaultBackend:     store.BackendKind(cfg.Agent.Backend),
-		Transport:          tr,
-		HeartbeatInterval:  cfg.Agent.HeartbeatInterval,
-		FinishedRetention:  cfg.Agent.FinishedRetention,
-		BootstrapCPUGrace:  cfg.Agent.BootstrapCPUGrace,
-		PrewarmJitter:      cfg.Agent.PrewarmJitter,
-		PrewarmTimeout:     cfg.Agent.PrewarmTimeout,
-		DockerBuildCacheMB: cfg.Agent.DockerBuildCacheMB,
-		Logger:             c.log,
-		Clock:              c.clock,
+		StopFreeGiB:             cfg.Agent.Disk.StopFreeGiB,
+		Doctor:                  c.doctor,
+		Name:                    cfg.Agent.Name,
+		WorkDir:                 cfg.Agent.WorkDir,
+		Capacity:                cfg.Agent.Capacity,
+		Labels:                  cfg.Agent.Labels,
+		Backends:                c.backends,
+		DefaultBackend:          store.BackendKind(cfg.Agent.Backend),
+		Transport:               tr,
+		HeartbeatInterval:       cfg.Agent.HeartbeatInterval,
+		FinishedRetention:       cfg.Agent.FinishedRetention,
+		BootstrapCPUGrace:       cfg.Agent.BootstrapCPUGrace,
+		PrewarmJitter:           cfg.Agent.PrewarmJitter,
+		PrewarmTimeout:          cfg.Agent.PrewarmTimeout,
+		DockerBuildCacheMB:      cfg.Agent.DockerBuildCacheMB,
+		DockerImageHousekeeping: cfg.Agent.DockerImageHousekeeping,
+		Logger:                  c.log,
+		Clock:                   c.clock,
 	})
 	if err != nil {
 		return err

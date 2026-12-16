@@ -23,15 +23,14 @@
  */
 import { expect, test, type Page } from '@playwright/test';
 import {
-  closeColumnPanel,
   dataRows,
   goto,
   grid,
-  openColumnPanel,
   rowCount,
   SECTIONS,
   sectionHeading,
   waitForRows,
+  layoutChoice,
 } from './support/fixtures';
 
 /** Every page whose main content is a grid, with the name its table carries. */
@@ -68,14 +67,9 @@ const PHONES = [412, 360] as const;
  * control that sets it broke.
  */
 async function chooseLayout(page: Page, name: 'Cards' | 'Rows'): Promise<void> {
-  // The choice is in the column panel, which is also where the columns are
-  // turned on and off. Opened, pressed, closed: an open panel over the table
-  // would be measured with it.
-  const panel = await openColumnPanel(page);
-  const layout = panel.getByRole('button', { name: new RegExp(`^${name}\\b`) });
+  const layout = layoutChoice(page, name);
   await layout.click();
   await expect(layout).toHaveAttribute('aria-pressed', 'true');
-  await closeColumnPanel(page);
 }
 
 const chooseCards = (page: Page) => chooseLayout(page, 'Cards');
@@ -165,6 +159,8 @@ test('a long actor name is cut short in the Audit card instead of widening it', 
 
 for (const width of WIDTHS) {
   test(`no grid scrolls sideways at ${width}px`, async ({ page }) => {
+    // This walks every grid in both row and card layouts on the shared runner.
+    test.slow();
     await page.setViewportSize({ width, height: 900 });
 
     // `--z-bp-md` is a `max-width`, so 768 is itself a phone: the card layout
@@ -250,7 +246,8 @@ test('every column is still there when the rows become cards', async ({ page }) 
     .first()
     .locator('td')
     .evaluateAll((cells) => cells.map((cell) => cell.getAttribute('data-label')));
-  for (const heading of ['Status', 'Name', 'Pool', 'Host', 'Current job', 'CPU', 'Memory']) {
+  // Memory is a wide column, dropped on a narrow desktop and back in full here.
+  for (const heading of ['Status', 'Name', 'Pool', 'Host', 'Job', 'Memory']) {
     expect(labels, `a card names its ${heading}`).toContain(heading);
   }
 
@@ -258,10 +255,10 @@ test('every column is still there when the rows become cards', async ({ page }) 
   // sort, and the tick that takes every row on the page.
   await expect(runners.getByRole('checkbox', { name: /^Select every/ })).toBeVisible();
   await runners
-    .getByRole('columnheader', { name: 'Age' })
-    .getByRole('button', { name: 'Age', exact: true })
+    .getByRole('columnheader', { name: 'Jobs', exact: true })
+    .getByRole('button', { name: 'Jobs', exact: true })
     .click();
-  await expect(page).toHaveURL(/sort=created_at/);
+  await expect(page).toHaveURL(/sort=jobs/);
 });
 
 test('column width and order survive reload', async ({ page }) => {
@@ -447,4 +444,41 @@ test('a grid asked for a page past the end steps back to the last page with rows
 test('a grid with nothing to show still says so on its first page', async ({ page }) => {
   await goto(page, '/jobs?state=in_progress&since=2020-01-01&until=2020-01-02', 'Jobs');
   await expect(page.getByText('Nothing is running right now')).toBeVisible();
+});
+
+/*
+ * A column heading cut to two or three letters is not a column name.
+ *
+ * The grid divides the frame it is given and truncates what does not fit, which
+ * is right for a cell but wrong for a heading: "REP…" and "QUE…" ask the reader
+ * to hover every column to learn what the list already knows. The reference
+ * desktop is the width the screenshots and most operators use, so at 1440 every
+ * heading on every list is expected to be readable without the tooltip.
+ */
+test('every grid heading is readable at the reference desktop', async ({ page }) => {
+  // A phone project keeps a coarse pointer, and the touch-sized heading grip
+  // is wider than the desktop one this check is about.
+  test.skip(Boolean(test.info().project.use.isMobile), 'the reference desktop is not a phone');
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const views = [
+    ...GRIDS,
+    // The failed view carries the extra "Failed at" column, so it is the
+    // widest arrangement the Jobs grid asks the frame for.
+    { path: '/jobs?failed=true', heading: 'Jobs', label: 'Jobs' },
+  ];
+
+  for (const { path, heading, label } of views) {
+    await goto(page, path, heading);
+    await waitForRows(grid(page, label));
+
+    const cut = await grid(page, label).evaluate((table) =>
+      [...table.querySelectorAll('thead th .heading-label')]
+        .filter((el): el is HTMLElement => el instanceof HTMLElement)
+        .filter((el) => el.scrollWidth > el.clientWidth + 1)
+        .map((el) => el.textContent?.trim() ?? '?'),
+    );
+
+    expect(cut, `${heading} at ${path} has headings the reader cannot read`).toEqual([]);
+  }
 });

@@ -2,9 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,12 +30,6 @@ const (
 	// shared. A rule that kept "the last two" in there would eventually take
 	// one of theirs.
 	PreMigrationDir = "pre-migration"
-	// preMigrationKeep is how many of these are worth having. One is the
-	// upgrade that just happened; two covers the upgrade before it, which is
-	// the one an operator reaches for when the first went unnoticed. More
-	// would be a copy of the whole database per release, kept forever, on the
-	// disk the fleet also needs.
-	preMigrationKeep = 2
 )
 
 // Backup writes a consistent copy of the database to dest.
@@ -170,25 +165,107 @@ func (s *Store) HasSealedSecrets(ctx context.Context) (bool, error) {
 // It runs only when there is something to lose. A database being created has
 // no rows and no pending-migration risk worth a copy, and an in-memory one has
 // nowhere to put it.
-func (s *Store) backupBeforeMigrate(ctx context.Context, pending []string) (string, error) {
+func (s *Store) backupBeforeMigrate(ctx context.Context, pending []string, applied map[string]bool) (dest string, reused bool, err error) {
 	if len(pending) == 0 || s.path == "" {
-		return "", nil
+		return "", false, nil
 	}
 	abs, err := filepath.Abs(s.path)
 	if err != nil {
-		return "", err
+		return "", false, err
+	}
+	// A migration that fails stops the controller starting, and the service unit
+	// restarts it every few seconds: a copy per start filled the disk the
+	// migration needed, and two in one second failed on the name before the
+	// migration was even tried. A copy taken when the database was at the ledger
+	// it is at now is still the way back to it, unless something has written to
+	// the database since: a failed migration leaves the ledger as it was, so the
+	// release before it opens the database and works on, and its weeks are not in
+	// a copy taken before them.
+	if kept := reusablePreMigrationCopy(abs, applied); kept != "" && !s.writtenSince(ctx, abs, kept) {
+		return kept, true, nil
 	}
 	root := filepath.Join(filepath.Dir(abs), PreMigrationDir)
-	dest := filepath.Join(root, BackupDirPrefix+s.Now().Format("20060102-150405"))
+	dest = filepath.Join(root, BackupDirPrefix+s.Now().Format("20060102-150405"))
 	if err := s.Backup(ctx, filepath.Join(dest, BackupDBName)); err != nil {
-		return "", err
+		return "", false, err
 	}
-	// Pruning after rather than before: a failure to tidy up must not stop an
-	// upgrade, and the copy that matters most is the one just taken.
-	if err := pruneDirs(root, preMigrationKeep); err != nil {
-		slog.Warn("could not prune old pre-migration copies", "dir", root, "error", err)
+	// Nothing is pruned here. This runs inside Open, before any setting can be
+	// read, so the only number it could prune to is one compiled in, and that
+	// would delete copies an operator's higher backup.pre_migration_keep was
+	// meant to keep: a later pass can lower a count but cannot bring back a copy
+	// that is gone. The controller prunes once its configuration is loaded, and
+	// again in every maintenance pass (PrunePreMigration).
+	return dest, false, nil
+}
+
+// reusablePreMigrationCopy is the newest copy this package took before a
+// migration, when it was taken at exactly the ledger the database has now, and
+// "" otherwise. Anything that stops it being read, or that differs, means a new
+// copy: a copy that cannot be trusted to be the way back is not one.
+//
+// The copy is opened read-only and immutable, so looking at it creates no file
+// beside it and takes no lock.
+func reusablePreMigrationCopy(dbAbs string, applied map[string]bool) string {
+	name := NewestPreMigrationName(dbAbs)
+	if name == "" {
+		return ""
 	}
-	return dest, nil
+	dir := filepath.Join(filepath.Dir(dbAbs), PreMigrationDir, name)
+	ledger, err := ledgerOf(filepath.Join(dir, BackupDBName))
+	if err != nil || len(ledger) != len(applied) {
+		return ""
+	}
+	for migration := range ledger {
+		if !applied[migration] {
+			return ""
+		}
+	}
+	return dir
+}
+
+// writtenSince reports whether the database file was modified after the copy in
+// dir was, and says yes whenever it cannot tell: a copy too many costs disk, a
+// copy too few costs the rows it lacks.
+func (s *Store) writtenSince(ctx context.Context, dbAbs, dir string) bool {
+	defer s.lockWriter()()
+	// Commits still in the write-ahead log are folded into the file first, so
+	// its time speaks for them; a killed migration's frames are no commit and
+	// stay out.
+	var busy, logged, folded int
+	if err := s.write.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logged, &folded); err != nil || logged != folded {
+		return true
+	}
+	db, err := os.Stat(dbAbs)
+	if err != nil {
+		return true
+	}
+	copied, err := os.Stat(filepath.Join(dir, BackupDBName))
+	return err != nil || db.ModTime().After(copied.ModTime())
+}
+
+// ledgerOf reads the migrations a database file says it has applied, without
+// opening it for writing.
+func ledgerOf(path string) (map[string]bool, error) {
+	uri := (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1"}).String()
+	db, err := sql.Open("sqlite", uri)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT name FROM schema_migrations`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ledger := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		ledger[name] = true
+	}
+	return ledger, rows.Err()
 }
 
 // NewestPreMigrationName is the name of the newest copy this package took
@@ -220,15 +297,41 @@ func NewestPreMigrationName(dbPath string) string {
 	return newest
 }
 
-// pruneDirs keeps the newest keep directories under root and removes the rest.
+// PrunePreMigration keeps the newest keep copies this package took before a
+// migration, for the database at dbPath, and removes the rest. It returns the
+// names it removed, oldest first, so the caller can say what went.
+//
+// It is the controller's to call, once it has read backup.pre_migration_keep,
+// and not Open's: see backupBeforeMigrate. A keep below one removes nothing. A
+// copy taken before a migration is the one rollback there is, so a setting that
+// says "none" is a mistake to refuse, not an instruction to obey; the settings
+// refuse it too, and this is the second line. A database with no such directory
+// has nothing to prune, which is the ordinary case and not a fault.
+func PrunePreMigration(dbPath string, keep int) ([]string, error) {
+	if keep < 1 {
+		return nil, nil
+	}
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	removed, err := pruneDirs(filepath.Join(filepath.Dir(abs), PreMigrationDir), keep)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return removed, err
+}
+
+// pruneDirs keeps the newest keep directories under root and removes the rest,
+// returning the names it removed, oldest first.
 //
 // It only considers directories this package names, and sorts by that name:
 // the timestamp is in it, so the order does not depend on a modification time
 // that copying between machines rewrites.
-func pruneDirs(root string, keep int) error {
+func pruneDirs(root string, keep int) ([]string, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var ours []string
 	for _, e := range entries {
@@ -238,13 +341,16 @@ func pruneDirs(root string, keep int) error {
 	}
 	sort.Strings(ours)
 	if len(ours) <= keep {
-		return nil
+		return nil, nil
 	}
+	var removed []string
 	var errs []error
 	for _, name := range ours[:len(ours)-keep] {
 		if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
 			errs = append(errs, err)
+			continue
 		}
+		removed = append(removed, name)
 	}
-	return errors.Join(errs...)
+	return removed, errors.Join(errs...)
 }

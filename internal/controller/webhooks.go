@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/eyupio/zoomies/internal/agent"
 	"github.com/eyupio/zoomies/internal/events"
@@ -119,6 +121,17 @@ func (c *Controller) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 	owners := c.newDeliveryOwner()
 	inst, note, err := c.verifyDelivery(ctx, body, signature, env.Repo, owners)
 	if err != nil {
+		if errors.Is(err, errCouldNotVerify) {
+			// The signature was never checked, so this is not a refusal: the
+			// request was usually gone already (GitHub gives up after ten
+			// seconds) and the controller or the path to it was too slow. It is
+			// a failure, recorded as one, so the problem it raises does not send
+			// an operator to a webhook secret that is right.
+			c.recordDelivery(ctx, d, "error", err.Error())
+			c.log.Warn("could not verify a webhook delivery", "delivery", d.DeliveryID, "event", event, "repo", env.Repo, "reason", err)
+			http.Error(w, "the delivery could not be checked just now; redeliver it", http.StatusServiceUnavailable)
+			return
+		}
 		c.rejectDelivery(ctx, w, r, d, event, env.Repo, err)
 		return
 	}
@@ -170,13 +183,27 @@ func (c *Controller) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		c.recordDelivery(ctx, d, "accepted", note)
 		w.WriteHeader(http.StatusAccepted)
+	case event == "pull_request":
+		if err := c.admitWatchFromPullRequestWebhook(ctx, inst, body); err != nil {
+			if errors.Is(err, errMalformedDelivery) {
+				c.recordDelivery(ctx, d, "rejected", err.Error())
+				http.Error(w, "the delivery body is not a pull_request event this controller can read", http.StatusBadRequest)
+				return
+			}
+			c.recordDelivery(ctx, d, "error", err.Error())
+			http.Error(w, "the watched pull request could not be read", http.StatusInternalServerError)
+			return
+		}
+		c.recordDelivery(ctx, d, "accepted", note)
+		w.WriteHeader(http.StatusAccepted)
 	default:
-		// Zoomies subscribes to workflow_job and issue_comment; anything else
-		// is recorded so the delivery log explains what is arriving and ignored.
+		// Zoomies acts on workflow_job, issue_comment and pull_request;
+		// anything else is recorded so the delivery log explains what is
+		// arriving and ignored.
 		c.recordDelivery(ctx, d, "accepted", note)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
-			"message": fmt.Sprintf("Zoomies does not act on %q events; supported events are workflow_job and issue_comment", event),
+			"message": fmt.Sprintf("Zoomies does not act on %q events; supported events are workflow_job, issue_comment and pull_request", event),
 		})
 	}
 }
@@ -248,6 +275,11 @@ func (c *Controller) rejectDelivery(ctx context.Context, w http.ResponseWriter, 
 	http.Error(w, "the delivery signature could not be verified", http.StatusUnauthorized)
 }
 
+// errCouldNotVerify marks a delivery whose signature was never checked because
+// the controller could not read what it checks it against. It is the
+// controller's own failure, not a verdict on the delivery.
+var errCouldNotVerify = errors.New("could not read the configured installations to verify this delivery")
+
 // verifyDelivery finds the secret this delivery should have been signed with
 // and checks the signature in constant time (github.ValidateSignature uses
 // hmac.Equal).
@@ -299,7 +331,7 @@ func (c *Controller) verifyDelivery(ctx context.Context, body []byte, signature,
 
 	insts, err := c.st.ListInstallations(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("could not read the configured installations to verify this delivery: %w", err)
+		return nil, "", fmt.Errorf("%w: %w", errCouldNotVerify, err)
 	}
 	tried := 0
 	for _, inst := range insts {
@@ -375,6 +407,53 @@ func (o *deliveryOwner) of(ctx context.Context, repo string) (*store.Installatio
 	return inst, err
 }
 
+// runnerServesDelivery says whether the runner a delivery names may be linked
+// to the job it describes. The delivery was verified with the secret of the
+// installation that covers its repository, which says who sent it and nothing
+// about whose runner it names; runner names are not secret, so without this the
+// holder of one installation's secret could mark another's runners busy, or
+// have them removed, by naming them.
+//
+// A runner belongs to its pool's installation. That is the job's installation
+// in the usual case, and it needs no lookup. Failing that, the runner's
+// installation may still cover the repository: a repository can be covered by an
+// installation of its own and by its organisation's, the lookup prefers the
+// repository's, and GitHub may hand the job to a runner of the other. A job no
+// installation covers can have no runner of ours, and a runner whose pool is
+// gone is nobody's.
+func (c *Controller) runnerServesDelivery(ctx context.Context, r *store.Runner, pools []*store.Pool, job *store.Job) bool {
+	if job.InstallationID == "" {
+		return false
+	}
+	var owner string
+	for _, p := range pools {
+		if p.ID == r.PoolID {
+			owner = p.InstallationID
+			break
+		}
+	}
+	switch owner {
+	case "":
+		return false
+	case job.InstallationID:
+		return true
+	}
+	inst, err := c.st.GetInstallation(ctx, owner)
+	if err != nil {
+		return false
+	}
+	return installationCovers(inst, job.Repo)
+}
+
+// installationCovers is the rule FindInstallationByTarget applies, for one
+// installation: its target is the repository itself or the repository's owner.
+func installationCovers(inst *store.Installation, repo string) bool {
+	repo = strings.ToLower(repo)
+	owner, _, _ := strings.Cut(repo, "/")
+	target := store.NormalizeTarget(inst.Target)
+	return target == repo || target == owner
+}
+
 // handleWorkflowJob is the path that actually scales the fleet.
 // errMalformedDelivery marks a verified delivery whose body is not a
 // workflow_job event, which is answered with a 400 rather than a 500 so that
@@ -434,8 +513,13 @@ func (c *Controller) applyWorkflowJob(ctx context.Context, e *github.WorkflowJob
 	var runner *store.Runner
 	if e.RunnerName != "" {
 		if r, err := c.st.GetRunnerByName(ctx, e.RunnerName); err == nil {
-			job.RunnerID = r.ID
-			runner = r
+			if c.runnerServesDelivery(ctx, r, claimable, job) {
+				job.RunnerID = r.ID
+				runner = r
+			} else {
+				c.log.Warn("a delivery names a runner that does not belong to the installation covering its repository; the runner was left alone",
+					"runner", r.ID, "pool", r.PoolID, "repo", job.Repo, "job", e.JobID, "installation", job.InstallationID)
+			}
 		}
 	}
 
@@ -452,9 +536,10 @@ func (c *Controller) applyWorkflowJob(ctx context.Context, e *github.WorkflowJob
 	}
 	// A recovery response may omit runner_name even though the earlier
 	// in-progress event linked this job. Use the durable link as the fallback,
-	// or a completed job can still miss its runner cleanup.
+	// or a completed job can still miss its runner cleanup. The row is found by
+	// job id alone, so the link is held to the rule a named runner is.
 	if runner == nil && saved.RunnerID != "" {
-		if r, err := c.st.GetRunner(ctx, saved.RunnerID); err == nil {
+		if r, err := c.st.GetRunner(ctx, saved.RunnerID); err == nil && c.runnerServesDelivery(ctx, r, claimable, job) {
 			runner = r
 		}
 	}
@@ -500,20 +585,7 @@ func (c *Controller) applyWorkflowJob(ctx context.Context, e *github.WorkflowJob
 			// exits and is reported gone by its agent, but relying on that second
 			// observation alone leaves the row busy forever when one report is
 			// missed. Release it atomically and explicitly remove its workload.
-			finished, changed, err := c.st.CompleteRunnerJob(ctx, runner.ID, saved.ID, "finished "+saved.JobName)
-			if err != nil {
-				c.log.Warn("could not release a runner from its completed job",
-					"runner", runner.ID, "job", saved.ID, "error", err)
-			} else if changed {
-				c.publishRunner(ctx, events.KindRunnerUpdated, finished)
-				if finished.Ephemeral {
-					c.enqueueLifecycle(ctx, finished.HostID, agent.Task{
-						Kind: agent.TaskRemoveRunner, RunnerID: finished.ID,
-						Backend: c.backendKind(ctx, finished, nil),
-					})
-					c.Nudge()
-				}
-			}
+			c.releaseRunner(ctx, runner.ID, saved)
 			if change.Created || change.StateChanged {
 				c.observeJobCompletion(saved)
 			}
@@ -619,4 +691,116 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// releaseRunnerTimeout bounds the release once it no longer ends with the
+// delivery that asked for it.
+const releaseRunnerTimeout = 30 * time.Second
+
+// releaseRunner takes a runner off a job GitHub says has finished: a reusable
+// runner goes back to idle, an ephemeral one is finished and its workload
+// removed. It is idempotent, so the delivery and the recovery sweep may both
+// call it for the same job.
+//
+// By the time it runs the job's row already says completed, so this write is
+// the second half of a fact whose first half is committed. It must not be
+// cancelled with the delivery: GitHub hangs up on a delivery after ten seconds,
+// which cancels the request's context, and on a busy database that happens
+// between the two writes. The runner then stayed busy on a job that was over.
+func (c *Controller) releaseRunner(ctx context.Context, runnerID string, j *store.Job) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseRunnerTimeout)
+	defer cancel()
+	finished, changed, err := c.st.CompleteRunnerJob(ctx, runnerID, j.ID, "finished "+j.JobName)
+	if err != nil {
+		c.log.Warn("could not release a runner from its completed job",
+			"runner", runnerID, "job", j.ID, "error", err)
+		return
+	}
+	if !changed {
+		return
+	}
+	c.publishRunner(ctx, events.KindRunnerUpdated, finished)
+	if finished.Ephemeral {
+		c.enqueueLifecycle(ctx, finished.HostID, agent.Task{
+			Kind: agent.TaskRemoveRunner, RunnerID: finished.ID,
+			Backend: c.backendKind(ctx, finished, nil),
+		})
+		c.Nudge()
+		return
+	}
+	c.resumeRunnerJob(ctx, finished, j)
+}
+
+// resumeRunnerJob takes a reusable runner just released busy again on the job
+// GitHub already says it is running, if there is one.
+//
+// While the runner was held by a finished job it went on taking jobs, and the
+// start of each one was refused because the runner already had a job. The job
+// row kept its side of the link, so once the runner is released it is found
+// from there and started as GitHub's own start would have started it. Without
+// this the runner would read idle while it works, until job recovery re-checked
+// that job against GitHub.
+//
+// done is the job the runner was just released from. A runner runs one job at
+// a time, so an in-progress row that started before done did is not running:
+// it ended before done began and its completion was lost. Started on it, an
+// idle runner would read busy and refuse the start of its next real job until
+// job recovery settled the stale row with GitHub.
+func (c *Controller) resumeRunnerJob(ctx context.Context, r *store.Runner, done *store.Job) {
+	running, err := c.st.ListRunningJobsForRunner(ctx, r.ID)
+	if err != nil {
+		c.log.Warn("could not look for the job a released runner is running",
+			"runner", r.ID, "error", err)
+		return
+	}
+	// Only a start time that is known and earlier rules a row out: one with
+	// no start time says nothing either way, and is kept as before.
+	//
+	// The line is the start of done and not its end, though a row that started
+	// while done ran is stale too. The two mistakes do not cost the same. A
+	// stale row resumed leaves an idle runner reading busy until job recovery
+	// settles the row, which hurts nobody. A real job ruled out leaves a working
+	// runner reading idle, where it can be drained or removed under its job.
+	// GitHub's times are whole seconds, the next job starts within a second or
+	// two of the last one ending, and a completion with no time in it is
+	// stamped with this controller's clock, so the end of done is not a line
+	// this can be sure a real job is on the right side of. Its start is, by the
+	// whole length of the job.
+	if done.StartedAt != nil {
+		running = slices.DeleteFunc(running, func(j *store.Job) bool {
+			return j.StartedAt != nil && j.StartedAt.Before(*done.StartedAt)
+		})
+	}
+	if len(running) == 0 {
+		return
+	}
+	// A runner runs one job at a time, so the one that started last is the one
+	// it has now, and any earlier one is left for job recovery to settle with
+	// GitHub. The rows come in queue order, which is not start order (a job
+	// that waited longest is queued first and starts last), so queue order only
+	// breaks a tie, and a row with no start time counts as the earliest.
+	startedAt := func(j *store.Job) time.Time {
+		if j.StartedAt == nil {
+			return time.Time{}
+		}
+		return *j.StartedAt
+	}
+	j := running[0]
+	for _, next := range running[1:] {
+		if !startedAt(next).Before(startedAt(j)) {
+			j = next
+		}
+	}
+	started, changed, err := c.st.StartRunnerJob(ctx, r.ID, j.ID,
+		fmt.Sprintf("running %s / %s", j.Workflow, j.JobName))
+	if err != nil {
+		c.log.Warn("could not start a released runner on the job GitHub says is running on it",
+			"runner", r.ID, "job", j.ID, "error", err)
+		return
+	}
+	if changed {
+		c.log.Info("a released runner is busy again on the job it is running",
+			"runner", r.ID, "job", j.ID)
+		c.publishRunner(ctx, events.KindRunnerUpdated, started)
+	}
 }

@@ -39,15 +39,8 @@ var ErrNotFound = errors.New("not found")
 // ErrConflict is returned when a uniqueness constraint would be violated.
 var ErrConflict = errors.New("already exists")
 
-// ErrEliRepoBudget and ErrEliPersonBudget say which daily limit refused a repair
-// request: the repository's, which explicit and automatic attempts share, or the
-// one person's. Both are an ErrConflict too, so a caller that only needs to know
-// it was refused still matches on that; the two exist so a person who asked for
-// a repair can be told which limit they met, instead of being left with silence.
+// Errors the Eli repair store raises beyond the generic ones.
 var (
-	ErrEliRepoBudget   = fmt.Errorf("this repository has used its repair attempts for the last 24 hours: %w", ErrConflict)
-	ErrEliPersonBudget = fmt.Errorf("this person has used their repair attempts for the last 24 hours: %w", ErrConflict)
-
 	// ErrEliIdentityHeld says the GitHub account being linked is already linked
 	// to another Zoomies user, a row the old link's owner still holds after an
 	// instance move or a re-created account. It is an ErrConflict, so a caller
@@ -56,10 +49,6 @@ var (
 	// the driver's constraint sentence reach the page.
 	ErrEliIdentityHeld = fmt.Errorf("this GitHub account is already linked to another Zoomies user: %w", ErrConflict)
 )
-
-// EliPersonDailyLimit is how many repairs one person may ask for in a rolling 24
-// hours, whatever the repository's own limit allows.
-const EliPersonDailyLimit = 10
 
 // ErrInvalidTransition is returned when a runner state change is not legal.
 var ErrInvalidTransition = errors.New("invalid state transition")
@@ -107,6 +96,19 @@ var ErrJoinTokenScope = errors.New("join token was issued for a different machin
 // checkpoint resets it; see the journal_size_limit pragma in Open.
 const walSizeLimit = 16 << 20
 
+// mmapSize is how much of the database file each connection may map into the
+// process, see the mmap_size pragma in Open.
+//
+// A scan of a month of job history reads most of the file, and without a map
+// every page of it is a system call. With one the page is already in the
+// operating system's cache and the read is a copy, which roughly halved the
+// scans the controller repeats (Kennel Club's served-repositories count, the
+// week of peaks the problems list reads) on a seven hundred megabyte file. It is a ceiling and not a reservation: SQLite maps what the file
+// holds, up to this, and the pages are the cache's, which the kernel takes back
+// when it needs the memory. A file larger than this is mapped for its first
+// gigabyte and read the old way beyond it.
+const mmapSize = 1 << 30
+
 // Store is the single owner of the SQLite database.
 //
 // SQLite allows exactly one writer at a time. Rather than hope callers behave,
@@ -151,6 +153,15 @@ type Options struct {
 	// file is a backup somebody is verifying, which must come back exactly as
 	// it was written.
 	ReadOnly bool
+
+	// PreMigrationKeep is how many of the copies taken before a migration to
+	// keep, for a caller that has read backup.pre_migration_keep and is not the
+	// controller (the controller prunes once it is running, and again every
+	// maintenance pass). Open prunes to it after a migration succeeds, and never
+	// before, so a failed upgrade keeps every copy it could be rolled back to.
+	// Zero, and anything below one, prunes nothing: Open cannot read a setting,
+	// and a number it invented would delete copies an operator meant to keep.
+	PreMigrationKeep int
 }
 
 // Open opens (creating if necessary) the database at path and applies all
@@ -168,6 +179,9 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		return nil, errors.New("store: a read-only in-memory database has nothing in it to read")
 	}
 	var dsn string
+	// freshFile says this call is creating the file, so its auto_vacuum mode is
+	// still ours to choose. See ensureIncrementalVacuum.
+	freshFile := false
 	if opts.ReadOnly {
 		abs, err := filepath.Abs(opts.Path)
 		if err != nil {
@@ -207,14 +221,31 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		// runners' images and caches share. With the limit, the next checkpoint
 		// that resets the log truncates it back. Sixteen megabytes is four times
 		// the log a thousand-page automatic checkpoint leaves in steady state.
+		pragmas := []string{
+			"journal_mode(WAL)",
+			"busy_timeout(10000)",
+			"foreign_keys(1)",
+			"synchronous(NORMAL)",
+			"journal_size_limit(" + strconv.Itoa(walSizeLimit) + ")",
+			"mmap_size(" + strconv.Itoa(mmapSize) + ")",
+		}
+		// A database gives its free pages back in slices only if it was made in
+		// incremental mode, and the mode is in the file header: it can be chosen
+		// for a file that has no tables yet and changed afterwards only by
+		// rewriting the whole file. So it is chosen here, for a database that
+		// does not exist, and never for one that does. An existing database is
+		// left in the mode it was made in until an operator asks for the rewrite
+		// (maintenance.compact: convert), which holds the writer for as long as
+		// it takes and is not something an upgrade may do on its own.
+		if info, err := os.Stat(abs); errors.Is(err, os.ErrNotExist) || (err == nil && info.Size() == 0) {
+			// First in the list, ahead of journal_mode: the mode can only be chosen
+			// before the first page is written, and the driver runs these in the
+			// order given. ensureIncrementalVacuum checks it held anyway.
+			pragmas = append([]string{"auto_vacuum(" + strconv.Itoa(AutoVacuumIncremental) + ")"}, pragmas...)
+			freshFile = true
+		}
 		dsn = "file:" + abs + "?" + url.Values{
-			"_pragma": []string{
-				"journal_mode(WAL)",
-				"busy_timeout(10000)",
-				"foreign_keys(1)",
-				"synchronous(NORMAL)",
-				"journal_size_limit(" + strconv.Itoa(walSizeLimit) + ")",
-			},
+			"_pragma": pragmas,
 			"_txlock": []string{"immediate"},
 		}.Encode()
 	} else {
@@ -267,6 +298,10 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("store: connecting to %s: %w", opts.Path, err)
 	}
 
+	if freshFile {
+		ensureIncrementalVacuum(ctx, write, opts.Path)
+	}
+
 	s := &Store{read: read, write: write, path: opts.Path, now: opts.Now, readOnly: opts.ReadOnly,
 		rstmts: newStmtCache(read), wstmts: newStmtCache(write), texts: newTextStmts(read)}
 	if opts.ReadOnly {
@@ -300,6 +335,12 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	}
 	if memory {
 		s.captureMemoryTemplate(ctx)
+	} else if opts.PreMigrationKeep >= 1 {
+		if removed, err := PrunePreMigration(opts.Path, opts.PreMigrationKeep); err != nil {
+			slog.Warn("could not tidy the copies taken before migrating", "error", err)
+		} else if len(removed) > 0 {
+			slog.Info("removed old pre-migration copies", "removed", removed, "keep", opts.PreMigrationKeep)
+		}
 	}
 	return s, nil
 }
@@ -453,12 +494,15 @@ func (s *Store) backupIfMigrationsPending(ctx context.Context) error {
 			pending = append(pending, m.name)
 		}
 	}
-	dest, err := s.backupBeforeMigrate(ctx, pending)
+	dest, reused, err := s.backupBeforeMigrate(ctx, pending, applied)
 	if err != nil {
 		return fmt.Errorf("store: copying the database before migrating it: %w "+
 			"(the upgrade has not started; free space beside the database, or move the old copies out of the way)", err)
 	}
-	if dest != "" {
+	if reused {
+		slog.Info("kept the copy taken before an earlier attempt to migrate the database, which is still the way back to it",
+			"copy", dest, "migrations", len(pending))
+	} else if dest != "" {
 		slog.Info("copied the database before migrating it",
 			"copy", dest, "migrations", len(pending),
 			"detail", "migrations are one-way; this is what an older release could be restored onto")
@@ -710,4 +754,35 @@ func KnownMigrations() []string {
 		out = append(out, m.name)
 	}
 	return out
+}
+
+// ensureIncrementalVacuum checks that a database this call created is in
+// incremental auto-vacuum mode, and puts it right while that is still cheap.
+//
+// The mode is chosen by a pragma in the connection string, and whether it lands
+// in time depends on the order the driver runs the pragmas in, which is not a
+// promise this package makes or keeps. A file that missed it would never give its
+// free pages back and nothing would say why, and by the time anybody noticed it
+// would hold a week of rows and only a rewrite of the whole file would fix it. So
+// the mode is read back, and a file with no tables yet is rewritten (an empty
+// VACUUM is instant). Failing that it is said in the log, as a finding, not
+// left to be discovered.
+func ensureIncrementalVacuum(ctx context.Context, db *sql.DB, path string) {
+	var mode int
+	if err := db.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil || mode == AutoVacuumIncremental {
+		return
+	}
+	var tables int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master`).Scan(&tables); err == nil && tables == 0 {
+		if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err == nil {
+			if _, err := db.ExecContext(ctx, `VACUUM`); err == nil {
+				if db.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode) == nil && mode == AutoVacuumIncremental {
+					return
+				}
+			}
+		}
+	}
+	slog.Warn("a new database is not in incremental auto-vacuum mode, so its free pages will not be given back in slices",
+		"path", path, "mode", mode,
+		"detail", "set maintenance.compact to convert to rewrite it into incremental mode")
 }

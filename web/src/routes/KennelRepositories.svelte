@@ -642,7 +642,9 @@
         />
       </FilterBar>
 
-      <p class="scope">
+      <!-- Which repositories the list leaves out, and the way to show them: a
+           filter in effect, so a focus view keeps it. -->
+      <p class="scope" data-focus-keep>
         {#if activeOnly}
           Showing repositories with a job in the last 30 days (fewer if this fleet keeps its jobs
           for less).
@@ -736,7 +738,7 @@
     min-height: var(--z-space-8);
     padding: 0 var(--z-space-3);
     border: var(--z-border-width) solid var(--z-border);
-    border-radius: var(--z-radius-full);
+    border-radius: var(--z-radius-md);
     background: var(--z-surface);
     color: var(--z-text-muted);
     font-family: inherit;

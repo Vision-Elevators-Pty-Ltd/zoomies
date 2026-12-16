@@ -43,6 +43,9 @@ const FeatureElasticMemory = "elastic-memory"
 // safe but would read on the controller as a fill that failed on every host.
 const FeatureToolCacheFill = "tool-cache-fill"
 
+// FeatureCacheMaintenance advertises idle cleanup and storage measurements.
+const FeatureCacheMaintenance = "cache-maintenance"
+
 // FeatureHostCheck is advertised by an agent that understands TaskCheckHost,
 // and only where its own monitor can run the OS checks: a native Linux agent.
 // An agent in a container only re-reads a report another unit writes, and
@@ -63,6 +66,20 @@ const FeatureTmpfs = "tmpfs"
 // containers are given half each, which is safe and invisible -- the pool says 80%
 // and the daemon it asked for is given 50%.
 const FeatureDaemonShare = "daemon-share"
+
+// FeaturePairSize is advertised by an agent that divides a docker-in-docker pool's
+// typed size between the runner and its daemon when the pool says the figure is
+// the pair's (resources.pair_size). An older agent gives both containers the whole
+// figure whatever the pool says, so the pair holds it twice; the controller then
+// records the runner as not pair-sized and charges it twice, and
+// pool.pair_size_unsupported names the hosts.
+const FeaturePairSize = "pair-size"
+
+// FeatureMergeWorker is advertised by an agent whose container backend can run
+// the bounded Git worker image. An older agent reports the kind it does not know
+// as a failed task, so the controller asks for this flag before it queues a
+// merge and never starts one that no host can carry out.
+const FeatureMergeWorker = "merge-worker"
 
 // FeatureDinDSharedLimit is advertised by an agent that holds a docker-in-docker
 // pair to its pool's typed size between them, under one parent cgroup. An older
@@ -87,6 +104,13 @@ const FeatureDevicesOnly = store.FeatureDevicesOnly
 // the flag before it queues one and an older agent is never sent a task it would
 // refuse.
 const FeatureSelfUpdate = "self-update"
+
+// ClaimToken is sent as the join token by an agent that was shipped inside a
+// machine with no credential, which is a machine the provider cannot push
+// anything into. It is not a credential: it asks the controller to identify the
+// machine by the name in the request and by the address the provider reports
+// for it, and to answer with a real single-use token only if the two agree.
+const ClaimToken = "claim"
 
 // JoinRequest redeems a short-lived join token and enrols a new host.
 type JoinRequest struct {
@@ -222,6 +246,29 @@ type HeartbeatRequest struct {
 	// old to say, all of which the controller reads alike: as a helper not yet
 	// installed. A word, never a sentence, because every role reads the card.
 	UpdateUnsupported string `json:"update_unsupported,omitempty"`
+	// Caches is what this host's cache services have done, one entry for each
+	// pool that has had one: cumulative for this agent process, so a reader
+	// takes differences and reads a fall as a restart, plus the bytes held now.
+	// It is telemetry and nothing acts on it. Absent when the host runs no
+	// service and from an agent too old to send it, which the controller reads
+	// alike; an older controller ignores it, so ProtocolVersion does not move.
+	Caches []backend.CacheStats `json:"caches,omitempty"`
+	// RegistryMirror is what this host's registry mirror has done, holds and has
+	// wrong with it: figures cumulative for this agent process, so a reader takes
+	// differences and reads a fall as a restart, the bytes held now, and a problem
+	// in one of a fixed set of words. Present whenever the mirror is on, even
+	// before a sidecar has used it; absent when it is off and from an agent too old
+	// to send it, which the controller reads alike. An older controller ignores
+	// it, so ProtocolVersion does not move.
+	RegistryMirror *backend.RegistryMirrorReport `json:"registry_mirror,omitempty"`
+	// DiskPause is set while the disk reserve (agent.disk.stop_free_gib) is
+	// holding this host's new runners back, and omitted otherwise, so a host that
+	// has recovered, or an agent that predates the field, clears it on the next
+	// beat. It carries numbers only: the controller words the problem itself. An
+	// older controller ignores it, so ProtocolVersion does not move.
+	DiskPause *DiskPause `json:"disk_pause,omitempty"`
+	// RequestImageProtection asks for the pool image pins immediately before housekeeping.
+	RequestImageProtection bool `json:"request_image_protection,omitempty"`
 }
 
 // UpdateStuck is what an agent found when the update helper on its host was not
@@ -277,6 +324,19 @@ type UpdateReport struct {
 	FinishedAt time.Time `json:"finished_at"`
 }
 
+// DiskPause is why the disk reserve is refusing new runners at this beat.
+type DiskPause struct {
+	// FreeGiB is the free space on the work directory's filesystem. It is zero
+	// when Unmeasured is true.
+	FreeGiB float64 `json:"free_gib"`
+	// ReserveGiB is agent.disk.stop_free_gib, the line FreeGiB is below.
+	ReserveGiB float64 `json:"reserve_gib"`
+	// Unmeasured is true when the disk could not be measured at all. A reserve
+	// that waved work through when it could not see the disk would fail exactly
+	// when it is needed, so an unmeasurable disk pauses too.
+	Unmeasured bool `json:"unmeasured,omitempty"`
+}
+
 // RuntimeReport is the agent's runtime cooldown as it stands at this beat.
 type RuntimeReport struct {
 	// Failures is how many runtime failures in a row, capped at five.
@@ -302,6 +362,12 @@ const (
 
 // HeartbeatResponse tells the agent whether the controller still recognises it.
 type HeartbeatResponse struct {
+	// Absence means the controller could not confirm pool image protection.
+	ImageProtection []string `json:"image_protection,omitempty"`
+	// CachePolicies refreshes idle-time limits even when no runner is placed.
+	// Nil from an older controller disables maintenance rather than authorising
+	// deletion under settings the controller no longer confirms.
+	CachePolicies []backend.CachePolicy `json:"cache_policies,omitempty"`
 	// MutationsPaused preserves observed workloads during fenced recovery.
 	MutationsPaused bool `json:"mutations_paused,omitempty"`
 	OK              bool `json:"ok"`
@@ -337,6 +403,12 @@ type HeartbeatResponse struct {
 	// previous boost to its base, so a controller downgrade cannot strand a
 	// job at a stale quota. Older agents ignore this additive field.
 	ElasticCPU []ElasticCPUDirective `json:"elastic_cpu,omitempty"`
+	// DinDStartsAtOnce is how many docker-in-docker runners the agent may
+	// initialise at once on its DinD startup lane: scheduler.starts_under_pressure,
+	// so the agent admits as many as the scheduler sends it. Zero, from a
+	// controller too old to send it, is one, as it always was; older agents
+	// ignore this additive field and keep starting one at a time.
+	DinDStartsAtOnce int `json:"dind_starts_at_once,omitempty"`
 	// UpdateHeld says the controller did not record the Update this beat
 	// carried (it was fenced, or its store failed), so the agent sends it again
 	// on the next beat instead of taking it as delivered. Without it a failed
@@ -455,7 +527,8 @@ type RunnerReport struct {
 	// soon after, and these lines are the only evidence of what it said that
 	// outlives it; the controller keeps them on the job.
 	OutputTail []string `json:"output_tail,omitempty"`
-	// GitHubRunnerID is filled in once the runner has registered.
+	// GitHubRunnerID is no longer read: the controller asks GitHub which
+	// registration a runner has. It stays so the report's shape does not move.
 	GitHubRunnerID int64     `json:"github_runner_id,omitempty"`
 	ObservedAt     time.Time `json:"observed_at"`
 }
@@ -486,11 +559,18 @@ const (
 	// send the report back in the result. It names no runner and carries no
 	// spec, and nothing on the host is changed.
 	TaskCheckHost TaskKind = "check_host"
+	// TaskImageHousekeeping asks Docker to remove eligible old stock runner images.
+	TaskImageHousekeeping TaskKind = "image_housekeeping"
 	// TaskUpdateAgent asks the agent to replace its own binary with the release
 	// UpdateTag names and restart. It names no runner, and the outcome comes back
 	// as HeartbeatRequest.Update rather than as a result. The controller queues
 	// it only for a host that advertises FeatureSelfUpdate.
 	TaskUpdateAgent TaskKind = "update_agent"
+	// TaskMergeConflict asks the agent to run the bounded Git worker against one
+	// prepared repository and report the answer. It names no runner: the work is
+	// one three-way merge, and the repository comes from the controller rather
+	// than from GitHub, so the token that fetched it never leaves the controller.
+	TaskMergeConflict TaskKind = "merge_conflict"
 )
 
 // Task is one unit of work handed to an agent. Tasks are idempotent: the
@@ -533,10 +613,24 @@ type Task struct {
 	// URL, path or flag for a compromised controller to make an agent fetch.
 	UpdateID  string `json:"update_id,omitempty"`
 	UpdateTag string `json:"update_tag,omitempty"`
+	// MergeID names the attempt whose repository this task concerns, and
+	// MergeImage is the worker image to run against it. MergeAncestor, MergeBase
+	// and MergeHead are the commits the controller wrote into that repository,
+	// so the worker's request names the same three ids the controller checked.
+	//
+	// The repository's bytes are not here: the agent pulls them from the
+	// controller by MergeID, because a task that carried megabytes would make the
+	// queue unreadable.
+	MergeID       string `json:"merge_id,omitempty"`
+	MergeImage    string `json:"merge_image,omitempty"`
+	MergeAncestor string `json:"merge_ancestor,omitempty"`
+	MergeBase     string `json:"merge_base,omitempty"`
+	MergeHead     string `json:"merge_head,omitempty"`
 }
 
 // TaskResult reports the outcome of a task back to the controller.
 type TaskResult struct {
+	ImagesRemoved     int            `json:"images_removed,omitempty"`
 	StartupWait       *time.Duration `json:"startup_wait,omitempty"`
 	DinDReadyDuration *time.Duration `json:"dind_ready_duration,omitempty"`
 	// PrewarmCached distinguishes preparation reused on the host from work sent
@@ -599,6 +693,16 @@ type TaskResult struct {
 	CompletedAt    time.Time `json:"completed_at"`
 }
 
+// MergeRepository is one attempt's packed repository and the three commit ids
+// the worker's request names. The ids travel in headers rather than the body so
+// the body stays the gzipped tarball the worker unpacks.
+type MergeRepository struct {
+	Ancestor   string
+	Base       string
+	Head       string
+	Repository []byte
+}
+
 // TaskBatch is the response to a task poll.
 type TaskBatch struct {
 	Tasks []Task `json:"tasks"`
@@ -625,6 +729,18 @@ const (
 	PathResults   = "/api/v1/agent/results"
 	PathReport    = "/api/v1/agent/report"
 	PathLogs      = "/api/v1/agent/logs"
+	// PathMerge is one attempt's repository. A GET pulls it and a POST answers
+	// it, both by the id the merge_conflict task named.
+	PathMerge = "/api/v1/agent/merge"
+)
+
+// The headers that carry a merge's three pinned commit ids beside its tarball.
+// They are part of the wire contract: the body is the repository, not a
+// document that could hold them.
+const (
+	HeaderMergeAncestor = "X-Zoomies-Merge-Ancestor"
+	HeaderMergeBase     = "X-Zoomies-Merge-Base"
+	HeaderMergeHead     = "X-Zoomies-Merge-Head"
 )
 
 // DefaultPollWait is how long a task poll blocks before returning empty. It is

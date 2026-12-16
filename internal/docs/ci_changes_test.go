@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/eyupio/zoomies/internal/updates"
 )
 
 // changesScript is the shell that decides what CI runs for a change, taken
@@ -165,7 +167,7 @@ func TestCIRunsOnlyWhatAChangeCanAffect(t *testing.T) {
 	}
 }
 
-// runnerImageScript is the shell the images job runs to decide whether to build
+// runnerImageScript is the shell the image-plan job runs to decide whether to build
 // the runner images, taken out of ci.yml like the filter above. GitHub fills in
 // ${{ github.event_name }} before a shell sees the script, so it is filled in
 // here as a pull request.
@@ -182,12 +184,12 @@ func runnerImageScript(t *testing.T) string {
 	if err := yaml.Unmarshal([]byte(workflowFiles(t)["ci.yml"]), &wf); err != nil {
 		t.Fatalf("parsing ci.yml: %v", err)
 	}
-	for _, step := range wf.Jobs["images"].Steps {
+	for _, step := range wf.Jobs["image-plan"].Steps {
 		if step.ID == "changed" {
 			return strings.ReplaceAll(step.Run, "${{ github.event_name }}", "pull_request")
 		}
 	}
-	t.Fatal("ci.yml's images job has no step with the id changed")
+	t.Fatal("ci.yml's image-plan job has no step with the id changed")
 	return ""
 }
 
@@ -506,4 +508,150 @@ func TestTheFilterIsGivenTheBaseThatStepNames(t *testing.T) {
 	if _, perms := changesJob(t); perms["actions"] != "read" {
 		t.Errorf("the changes job asks for %v; listing a workflow's runs needs actions: read", perms)
 	}
+}
+
+// ciNeeds reads each ci.yml job's needs, which GitHub lets be a single name or
+// a list.
+func ciNeeds(t *testing.T) map[string][]string {
+	t.Helper()
+	var wf struct {
+		Jobs map[string]struct {
+			Needs any `yaml:"needs"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(workflowFiles(t)["ci.yml"]), &wf); err != nil {
+		t.Fatalf("parsing ci.yml: %v", err)
+	}
+	out := map[string][]string{}
+	for name, job := range wf.Jobs {
+		switch n := job.Needs.(type) {
+		case string:
+			out[name] = []string{n}
+		case []any:
+			for _, v := range n {
+				if s, ok := v.(string); ok {
+					out[name] = append(out[name], s)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// reaches reports whether job is waited on, directly or through other jobs, by
+// from.
+func reaches(needs map[string][]string, from, job string) bool {
+	seen := map[string]bool{}
+	var walk func(string) bool
+	walk = func(n string) bool {
+		for _, dep := range needs[n] {
+			if dep == job {
+				return true
+			}
+			if !seen[dep] {
+				seen[dep] = true
+				if walk(dep) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(from)
+}
+
+// A host upgrades itself when the dev binaries change, and `zoomies upgrade`
+// pulls the runner images it already holds as it does. With the binaries
+// published first, a host could finish upgrading in the minutes before the
+// runner image was rebuilt, pull the one about to be replaced, and keep it:
+// that is how a pool moved back onto :dev started a runner two builds old. So
+// the order is the runner images, then the controller, agent and Git worker
+// images, then the binaries, and each step has to wait for the one before it.
+func TestTheDevChannelPublishesRunnerImagesThenImagesThenBinaries(t *testing.T) {
+	needs := ciNeeds(t)
+	for _, tc := range []struct{ later, earlier string }{
+		{"runner-manifests", "runner-images"},
+		{"images", "runner-manifests"},
+		{"images", "runner-images"},
+		{"dev-binaries", "images"},
+		{"dev-binaries", "runner-manifests"},
+	} {
+		if !reaches(needs, tc.later, tc.earlier) {
+			t.Errorf("ci.yml's %s does not wait for %s, so the dev channel is not published in the order that keeps a host from pulling a runner image that is about to be replaced", tc.later, tc.earlier)
+		}
+	}
+	// The other way round would be a cycle GitHub refuses, or the old order.
+	for _, tc := range []struct{ earlier, later string }{
+		{"runner-images", "dev-binaries"},
+		{"runner-images", "images"},
+		{"runner-manifests", "images"},
+	} {
+		if reaches(needs, tc.earlier, tc.later) {
+			t.Errorf("ci.yml's %s waits for %s, which is the order the dev channel moved away from", tc.earlier, tc.later)
+		}
+	}
+}
+
+// A controller on a build from main sends its hosts to the dev channel, which
+// cannot be asked for a commit, so the controller holds them until the release's
+// notes name its build. That line is the word that the build is complete, so it
+// is written after every file is up and verified, and an existing release keeps
+// the line it has until then: a line written first would name a build whose
+// binaries are still being replaced.
+func TestTheDevReleaseNamesItsBuildOnlyAfterEveryFileIsUp(t *testing.T) {
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(workflowFiles(t)["ci.yml"]), &wf); err != nil {
+		t.Fatalf("parsing ci.yml: %v", err)
+	}
+	var run string
+	var env map[string]string
+	for _, step := range wf.Jobs["dev-binaries"].Steps {
+		if step.Name == "Publish the dev release" {
+			run, env = step.Run, step.Env
+		}
+	}
+	if run == "" {
+		t.Fatal("ci.yml's dev-binaries has no step named Publish the dev release")
+	}
+	if got := env["BUILD"]; got != "${{ steps.build.outputs.version }}" {
+		t.Errorf("BUILD = %q, want the version the binaries were stamped with", got)
+	}
+
+	line := updates.ChannelBuildPrefix + "%s"
+	named := strings.Index(run, line)
+	verified := strings.Index(run, "the dev release is missing")
+	if named < 0 {
+		t.Fatalf("the publish step never writes a %q line into the notes, so the controller never learns the channel holds its build", line)
+	}
+	if verified < 0 || named < verified {
+		t.Errorf("the notes name the build before the files are verified, so a controller could send hosts to a channel still being replaced")
+	}
+	if got := ciNotesNaming(run); got != 1 {
+		t.Errorf("%d commands write the notes, want 1: the early edit of an existing release must leave them alone", got)
+	}
+	// What CI writes is what the controller reads.
+	notes := fmt.Sprintf("Rolling development build.\n\n%s\n", line)
+	notes = strings.Replace(notes, "%s", "main-sha-d49e8bf4", 1)
+	if got := updates.ChannelBuild(notes); got != "main-sha-d49e8bf4" {
+		t.Errorf("the controller reads %q from the notes CI writes, want main-sha-d49e8bf4", got)
+	}
+}
+
+// ciNotesNaming counts the commands that edit an existing release's notes.
+func ciNotesNaming(run string) int {
+	n := 0
+	for _, l := range strings.Split(run, "\n") {
+		if strings.Contains(l, "gh release edit") && strings.Contains(l, "--notes") {
+			n++
+		}
+	}
+	return n
 }

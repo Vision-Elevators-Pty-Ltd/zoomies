@@ -1,10 +1,9 @@
 ---
+layout: hub
 icon: material/book-open-page-variant-outline
 title: "Zoomies documentation: choose your starting point"
 description: >-
-  Learn the basics, run your first GitHub Actions job, operate a runner fleet
-  and use Eli or MCP to diagnose builds. Find advanced configuration, CLI,
-  API and monitoring references.
+  Learn the basics, run your first GitHub Actions job, operate a runner fleet and diagnose builds with Eli or MCP, plus advanced configuration and references.
 ---
 
 # Start here
@@ -70,6 +69,7 @@ can publish a fix and watch CI after you configure and authorise repairs.
 | --- | --- | --- |
 | Install on one Linux machine | [Quick start](quickstart.md) | A manually triggered job completes and its runner is removed. |
 | Deploy the controller with a file | [Docker Compose](compose.md) or [PaaS](paas.md) | Claim the instance, connect GitHub and create a pool. |
+| Have the controller hosted for me | [Zoomies Cloud](cloud.md) | Your hosted controller is upgraded and backed up; a joined machine takes a job. |
 | Add a machine | [Hosts and pools](hosts-and-pools.md#adding-a-host) | The host checks in and an eligible pool can place a runner there. |
 | Use a private home or office host | [Private hosts with Tailcat](private-hosts.md) | The agent joins through the private connection and reports capacity. |
 | Move existing workflows | [Migration](migration.md) | Review a diff, run one migrated workflow, then expand. |

@@ -1,3 +1,5 @@
+-- Only for the legacy Vision 1.4.1 series. These scripts cannot undo the
+-- upstream 1.4.7 migrations. Restore the pre-upgrade database for that rollback.
 -- Takes a database back from 1.4.1-vision.10 to the schema 1.4.1-vision.9 (and
 -- vision.8) can open: removes the column migration 0135 added and its row in the
 -- migration ledger. A build refuses a database whose ledger names a migration it

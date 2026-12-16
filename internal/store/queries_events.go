@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -236,10 +237,22 @@ func (s *Store) ApplyJob(ctx context.Context, j *Job, conditions ...JobCondition
 				merged.Steps = j.Steps
 			}
 		}
-		if existing.State == JobWaiting && merged.State == JobQueued {
+		if existing.State == JobWaiting && (merged.State == JobQueued || merged.State == JobInProgress) {
 			// The deployment review ended and the job has actually entered
 			// the queue. Replayed deliveries cannot move this boundary again.
-			merged.QueuedAt = s.Now()
+			//
+			// "In progress" counts as well as "queued": deliveries can arrive
+			// out of order and the poller finds jobs the webhook never
+			// announced, so a held job's first news after its review can be that
+			// it is already running. When that is so, nothing says it queued any
+			// earlier than it started, and leaving the boundary where the review
+			// began would report the review as queue wait on a job the fleet
+			// picked up at once.
+			boundary := s.Now()
+			if merged.State == JobInProgress && j.StartedAt != nil {
+				boundary = *j.StartedAt
+			}
+			merged.QueuedAt = boundary
 		}
 		text := func(dst *string, v string) {
 			if v != "" && (current || *dst == "") {
@@ -599,6 +612,15 @@ type JobFilter struct {
 	// no job and leave none out.
 	Since *time.Time
 	Until *time.Time
+	// CompletedSince and CompletedUntil are the same half-open window over the
+	// instant a job finished, where Since and Until read the instant it was
+	// queued. A job still in hand has no such instant and is in no window. They
+	// exist because the activity charts count a job in the hour it finished: a
+	// list reached from one of their squares has to ask the same question, or a
+	// job queued in one hour and finished in the next lights a square and is
+	// missing from the list behind it.
+	CompletedSince *time.Time
+	CompletedUntil *time.Time
 	// ControllerVersions keeps the jobs stamped with one of these controller
 	// versions. UnknownVersion matches the jobs that were never stamped.
 	ControllerVersions []string
@@ -939,6 +961,17 @@ func jobWhere(f JobFilter, now time.Time) (string, []any) {
 	if f.Until != nil {
 		cond = append(cond, `queued_at < ?`)
 		args = append(args, ms(*f.Until))
+	}
+	// A job with no completed_at compares as NULL, which is neither at or after
+	// one instant nor before another, so a job still in hand is left out of a
+	// completion window without a clause of its own.
+	if f.CompletedSince != nil {
+		cond = append(cond, `completed_at >= ?`)
+		args = append(args, ms(*f.CompletedSince))
+	}
+	if f.CompletedUntil != nil {
+		cond = append(cond, `completed_at < ?`)
+		args = append(args, ms(*f.CompletedUntil))
 	}
 	if f.UnmatchedOnly {
 		cond = append(cond, `matched = 0 AND state = ? AND NOT `+hostedJobSQL("jobs"))
@@ -1297,7 +1330,8 @@ const AttentionWindow = 7 * 24 * time.Hour
 
 // attentionJobSQL keeps the unresolved inbox separate from failure history.
 // New attempts and runs replace the same job on a known branch; a cancelled,
-// skipped or neutral result is not evidence of a fix. GitHub observations can
+// skipped or neutral result is not evidence of a fix. A branch that has moved
+// to another commit takes its failures with it. GitHub observations can
 // also settle a run, but only failures older than that observation, so a new
 // failure is never hidden by a previous passing result. Missing run or branch
 // metadata is not a licence to guess which failure a newer job replaces.
@@ -1319,14 +1353,17 @@ func settledOnGitHubSQL(observation, jobs string) string {
 }
 
 // unreplacedJobSQL says that no later job has taken this one's place. A later
-// job does that in one of two ways, and each is its own NOT EXISTS: a later
-// attempt of the same run is found through idx_jobs_run, and a later run of the
-// same workflow on the same branch through idx_jobs_attention_branch. Joined
-// by an OR inside a single NOT EXISTS, SQLite could use neither and walked
-// every retained job with the same name in every repository, which took seconds
-// on a month of history and queued every other read behind it.
+// job does that in one of four ways, and each is its own NOT EXISTS: a later
+// attempt of the same run is found through idx_jobs_run, a later run of the
+// same workflow on the same branch through idx_jobs_attention_branch, and a
+// run of another commit on the branch, or a later attempt of the same
+// Dependabot update, through idx_jobs_branch_run. Joined by an OR inside a
+// single NOT EXISTS, SQLite could use none of them and walked every retained
+// job with the same name in every repository, which took seconds on a month of
+// history and queued every other read behind it.
 // TestTheAttentionFilterIsReadFromTheRunAndBranchIndexes holds the plan, and
-// TestSplittingTheReplacementTestKeepsTheSameJobs holds the meaning.
+// TestSplittingTheReplacementTestKeepsTheSameJobs holds the meaning of the
+// first two.
 func unreplacedJobSQL() string {
 	const countsAsReplacement = `(later.state != 'completed' OR later.conclusion NOT IN ('cancelled','skipped','neutral')
 				OR later.runner_fault != '' OR later.fault_kind != '')`
@@ -1343,7 +1380,83 @@ func unreplacedJobSQL() string {
 			AND later.workflow = jobs.workflow AND later.job_name = jobs.job_name
 			AND later.github_run_id != 0 AND later.github_run_id != jobs.github_run_id
 			AND later.queued_at > jobs.queued_at
-			AND ` + countsAsReplacement + `))`
+			AND ` + countsAsReplacement + `)
+	AND ` + branchNotMovedSQL() + `
+	AND ` + dependabotNotRetriedSQL(countsAsReplacement) + `)`
+}
+
+// branchNotMovedSQL says that the branch is still at the commit this job ran
+// on, as far as the jobs seen since can tell. A failure describes its commit;
+// once a run of another commit has started on the branch it describes code
+// that is no longer the branch's, and a workflow a path filter kept from
+// running again would otherwise leave it in the list until it aged out,
+// because nothing later ever takes the job's own place.
+//
+// "Since" is read from the run ids, which GitHub hands out in order, and not
+// from when a job was queued: an older commit's run goes on queueing its later
+// jobs after a newer commit has already failed, and a re-run of an old run
+// queues jobs days later under the id it always had. What the later job
+// concluded is not asked, because a cancelled run of a newer commit still shows
+// that the branch moved. A job that names no commit proves nothing either way.
+//
+// The price is the one an operator accepts with it: a path-filtered workflow
+// that is still broken leaves the list when the branch next moves, unfixed.
+//
+// A pull request's run names the branch the pull request comes from, and that
+// branch may be in a fork: a contributor's own "main" is not this repository's.
+// So a pull request's run shows that a branch moved only to a failure that was
+// itself a pull request's; otherwise anybody opening one from a fork's main
+// took the real failure on main off the list with nothing fixed.
+func branchNotMovedSQL() string {
+	return `NOT EXISTS (
+		SELECT 1 FROM jobs later
+		WHERE jobs.github_run_id != 0 AND jobs.head_branch != '' AND jobs.head_sha != ''
+			AND later.repo = jobs.repo AND later.head_branch = jobs.head_branch
+			AND later.github_run_id > jobs.github_run_id
+			AND later.head_sha != '' AND later.head_sha != jobs.head_sha
+			AND (later.run_event NOT IN ('pull_request', 'pull_request_target')
+				OR jobs.run_event IN ('pull_request', 'pull_request_target')))`
+}
+
+// dependabotNotRetriedSQL says that Dependabot has not tried this update again.
+//
+// Dependabot runs each update as a workflow named after the update and a number
+// of its own ("npm_and_yarn in /web for qs - Update #1702143823"), so no two
+// runs share a workflow name and the test for a later run of the same workflow
+// never matches: every attempt of an update that keeps failing stayed in the
+// list beside the last. The update is what comes before the number: the
+// ecosystem and directories, and whether it is a security update, which names
+// the dependencies it is for. That list grows from one attempt of a grouped
+// update to the next, so a later attempt is the same update when it still
+// names the first dependency this one did; an update for one dependency is
+// then replaced only by another for that dependency, not by its neighbour's.
+func dependabotNotRetriedSQL(countsAsReplacement string) string {
+	is, update, list := dependabotUpdateSQL("jobs")
+	laterIs, laterUpdate, laterList := dependabotUpdateSQL("later")
+	first := `substr(` + list + ` || ', ', 1, instr(` + list + ` || ', ', ', ') - 1)`
+	return `NOT EXISTS (
+		SELECT 1 FROM jobs later
+		WHERE jobs.github_run_id != 0 AND jobs.head_branch != '' AND ` + is + `
+			AND later.repo = jobs.repo AND later.head_branch = jobs.head_branch
+			AND later.github_run_id > jobs.github_run_id
+			AND ` + laterIs + ` AND ` + laterUpdate + ` = ` + update + `
+			AND instr(', ' || ` + laterList + ` || ', ', ', ' || ` + first + ` || ', ') > 0
+			AND ` + countsAsReplacement + `)`
+}
+
+// dependabotUpdateSQL reads a Dependabot run's workflow name: whether it is
+// one, which update it is (the name up to the number, cut after " for" on a
+// security update so the two kinds never compare equal), and the dependencies a
+// security update names, empty for a version update.
+func dependabotUpdateSQL(jobs string) (is, update, list string) {
+	name := jobs + `.workflow`
+	number := `instr(` + name + `, ' - Update #')`
+	deps := `instr(` + name + `, ' for ')`
+	security := `(` + deps + ` > 0 AND ` + deps + ` < ` + number + `)`
+	is = `(` + jobs + `.job_name = 'Dependabot' AND ` + number + ` > 0)`
+	update = `substr(` + name + `, 1, CASE WHEN ` + security + ` THEN ` + deps + ` + 4 ELSE ` + number + ` END)`
+	list = `(CASE WHEN ` + security + ` THEN substr(` + name + `, ` + deps + ` + 5, ` + number + ` - ` + deps + ` - 5) ELSE '' END)`
+	return is, update, list
 }
 
 // StatsSince counts the jobs behind the Overview.
@@ -1477,11 +1590,41 @@ func (s *Store) PruneJobs(ctx context.Context, before time.Time) (int64, error) 
 	return pruneInBatches(ctx, pruneJobBatch, pruneMaxBatches, func(ctx context.Context) (int64, error) {
 		var pruned int64
 		err := s.tx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM job_events WHERE job_id IN
-				(SELECT id FROM jobs WHERE `+old+` ORDER BY id LIMIT 500)`, ms(before), ms(before)); err != nil {
+			// The batch is chosen once. Nothing indexes "old", so choosing it is a
+			// walk of the table in key order until enough rows are found, and it
+			// used to be done twice, once for the timelines and once for the jobs,
+			// under the writer every other write is waiting for. The ids go back
+			// as one JSON array so the two deletes stay constant statements.
+			rows, err := tx.QueryContext(ctx, `SELECT id FROM jobs WHERE `+old+` ORDER BY id LIMIT `+strconv.Itoa(pruneJobBatch), ms(before), ms(before))
+			if err != nil {
 				return err
 			}
-			res, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE `+old+` ORDER BY id LIMIT 500)`, ms(before), ms(before))
+			var ids []string
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				ids = append(ids, id)
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if len(ids) == 0 {
+				return nil
+			}
+			batch, err := json.Marshal(ids)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM job_events WHERE job_id IN (SELECT value FROM json_each(?))`, string(batch)); err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id IN (SELECT value FROM json_each(?))`, string(batch))
 			if err != nil {
 				return err
 			}
@@ -1728,11 +1871,14 @@ func (s *Store) ListDeliveries(ctx context.Context, status string, limit int) ([
 	return out, rows.Err()
 }
 
-// CountFailedDeliveries returns how many deliveries failed since a cutoff.
-func (s *Store) CountFailedDeliveries(ctx context.Context, since time.Time) (int, error) {
+// CountDeliveriesWithStatus returns how many deliveries ended in a status
+// ('rejected' or 'error') since a cutoff. The two are told apart because they
+// point at different faults: a signature that did not verify, and a delivery
+// the controller could not finish.
+func (s *Store) CountDeliveriesWithStatus(ctx context.Context, status string, since time.Time) (int, error) {
 	var n int
 	err := s.read.QueryRowContext(ctx, `SELECT COUNT(*) FROM webhook_deliveries
-		WHERE status != 'accepted' AND received_at >= ?`, ms(since)).Scan(&n)
+		WHERE status = ? AND received_at >= ?`, status, ms(since)).Scan(&n)
 	return n, err
 }
 
@@ -1749,6 +1895,19 @@ func (s *Store) LastDeliveryAt(ctx context.Context) (time.Time, error) {
 // say -- is exactly the case the fallback poller exists for.
 func (s *Store) LastAcceptedDeliveryAt(ctx context.Context) (time.Time, error) {
 	return s.lastDeliveryAt(ctx, "accepted")
+}
+
+// LastLostDeliveryAt is when a delivery last reached this controller and was
+// not applied: refused, or failed part-way. A delivery that times out on its
+// way in ends as one of the two, so a recent one says deliveries are being
+// lost while others still arrive.
+func (s *Store) LastLostDeliveryAt(ctx context.Context) (time.Time, error) {
+	var v sql.NullInt64
+	err := s.read.QueryRowContext(ctx, `SELECT MAX(received_at) FROM webhook_deliveries WHERE status IN ('error', 'rejected')`).Scan(&v)
+	if err != nil || !v.Valid {
+		return time.Time{}, err
+	}
+	return at(v.Int64), nil
 }
 
 // InstallationsFreshSince returns the installations a webhook has verified for

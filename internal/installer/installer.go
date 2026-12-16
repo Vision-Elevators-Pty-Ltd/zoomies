@@ -34,7 +34,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/huh"
+	"charm.land/huh/v2"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/eyupio/zoomies/internal/auth"
@@ -1147,7 +1147,11 @@ func (p Plan) Review() []ReviewLine {
 	case p.GitHub.Skip:
 		out = append(out, ReviewLine{"github", "not now -- connect it later in the browser"})
 	case p.GitHub.Target != "":
-		out = append(out, ReviewLine{"github", p.GitHub.Target + " (" + string(p.GitHub.TargetType) + ")"})
+		kind := string(p.GitHub.TargetType)
+		if p.GitHub.accountType() == store.AccountUser {
+			kind = "personal account"
+		}
+		out = append(out, ReviewLine{"github", p.GitHub.Target + " (" + kind + ")"})
 	default:
 		out = append(out, ReviewLine{"github", "a new App, created in your browser"})
 	}
@@ -2165,7 +2169,7 @@ func (i *Installer) runInstall(ctx context.Context, p Plan) error {
 		return err
 	}
 
-	st, err := store.Open(ctx, store.Options{Path: p.DBPath})
+	st, err := store.Open(ctx, store.Options{Path: p.DBPath, PreMigrationKeep: cfg.Backup.PreMigrationKeep})
 	if err != nil {
 		return fmt.Errorf("installer: opening the database at %s: %w", p.DBPath, err)
 	}

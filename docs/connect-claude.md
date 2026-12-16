@@ -146,7 +146,7 @@ it may read source from and write notes to.
 
 The tools are the same ones [`zoomies mcp`](cli.md#zoomies-mcp) offers: reading
 jobs, runners, pools, hosts and logs, and, for an operator connection only,
-`rerun_job`, `drain_runner`, `update_pool` and `update_host` (a pool's scale, smallest runner, sidecar shares, folder placement and burst valves, and a host's capacity and runner sizes), and `apply_remedy`, which makes a change a problem proposes after the controller has priced it. An administrator can also switch on **Offer administrator tools over MCP** (`security.mcp_admin_tools`, off by default) under Settings, Security: an administrator connection is then offered `edit_host`, `clear_host_throttle`, `get_settings` and `update_settings`, which can rename, relabel and cordon a host and change the tuning settings, but never security, sign-in, GitHub, provider or database ones, nor the update mode and soak that decide whether, and how soon, Zoomies updates itself. Each call is the documented API route, run as
+`rerun_job`, `drain_runner`, `prewarm_pool`, `update_pool` and `update_host` (a pool's scale, smallest runner, sidecar shares, folder placement and burst valves, and a host's capacity and runner sizes), and `apply_remedy`, which makes a change a problem proposes after the controller has priced it. An administrator can also switch on **Offer administrator tools over MCP** (`security.mcp_admin_tools`, off by default) under Settings, Security: an administrator connection is then offered `edit_pool`, `edit_host`, `clear_host_throttle`, `get_settings` and `update_settings`, which can change a pool's image, pull policy and cache, rename, relabel and cordon a host and change the tuning settings, but never security, sign-in, GitHub, provider or database ones, nor the update mode and soak that decide whether, and how soon, Zoomies updates itself. Each call is the documented API route, run as
 your connection, so it meets the same role check and writes the same audit row
 as the CLI would.
 
@@ -297,6 +297,12 @@ call them:
   away on it, and its disk. A measurement a host did not make is absent rather
   than zero, which is how a host that stopped reporting is told from an idle
   one.
+* `controller_load` is where the controller's own time goes since it started: its
+  loops step by step and its busiest route groups, longest first, with the
+  machine it runs on and the share of that machine's CPU the controller process
+  itself used. Read it when that machine is busy and the question is whether it
+  is Zoomies. The times are elapsed time and not CPU, and it names the loop and
+  not the function, which a CPU profile does.
 * `runner_timeline` is one runner's states and when it moved through each, while
   the runner exists.
 * `list_workflow_runs` is runs rather than jobs: one row per run, as GitHub's
@@ -336,8 +342,8 @@ next: k3f9a2.1207
 
 Passing each answer's `next` back keeps following the fleet, and `kinds` and
 `topic` narrow what counts as a change. With no `kinds`, a wait is for every
-kind of event that says the fleet changed. It leaves out six: `stats` and
-`kennel.summary`, which move as time passes; `host.updated`, which moves on
+kind of event that says the fleet changed. It leaves out seven: `stats`,
+`kennel.summary` and `controller.machine`, which move as time passes; `host.updated`, which moves on
 every heartbeat, and `updates.updated`, which moves as a soak counts down,
 though both also carry real changes (a host cordoned, throttled or back after
 going quiet, and a new release); and `audit` and `webhook.delivery`, which are

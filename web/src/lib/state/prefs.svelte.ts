@@ -9,7 +9,14 @@
  */
 
 import { getOwnPreferences, replaceOwnPreferences } from '../api/client';
-import type { TableLayoutPreference } from '../api/types';
+import type { PanelPreferences, TableLayoutPreference } from '../api/types';
+import {
+  DEFAULT_LAYOUT,
+  OVERVIEW_PANELS,
+  isDefaultLayout,
+  readPanelLayout,
+  type PanelLayout,
+} from '../overview/panels';
 import { bandSettingsDocument, readBandSettings } from '../bands/settings';
 import {
   DEFAULT_STATUS_STYLE,
@@ -27,7 +34,6 @@ import {
 } from './logo-treatment';
 import { defaultBandSize, type BandPage, type BandSize } from '../bands/pages';
 import { ALL_BAND_PAGES } from '../bands/scope';
-import { DEFAULT_BAND_LOGO_SIZE, isBandLogoSize, type BandLogoSize } from '../bands/band-logo';
 import { storage } from './storage';
 
 const PREFS_KEY = 'zoomies.prefs';
@@ -174,18 +180,16 @@ interface StoredPrefs {
    * who never chose.
    */
   bandSizes?: Record<string, string>;
-  /** Whether the dog is drawn in the band. Off by default, and the default for every page. */
-  bandLogo?: boolean;
-  /** How large the dog in the band is drawn; `auto` follows the band's size. */
-  bandLogoSize?: BandLogoSize;
+  /** Whether a band's picture is drawn beside its sentence. On by default. */
+  bandPicture?: boolean;
+  /** Pages whose picture is drawn or hidden against the default above. */
+  bandPicturePages?: Record<string, boolean>;
   /**
-   * Pages whose dog is drawn or hidden against the default above. The exception,
-   * as `hiddenBands` is, so a page keeps following the default until it is told
-   * otherwise and a default that moves later reaches everyone who never chose.
+   * How this browser arranged each page's panels, by page, as the account
+   * document carries it. Read forgivingly, like the bands: a panel this build
+   * no longer has is dropped and one it gained is drawn in its default place.
    */
-  bandLogoPages?: Record<string, boolean>;
-  /** Pages whose dog size is not the default above. */
-  bandLogoSizes?: Record<string, string>;
+  panelLayouts?: Record<string, unknown>;
 }
 
 /** The quick ranges the activity matrix offers, as the buttons name them. */
@@ -228,6 +232,34 @@ function load(): StoredPrefs {
   }
 }
 
+import { PANEL_PAGES, type PanelPage } from './panel-pages';
+import { pinShown, shownAfterUpgrade } from './grid-defaults';
+import { panelLayoutsAfterSync } from './panel-sync';
+export type { PanelPage } from './panel-pages';
+
+/** The layouts a stored or received document describes, for the pages this build can arrange. */
+function readPanelLayouts(raw: unknown): Partial<Record<PanelPage, PanelLayout>> {
+  const out: Partial<Record<PanelPage, PanelLayout>> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const page of PANEL_PAGES) {
+    const entry = (raw as Record<string, unknown>)[page];
+    if (entry === undefined) continue;
+    const layout = readPanelLayout(entry, OVERVIEW_PANELS);
+    if (!isDefaultLayout(layout)) out[page] = layout;
+  }
+  return out;
+}
+
+/** The document the account keeps: only the pages somebody arranged. */
+function panelLayoutsDocument(layouts: Partial<Record<PanelPage, PanelLayout>>): PanelPreferences {
+  const out: PanelPreferences = {};
+  for (const page of PANEL_PAGES) {
+    const layout = layouts[page];
+    if (layout) out[page] = { order: [...layout.order], hidden: [...layout.hidden] };
+  }
+  return out;
+}
+
 /** The row counts a grid offers. */
 export const PAGE_SIZES = [25, 50, 100, 200] as const;
 export const DEFAULT_PAGE_SIZE = 50;
@@ -246,10 +278,9 @@ class Prefs {
   #logoTreatment = $state<LogoTreatment>(DEFAULT_LOGO_TREATMENT);
   #hiddenBands = $state<BandPage[]>([]);
   #bandSizes = $state<Partial<Record<BandPage, BandSize>>>({});
-  #bandLogo = $state(false);
-  #bandLogoSize = $state<BandLogoSize>(DEFAULT_BAND_LOGO_SIZE);
-  #bandLogoPages = $state<Partial<Record<BandPage, boolean>>>({});
-  #bandLogoSizes = $state<Partial<Record<BandPage, BandLogoSize>>>({});
+  #bandPicture = $state(true);
+  #bandPicturePages = $state<Partial<Record<BandPage, boolean>>>({});
+  #panelLayouts = $state<Partial<Record<PanelPage, PanelLayout>>>({});
   #accountSync = false;
   // Counts the syncs begun and the accounts disconnected, so a read of the
   // account that is overtaken by a sign-out, or by another account's sign-in,
@@ -292,18 +323,34 @@ class Prefs {
     const bands = readBandSettings({
       hidden: stored.hiddenBands,
       sizes: stored.bandSizes,
-      logo: stored.bandLogo,
-      logo_size: stored.bandLogoSize,
-      logo_pages: stored.bandLogoPages,
-      logo_sizes: stored.bandLogoSizes,
+      picture: stored.bandPicture,
+      picture_pages: stored.bandPicturePages,
     });
     this.#hiddenBands = bands.hidden;
     this.#bandSizes = bands.sizes;
-    this.#bandLogo = bands.logo;
-    this.#bandLogoSize = bands.logoSize;
-    this.#bandLogoPages = bands.logoPages;
-    this.#bandLogoSizes = bands.logoSizes;
+    this.#bandPicture = bands.picture;
+    this.#bandPicturePages = bands.picturePages;
+    this.#panelLayouts = readPanelLayouts(stored.panelLayouts);
     this.#applyNav();
+  }
+
+  /** How this person arranged a page's panels; the default where they never did. */
+  panelLayout(page: PanelPage): PanelLayout {
+    return this.#panelLayouts[page] ?? DEFAULT_LAYOUT;
+  }
+
+  setPanelLayout(page: PanelPage, layout: PanelLayout): void {
+    const next = { ...this.#panelLayouts };
+    // The default is an absence, as a band's default cut is, so a default that
+    // moves later reaches everyone who never arranged the page.
+    if (isDefaultLayout(layout)) delete next[page];
+    else next[page] = readPanelLayout(layout, OVERVIEW_PANELS);
+    this.#panelLayouts = next;
+    this.#persist();
+  }
+
+  resetPanelLayout(page: PanelPage): void {
+    this.setPanelLayout(page, DEFAULT_LAYOUT);
   }
 
   /** How Eli answers this person. */
@@ -424,22 +471,28 @@ class Prefs {
         this account; a browser with no previous account keeps its choices and
         is what the first save carries.
       */
+      // The panel layouts: the account's where it has a document, and
+      // otherwise cleared on any browser an account has used, because the
+      // document carries no `panels` at the default and that is what a reset
+      // made in another browser looks like from here (panel-sync.ts).
+      this.#panelLayouts = panelLayoutsAfterSync(
+        this.#panelLayouts,
+        remote.panels ? readPanelLayouts(remote.panels) : undefined,
+        previous ?? undefined,
+        userID,
+      );
       if (remote.bands) {
         const bands = readBandSettings(remote.bands);
         this.#hiddenBands = bands.hidden;
         this.#bandSizes = bands.sizes;
-        this.#bandLogo = bands.logo;
-        this.#bandLogoSize = bands.logoSize;
-        this.#bandLogoPages = bands.logoPages;
-        this.#bandLogoSizes = bands.logoSizes;
+        this.#bandPicture = bands.picture;
+        this.#bandPicturePages = bands.picturePages;
       } else if (previous && previous !== userID) {
         const bands = readBandSettings({});
         this.#hiddenBands = bands.hidden;
         this.#bandSizes = bands.sizes;
-        this.#bandLogo = bands.logo;
-        this.#bandLogoSize = bands.logoSize;
-        this.#bandLogoPages = bands.logoPages;
-        this.#bandLogoSizes = bands.logoSizes;
+        this.#bandPicture = bands.picture;
+        this.#bandPicturePages = bands.picturePages;
       }
       if (Object.keys(layouts).length > 0) {
         // The server document is a replacement, not an overlay. Clearing the
@@ -504,6 +557,18 @@ class Prefs {
     return !this.hiddenColumns(gridId).includes(columnId);
   }
 
+  /**
+   * A grid arranged before one of its columns became hidden by default keeps
+   * that column: the grid names them on its first mount after the upgrade
+   * (grid-defaults.ts says why the grid, and why once).
+   */
+  upgradeShownColumns(gridId: string, hiddenByDefault: readonly string[]): void {
+    const shown = shownAfterUpgrade(this.#grids[gridId], hiddenByDefault);
+    if (!shown) return;
+    this.#grids = { ...this.#grids, [gridId]: { ...this.#grids[gridId], shown } };
+    this.#persist();
+  }
+
   setColumnVisible(
     gridId: string,
     columnId: string,
@@ -524,7 +589,7 @@ class Prefs {
   }
 
   setHiddenColumns(gridId: string, hidden: string[]): void {
-    this.#grids = { ...this.#grids, [gridId]: { ...this.#grids[gridId], hidden } };
+    this.#grids = { ...this.#grids, [gridId]: { ...pinShown(this.#grids[gridId]), hidden } };
     this.#persist();
   }
 
@@ -545,7 +610,7 @@ class Prefs {
 
   setColumnWidth(gridId: string, columnId: string, width: number): void {
     if (!Number.isFinite(width) || width <= 0) return;
-    const current = this.#grids[gridId] ?? {};
+    const current = pinShown(this.#grids[gridId]);
     this.#grids = {
       ...this.#grids,
       [gridId]: {
@@ -578,7 +643,7 @@ class Prefs {
   }
 
   setColumnOrder(gridId: string, order: readonly string[]): void {
-    const current = this.#grids[gridId] ?? {};
+    const current = pinShown(this.#grids[gridId]);
     this.#grids = { ...this.#grids, [gridId]: { ...current, order: [...order] } };
     this.#persist();
   }
@@ -650,103 +715,44 @@ class Prefs {
     this.#persist();
   }
 
-  /** Whether this page's band draws the dog. */
-  bandLogoShown(page: BandPage): boolean {
-    return this.#bandLogoPages[page] ?? this.#bandLogo;
+  /** Whether this page's band draws its picture (the punch card, the slot map). */
+  bandPictureShown(page: BandPage): boolean {
+    return this.#bandPicturePages[page] ?? this.#bandPicture;
   }
 
-  setBandLogoShown(page: BandPage, shown: boolean): void {
-    this.applyBandLogoShown([page], shown);
-  }
-
-  applyBandLogoShown(pages: readonly BandPage[], shown: boolean): void {
-    const next = { ...this.#bandLogoPages };
-    for (const page of pages) {
-      if (shown === this.#bandLogo) delete next[page];
-      else next[page] = shown;
-    }
-    this.#bandLogoPages = next;
+  setBandPictureShown(page: BandPage, shown: boolean): void {
+    const next = { ...this.#bandPicturePages };
+    if (shown === this.#bandPicture) delete next[page];
+    else next[page] = shown;
+    this.#bandPicturePages = next;
     this.#persist();
   }
 
-  /** The size of this page's dog, which follows the default until it is told otherwise. */
-  bandLogoSizeFor(page: BandPage): BandLogoSize {
-    return this.#bandLogoSizes[page] ?? this.#bandLogoSize;
+  /** Whether this page's picture differs from the default set in Appearance. */
+  bandPictureCustom(page: BandPage): boolean {
+    return page in this.#bandPicturePages;
   }
 
-  setBandLogoSizeFor(page: BandPage, size: BandLogoSize): void {
-    this.applyBandLogoSize([page], size);
-  }
-
-  applyBandLogoSize(pages: readonly BandPage[], size: BandLogoSize): void {
-    const next = { ...this.#bandLogoSizes };
-    for (const page of pages) {
-      if (size === this.#bandLogoSize) delete next[page];
-      else next[page] = size;
-    }
-    this.#bandLogoSizes = next;
+  /** Put one page's picture back on the default set in Appearance. */
+  clearBandPictureOverride(page: BandPage): void {
+    const next = { ...this.#bandPicturePages };
+    delete next[page];
+    this.#bandPicturePages = next;
     this.#persist();
   }
 
   /**
-   * Both halves of the dog in one save: the band's own control asks whether it
-   * is drawn and how large, and applying that as two writes would put a
-   * half-made choice on the account and repaint the band twice.
+   * The pictures' default. As with the dog, setting it is a choice for every
+   * page: the switch says "Show the picture in the band", and a page that kept
+   * its own answer would make that a lie.
    */
-  applyBandLogo(pages: readonly BandPage[], logo: { shown: boolean; size: BandLogoSize }): void {
-    const shown = { ...this.#bandLogoPages };
-    const sizes = { ...this.#bandLogoSizes };
-    for (const page of pages) {
-      if (logo.shown === this.#bandLogo) delete shown[page];
-      else shown[page] = logo.shown;
-      if (logo.size === this.#bandLogoSize) delete sizes[page];
-      else sizes[page] = logo.size;
-    }
-    this.#bandLogoPages = shown;
-    this.#bandLogoSizes = sizes;
-    this.#persist();
+  get bandPicture(): boolean {
+    return this.#bandPicture;
   }
 
-  /** Whether this page's dog differs from the default set in Appearance. */
-  bandLogoCustom(page: BandPage): boolean {
-    return page in this.#bandLogoPages || page in this.#bandLogoSizes;
-  }
-
-  /** Put one page's dog back on the default set in Appearance. */
-  clearBandLogoOverride(page: BandPage): void {
-    const shown = { ...this.#bandLogoPages };
-    const sizes = { ...this.#bandLogoSizes };
-    delete shown[page];
-    delete sizes[page];
-    this.#bandLogoPages = shown;
-    this.#bandLogoSizes = sizes;
-    this.#persist();
-  }
-
-  /**
-   * The dog's default. Setting it is a choice for every page, not a new default
-   * for pages that have not chosen: the switch says "Show the logo in the
-   * band", and a page that quietly kept the old answer would make it a lie.
-   */
-  get bandLogo(): boolean {
-    return this.#bandLogo;
-  }
-
-  set bandLogo(value: boolean) {
-    this.#bandLogo = value;
-    this.#bandLogoPages = {};
-    this.#persist();
-  }
-
-  /** How large the dog in the band is drawn; `auto` follows the band's size. */
-  get bandLogoSize(): BandLogoSize {
-    return this.#bandLogoSize;
-  }
-
-  set bandLogoSize(value: BandLogoSize) {
-    if (!isBandLogoSize(value)) return;
-    this.#bandLogoSize = value;
-    this.#bandLogoSizes = {};
+  set bandPicture(value: boolean) {
+    this.#bandPicture = value;
+    this.#bandPicturePages = {};
     this.#persist();
   }
 
@@ -810,10 +816,9 @@ class Prefs {
         logoTreatment: this.#logoTreatment,
         hiddenBands: this.#hiddenBands,
         bandSizes: this.#bandSizes,
-        bandLogo: this.#bandLogo,
-        bandLogoSize: this.#bandLogoSize,
-        bandLogoPages: this.#bandLogoPages,
-        bandLogoSizes: this.#bandLogoSizes,
+        bandPicture: this.#bandPicture,
+        bandPicturePages: this.#bandPicturePages,
+        panelLayouts: this.#panelLayouts,
       } satisfies StoredPrefs),
     );
     this.#scheduleAccountSave();
@@ -843,11 +848,10 @@ class Prefs {
         bands: bandSettingsDocument({
           hidden: this.#hiddenBands,
           sizes: this.#bandSizes,
-          logo: this.#bandLogo,
-          logoSize: this.#bandLogoSize,
-          logoPages: this.#bandLogoPages,
-          logoSizes: this.#bandLogoSizes,
+          picture: this.#bandPicture,
+          picturePages: this.#bandPicturePages,
         }),
+        panels: panelLayoutsDocument(this.#panelLayouts),
       }).catch(() => {
         // The local copy is authoritative until the next successful sign-in;
         // a layout gesture should never turn into an error toast.

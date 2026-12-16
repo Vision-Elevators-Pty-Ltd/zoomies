@@ -33,13 +33,18 @@ import (
 // other resources are.
 var AssistantFleetTools = []string{
 	"fleet_status", "list_problems", "list_jobs", "get_job", "job_stats",
-	"list_runners", "list_pools", "list_hosts", "host_health", "label_advice",
+	"list_runners", "list_pools", "pool_performance", "list_hosts", "host_health", "label_advice",
 	"get_runner_log", "kennel_overview", "kennel_repository", "kennel_findings",
 	"list_providers", "provider_pairings", "list_machines", "get_catalog", "get_usage", "get_pr_delay", "get_retained_comparison", "get_checkout_preview", "get_cache_preview", "get_readiness_preview", "get_kennel_fix", "get_sharding_preview",
 	"recent_events", "wait_for_change", "scaling_decisions", "fleet_samples",
 	"host_samples", "runner_timeline", "list_workflow_runs",
 	"queue_wait_breakdown", "compare_periods", "host_pressure", "startup_failures", "recurring_failures",
 	"list_elis_repairs", "get_eli_repair",
+	// controller_load: where the controller's own time goes and how much of its
+	// machine's CPU it used. Fixed loop and route names, counts, timings and the
+	// machine's figures; nothing in it is written by a person. Held to a size that
+	// fits assistantToolResultBytes by loadSteps and loadAPIGroups.
+	"controller_load",
 }
 
 // What one question may cost in tools. Eli answers from what it looked at, and a

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_from": "",
+  "generated_from": "f8e7819f",
   "entries": [
     {
       "id": "agent.backend_missing",
@@ -69,6 +69,20 @@
       "fix": "Must be at least 1, or the host can never take a runner.",
       "verify": null,
       "setting": "agent.capacity",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-agent",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-agent"
+    },
+    {
+      "id": "agent.disk",
+      "kind": "problem",
+      "title": "agent.disk",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "A disk threshold is not a finite number of at least 0, or the warning percentage is above 100. The finding names the setting and its value.",
+      "fix": "A disk threshold is not a finite number of at least 0, or the warning percentage is above 100. The finding names the setting and its value.",
+      "verify": null,
+      "setting": "agent.disk",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-agent",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-agent"
     },
@@ -205,11 +219,12 @@
       "category": "configuration",
       "severity": "error",
       "detection": "static",
-      "detects": "Background preparation stagger is outside 0s–5m.",
-      "fix": "Use 30s by default, or 0s to disable, and restart agents.",
+      "detects": "Background preparation stagger is outside 0s–5m. Use 30s by default, or 0s to disable, and restart agents.",
+      "fix": "Background preparation stagger is outside 0s–5m. Use 30s by default, or 0s to disable, and restart agents.",
       "verify": null,
-      "docs_html": "https://zoomies.sh/problem-codes/#a-providers-preflight",
-      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#a-providers-preflight"
+      "setting": "agent.prewarm_jitter",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-agent",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-agent"
     },
     {
       "id": "agent.prewarm_timeout",
@@ -218,11 +233,12 @@
       "category": "configuration",
       "severity": "error",
       "detection": "static",
-      "detects": "Background preparation budget is outside 1s–15m.",
-      "fix": "Use 5m by default and restart agents.",
+      "detects": "Background preparation budget is outside 1s–15m. Use 5m by default and restart agents.",
+      "fix": "Background preparation budget is outside 1s–15m. Use 5m by default and restart agents.",
       "verify": null,
-      "docs_html": "https://zoomies.sh/problem-codes/#a-providers-preflight",
-      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#a-providers-preflight"
+      "setting": "agent.prewarm_timeout",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-agent",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-agent"
     },
     {
       "id": "agent.process_backend",
@@ -249,6 +265,20 @@
       "fix": "The process backend is running as root, so every job is root on the host.",
       "verify": null,
       "setting": "agent.backend",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-agent",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-agent"
+    },
+    {
+      "id": "agent.registry_mirror.max_bytes",
+      "kind": "problem",
+      "title": "agent.registry_mirror.max_bytes",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Must be 0 (the default of 10 GiB) or at least 1073741824 bytes (1 GiB); a smaller mirror would evict what it had just fetched.",
+      "fix": "Must be 0 (the default of 10 GiB) or at least 1073741824 bytes (1 GiB); a smaller mirror would evict what it had just fetched.",
+      "verify": null,
+      "setting": "agent.registry_mirror.max_bytes",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-agent",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-agent"
     },
@@ -562,6 +592,20 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
     {
+      "id": "backup.pre_migration_keep",
+      "kind": "problem",
+      "title": "backup.pre_migration_keep",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Must be at least 1. The copy taken before a migration is the one way back from an upgrade, and once the upgrade has run nothing can take it again, so keeping none is the controller deleting the rollback it has just made. Set it to 1 or more; the default is 2.",
+      "fix": "Must be at least 1. The copy taken before a migration is the one way back from an upgrade, and once the upgrade has run nothing can take it again, so keeping none is the controller deleting the rollback it has just made. Set it to 1 or more; the default is 2.",
+      "verify": null,
+      "setting": "backup.pre_migration_keep",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
       "id": "backup.remote_credentials",
       "kind": "problem",
       "title": "backup.remote_credentials",
@@ -735,6 +779,19 @@
       "detects": "An administrator has staged a restore from the Backups tab, and it is waiting for the controller to restart. Nothing has changed yet: the database is swapped when the next controller starts, before it opens anything, and the restored fleet comes back fenced. Restart the controller from the tab to apply it, or cancel it there.",
       "fix": "An administrator has staged a restore from the Backups tab, and it is waiting for the controller to restart. Nothing has changed yet: the database is swapped when the next controller starts, before it opens anything, and the restored fleet comes back fenced. Restart the controller from the tab to apply it, or cancel it there.",
       "verify": null,
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-pools-jobs-and-runners",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-pools-jobs-and-runners"
+    },
+    {
+      "id": "backup.unreadable",
+      "kind": "problem",
+      "title": "backup.unreadable",
+      "category": "capacity",
+      "severity": "warning",
+      "detection": "runtime",
+      "detects": "The backup directory holds one or more copies the service cannot read, and the entry names each with its path. This is usually a copy an earlier `sudo zoomies upgrade` left owned by root. The Backups tab lists it with the source `unknown`; it cannot be restored, verified or sent offsite, and retention leaves it alone, so it counts towards no limit and stays until somebody acts. As root, give it to the owner of the backup directory (`chown -R --reference=\u003cbackup directory\u003e \u003cpath\u003e`), or remove it if the copy is not wanted.",
+      "fix": "The backup directory holds one or more copies the service cannot read, and the entry names each with its path. This is usually a copy an earlier `sudo zoomies upgrade` left owned by root. The Backups tab lists it with the source `unknown`; it cannot be restored, verified or sent offsite, and retention leaves it alone, so it counts towards no limit and stays until somebody acts. As root, give it to the owner of the backup directory (`chown -R --reference=\u003cbackup directory\u003e \u003cpath\u003e`), or remove it if the copy is not wanted.",
+      "verify": "The entry goes on the next pass, and the Backups tab shows the copy with its real source.",
       "docs_html": "https://zoomies.sh/problem-codes/#runtime-pools-jobs-and-runners",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-pools-jobs-and-runners"
     },
@@ -1221,6 +1278,20 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
     },
     {
+      "id": "host.disk_reserve",
+      "kind": "problem",
+      "title": "host.disk_reserve",
+      "category": "reliability",
+      "severity": "warning",
+      "detection": "runtime",
+      "detects": "A host that is heartbeating has its disk reserve ([`agent.disk.stop_free_gib`](configuration.md#disk-reserve)) holding its new runners back: the free space on the filesystem holding `agent.work_dir` is below the reserve, or the agent could not measure it, which pauses too. The entry says which, with the figures. Runners already there carry on and finish. The host is healthy and its container runtime is not at fault; its backends show as unavailable only so that a controller older than this code stops placing work there. The reserve measures the work directory only, so it suits a host running the process backend.",
+      "fix": "A host that is heartbeating has its disk reserve ([`agent.disk.stop_free_gib`](configuration.md#disk-reserve)) holding its new runners back: the free space on the filesystem holding `agent.work_dir` is below the reserve, or the agent could not measure it, which pauses too. The entry says which, with the figures. Runners already there carry on and finish. The host is healthy and its container runtime is not at fault; its backends show as unavailable only so that a controller older than this code stops placing work there. The reserve measures the work directory only, so it suits a host running the process backend.",
+      "verify": "Free space on the host's work directory, or lower `agent.disk.stop_free_gib` on it. The next heartbeat clears this once the free space is back at or above the reserve, and the host takes runners again without an uncordon or a restart.",
+      "status_sentence": "A machine is short of disk, so it is taking no new jobs until it has room again.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
+    },
+    {
       "id": "host.duplicate_agent",
       "kind": "problem",
       "title": "host.duplicate_agent",
@@ -1290,6 +1361,20 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
     },
     {
+      "id": "host.low_disk",
+      "kind": "problem",
+      "title": "host.low_disk",
+      "category": "reliability",
+      "severity": "error",
+      "detection": "runtime",
+      "detects": "A connected, uncordoned host has spare slots but cannot place a runner of one or more enabled, matching pools because of disk. The scheduler's own ledger names each affected pool, its next runner's disk charge, free space, the host reserve, allocatable space and commitments to live runners. Other pools may still fit. Inspect disk use, reclaim unused images and build caches, review Zoomies pool caches or enlarge the work filesystem. Lower resources.disk_gb only when the jobs need less room. Running jobs continue; nothing is deleted automatically. Full hosts, unknown disk and pools the machine could never serve are not reported. The doctor's disk.space check is only a filesystem baseline and can pass while placement is refused.",
+      "fix": "A connected, uncordoned host has spare slots but cannot place a runner of one or more enabled, matching pools because of disk. The scheduler's own ledger names each affected pool, its next runner's disk charge, free space, the host reserve, allocatable space and commitments to live runners. Other pools may still fit. Inspect disk use, reclaim unused images and build caches, review Zoomies pool caches or enlarge the work filesystem. Lower resources.disk_gb only when the jobs need less room. Running jobs continue; nothing is deleted automatically. Full hosts, unknown disk and pools the machine could never serve are not reported. The doctor's disk.space check is only a filesystem baseline and can pass while placement is refused.",
+      "verify": "The host's Disk blocked state and problem clear automatically when its next runner fits; no restart or uncordon is needed.",
+      "status_sentence": "A machine has spare slots but too little disk for new runners of one or more pools.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
+    },
+    {
       "id": "host.memory_pool_exhausted",
       "kind": "problem",
       "title": "host.memory_pool_exhausted",
@@ -1340,6 +1425,20 @@
       "detects": "An update installed on a connected host takes effect only after it restarts, usually a newer kernel. It stays until the host has rebooted, whether or not anything is running on it. The entry says when there is no runner on the host, so it can be rebooted now. Otherwise it says to cordon the host and reboot it when `zoomies runners list --host \u003chost-id\u003e --state busy` shows nothing, because a runner kept warm for a pool waits for work and never finishes by itself, and a count of runners cannot tell it from one holding a job. Zoomies never reboots a host. It never reaches the public status page.",
       "fix": "An update installed on a connected host takes effect only after it restarts, usually a newer kernel. It stays until the host has rebooted, whether or not anything is running on it. The entry says when there is no runner on the host, so it can be rebooted now. Otherwise it says to cordon the host and reboot it when `zoomies runners list --host \u003chost-id\u003e --state busy` shows nothing, because a runner kept warm for a pool waits for work and never finishes by itself, and a count of runners cannot tell it from one holding a job. Zoomies never reboots a host. It never reaches the public status page.",
       "verify": "The host page stops showing a pending reboot after the host comes back, and the entry leaves the list.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
+    },
+    {
+      "id": "host.registry_mirror_degraded",
+      "kind": "problem",
+      "title": "host.registry_mirror_degraded",
+      "category": "reliability",
+      "severity": "warning",
+      "detection": "runtime",
+      "detects": "A host's agent says its [registry mirror](configuration.md#agentregistry_mirrorenabled-and-agentregistry_mirrormax_bytes-keep-what-the-sidecars-pull) is on and something is wrong with it, and an enabled pool that would be given the mirror could run there. The detail says which of six things it is: the agent runs in a container, the host has no shared folder to keep the mirror in, the mirror's own folder could not be written, the host's address on the sidecars' network was not found, the mirror could not listen or stopped listening, or Docker Hub has failed it for five minutes without a break. Nothing fails: the sidecars on that host pull from Docker Hub as they did before, only slower and against its limit. It is not raised for a pool that runs a sidecar image of its own, which is not given the mirror, or when no pool could use it.",
+      "fix": "A host's agent says its [registry mirror](configuration.md#agentregistry_mirrorenabled-and-agentregistry_mirrormax_bytes-keep-what-the-sidecars-pull) is on and something is wrong with it, and an enabled pool that would be given the mirror could run there. The detail says which of six things it is: the agent runs in a container, the host has no shared folder to keep the mirror in, the mirror's own folder could not be written, the host's address on the sidecars' network was not found, the mirror could not listen or stopped listening, or Docker Hub has failed it for five minutes without a break. Nothing fails: the sidecars on that host pull from Docker Hub as they did before, only slower and against its limit. It is not raised for a pool that runs a sidecar image of its own, which is not given the mirror, or when no pool could use it.",
+      "verify": "Fix the cause the detail names. The next runner that starts a sidecar tries again, and the next heartbeat clears this once the mirror is serving. Turn `agent.registry_mirror.enabled` off on the host to stop it for good.",
+      "status_sentence": "A machine is not keeping the container images its jobs pull, so jobs there download them again and may start slower.",
       "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
     },
@@ -1420,8 +1519,8 @@
       "category": "reliability",
       "severity": "warning",
       "detection": "runtime",
-      "detects": "One or more hosts have been stepped down after sustained pressure: CPU pinned with a runner no limit binds, a load average past twice the cores with CPU at 85% or more, or memory at the reserve. The entry carries each host's own sentence, how many of its slots it is left, which measurement did it, what the running jobs are getting (never less than half their CPU allocation), and that it lifts one step after five minutes of calm. Wait for it, lower the host's capacity or the pools' limits so its runners fit the machine, or lift it from the host card (**Lift the throttle**) once the cause is fixed; a cleared throttle comes back on the next heartbeat if the pressure is still there. A host that keeps being throttled has too many slots for its machine.",
-      "fix": "One or more hosts have been stepped down after sustained pressure: CPU pinned with a runner no limit binds, a load average past twice the cores with CPU at 85% or more, or memory at the reserve. The entry carries each host's own sentence, how many of its slots it is left, which measurement did it, what the running jobs are getting (never less than half their CPU allocation), and that it lifts one step after five minutes of calm. Wait for it, lower the host's capacity or the pools' limits so its runners fit the machine, or lift it from the host card (**Lift the throttle**) once the cause is fixed; a cleared throttle comes back on the next heartbeat if the pressure is still there. A host that keeps being throttled has too many slots for its machine.",
+      "detects": "One or more hosts have been stepped down after sustained pressure: CPU pinned with a runner no limit binds, a load average past twice the cores while the CPU is at least 85% busy, or memory at the reserve. The entry carries each host's own sentence, how many of its slots it is left, which measurement did it, what the running jobs are getting (never less than half their CPU allocation), and that it lifts one step after five minutes of calm. Wait for it, lower the host's capacity or the pools' limits so its runners fit the machine, or lift it from the host card (**Lift the throttle**) once the cause is fixed; a cleared throttle comes back on the next heartbeat if the pressure is still there. A host that keeps being throttled has too many slots for its machine.",
+      "fix": "One or more hosts have been stepped down after sustained pressure: CPU pinned with a runner no limit binds, a load average past twice the cores while the CPU is at least 85% busy, or memory at the reserve. The entry carries each host's own sentence, how many of its slots it is left, which measurement did it, what the running jobs are getting (never less than half their CPU allocation), and that it lifts one step after five minutes of calm. Wait for it, lower the host's capacity or the pools' limits so its runners fit the machine, or lift it from the host card (**Lift the throttle**) once the cause is fixed; a cleared throttle comes back on the next heartbeat if the pressure is still there. A host that keeps being throttled has too many slots for its machine.",
       "verify": "The host's card no longer shows it stepped down and `zoomies hosts list` shows its full slot count once pressure has eased.",
       "status_sentence": "A machine is busy enough that it is taking new jobs more slowly.",
       "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
@@ -1827,6 +1926,47 @@
       "setting": "log.level",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "maintenance.compact",
+      "kind": "problem",
+      "title": "maintenance.compact",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use `off`, `incremental` or `convert`.",
+      "fix": "Use `off`, `incremental` or `convert`.",
+      "verify": null,
+      "setting": "maintenance.compact",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "maintenance.compact_percent",
+      "kind": "problem",
+      "title": "maintenance.compact_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Must be between 1 and 99. It is the share of the database file that has to be free before the maintenance pass gives space back, and the share it leaves free for new rows to reuse, so 0 would mean never keeping any and 100 never acting. The default is 20.",
+      "fix": "Must be between 1 and 99. It is the share of the database file that has to be free before the maintenance pass gives space back, and the share it leaves free for new rows to reuse, so 0 would mean never keeping any and 100 never acting. The default is 20.",
+      "verify": null,
+      "setting": "maintenance.compact_free_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "maintenance.compact_skipped",
+      "kind": "problem",
+      "title": "maintenance.compact_skipped",
+      "category": "capacity",
+      "severity": "warning",
+      "detection": "runtime",
+      "detects": "`maintenance.compact` is `convert`, and the last scheduled maintenance pass did not rewrite the database into incremental auto-vacuum mode, or tried and failed. The entry carries the reason: the disk has less than twice the database's size free (the rewrite builds a second copy beside the first), no backup of this database from the last day exists (the rewrite holds the one writer, so everything that writes waits, and the backup is the way back if it goes wrong), or the rewrite itself failed. A failed rewrite leaves the original file as it was. Put right what it names and the next pass converts the database, or set `maintenance.compact` to `incremental` to stop asking; the entry goes as soon as the setting is changed.",
+      "fix": "`maintenance.compact` is `convert`, and the last scheduled maintenance pass did not rewrite the database into incremental auto-vacuum mode, or tried and failed. The entry carries the reason: the disk has less than twice the database's size free (the rewrite builds a second copy beside the first), no backup of this database from the last day exists (the rewrite holds the one writer, so everything that writes waits, and the backup is the way back if it goes wrong), or the rewrite itself failed. A failed rewrite leaves the original file as it was. Put right what it names and the next pass converts the database, or set `maintenance.compact` to `incremental` to stop asking; the entry goes as soon as the setting is changed.",
+      "verify": "`zoomies storage` shows the database at its new size and the last pass saying it converted.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-pools-jobs-and-runners",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-pools-jobs-and-runners"
     },
     {
       "id": "mcp_oauth.enabled",
@@ -2332,6 +2472,20 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-pools-jobs-and-runners"
     },
     {
+      "id": "pool.pair_size_unsupported",
+      "kind": "problem",
+      "title": "pool.pair_size_unsupported",
+      "category": "capacity",
+      "severity": "warning",
+      "detection": "runtime",
+      "detects": "A Docker-in-Docker pool says its typed size is the pair's (`pair_size`), and some of the hosts it can land on run an agent too old to divide it. A runner placed there is given the whole figure for each container, so the pair holds it twice and the host is charged for both. Upgrade the agent on those hosts, or point the pool at other hosts with its host selector until they are.",
+      "fix": "A Docker-in-Docker pool says its typed size is the pair's (`pair_size`), and some of the hosts it can land on run an agent too old to divide it. A runner placed there is given the whole figure for each container, so the pair holds it twice and the host is charged for both. Upgrade the agent on those hosts, or point the pool at other hosts with its host selector until they are.",
+      "verify": "After the agents are upgraded, the pool's page lists no host that cannot divide its size and the entry leaves the list.",
+      "status_sentence": "Some machines give both containers of a Docker-in-Docker runner the pool's whole typed size, until their agent is upgraded.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-pools-jobs-and-runners",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-pools-jobs-and-runners"
+    },
+    {
       "id": "pool.profile_default",
       "kind": "problem",
       "title": "pool.profile_default",
@@ -2372,6 +2526,19 @@
       "status_sentence": "A pool keeps no runner warm, and the slowest jobs wait minutes for one to be made, even though most start at once.",
       "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
+    },
+    {
+      "id": "pool.registry_mirror_unused",
+      "kind": "problem",
+      "title": "pool.registry_mirror_unused",
+      "category": "capacity",
+      "severity": "info",
+      "detection": "runtime",
+      "detects": "A registry mirror is on at a host that could run this pool, and none of those hosts would give the pool the mirror, because the pool's own `dind_image`, or `agent.dind_image` on the host, names a docker-in-docker sidecar image of the operator's own. That is where an operator keeps a `daemon.json`, and a mirror named in two places stops the daemon starting, so the sidecar is left as it was and pulls from Docker Hub. Nothing is wrong if the image is meant.",
+      "fix": "A registry mirror is on at a host that could run this pool, and none of those hosts would give the pool the mirror, because the pool's own `dind_image`, or `agent.dind_image` on the host, names a docker-in-docker sidecar image of the operator's own. That is where an operator keeps a `daemon.json`, and a mirror named in two places stops the daemon starting, so the sidecar is left as it was and pulls from Docker Hub. Nothing is wrong if the image is meant.",
+      "verify": "Nothing to do if the image is meant: bake a mirror into it, as [persistent-caches.md](persistent-caches.md) describes. Otherwise clear the image so the pool uses the default sidecar, which the mirror serves. The entry goes when either changes.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-pools-jobs-and-runners",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-pools-jobs-and-runners"
     },
     {
       "id": "pool.repository_scale_up_deferred",
@@ -2990,6 +3157,20 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#a-providers-preflight"
     },
     {
+      "id": "proxmox.setting_invalid",
+      "kind": "problem",
+      "title": "proxmox.setting_invalid",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "A setting is not one of the answers it accepts: a machine type other than `qemu` or `lxc`, or a VLAN tag outside 1 to 4094.",
+      "fix": "Correct the setting the finding names.",
+      "verify": null,
+      "status_sentence": "A machine provider has a setting that is not one it can use.",
+      "docs_html": "https://zoomies.sh/problem-codes/#a-providers-preflight",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#a-providers-preflight"
+    },
+    {
       "id": "proxmox.storage_inactive",
       "kind": "problem",
       "title": "proxmox.storage_inactive",
@@ -3024,8 +3205,8 @@
       "category": "configuration",
       "severity": "error",
       "detection": "static",
-      "detects": "The storage exists and does not accept disk images, so a clone has nowhere to land.",
-      "fix": "Choose a storage whose content types include `images`.",
+      "detects": "The storage exists and does not accept what a machine's disk needs: disk images for a virtual machine, or `rootdir` for a container.",
+      "fix": "Choose a storage whose content types include the one the finding names.",
       "verify": null,
       "status_sentence": "Storage at a machine provider cannot hold machine images.",
       "docs_html": "https://zoomies.sh/problem-codes/#a-providers-preflight",
@@ -3038,8 +3219,8 @@
       "category": "configuration",
       "severity": "error",
       "detection": "static",
-      "detects": "No template VMID is configured, or nothing exists at it.",
-      "fix": "Prepare a template as the [runbook](proxmox.md#preparing-the-template) describes and give its VMID.",
+      "detects": "No template is configured, or nothing exists at it: a VMID for a virtual machine, or a container template archive on every node for a container.",
+      "fix": "Prepare a template as the [runbook](proxmox.md#preparing-the-template) describes, or for a container as [Containers](proxmox.md#preparing-the-container-template) does, and give its VMID or volume id.",
       "verify": null,
       "status_sentence": "A machine provider is missing the template new machines are made from.",
       "docs_html": "https://zoomies.sh/problem-codes/#a-providers-preflight",
@@ -3402,8 +3583,8 @@
       "category": "configuration",
       "severity": "warning",
       "detection": "static",
-      "detects": "A job whose runner died under it is sent back to GitHub automatically, without anybody asking. That spends the installation's GitHub minutes, and a job that got as far as running may have had side effects its author expected to happen once. Turn it off to leave the re-run to the button on the job, or lower `scheduler.auto_rerun_limit`.",
-      "fix": "A job whose runner died under it is sent back to GitHub automatically, without anybody asking. That spends the installation's GitHub minutes, and a job that got as far as running may have had side effects its author expected to happen once. Turn it off to leave the re-run to the button on the job, or lower `scheduler.auto_rerun_limit`.",
+      "detects": "A job whose runner died under it is sent back to GitHub automatically, without anybody asking. That spends the installation's GitHub minutes, and a job that got as far as running may have had side effects its author expected to happen once. Raised only when `scheduler.auto_rerun_limit` is above 2; a limit of 1 or 2 is a reasonable bound and draws nothing. Lower the limit to 2 or less, or turn it off to leave the re-run to the button on the job.",
+      "fix": "A job whose runner died under it is sent back to GitHub automatically, without anybody asking. That spends the installation's GitHub minutes, and a job that got as far as running may have had side effects its author expected to happen once. Raised only when `scheduler.auto_rerun_limit` is above 2; a limit of 1 or 2 is a reasonable bound and draws nothing. Lower the limit to 2 or less, or turn it off to leave the re-run to the button on the job.",
       "verify": null,
       "setting": "scheduler.auto_rerun",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
@@ -3424,14 +3605,42 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
     {
+      "id": "scheduler.cpu_hold_percent",
+      "kind": "problem",
+      "title": "scheduler.cpu_hold_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 95.",
+      "fix": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 95.",
+      "verify": null,
+      "setting": "scheduler.cpu_hold_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.cpu_hold_window",
+      "kind": "problem",
+      "title": "scheduler.cpu_hold_window",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a window no longer than the throttle ladder's step, 2m; 30s is the default.",
+      "fix": "Use a window no longer than the throttle ladder's step, 2m; 30s is the default.",
+      "verify": null,
+      "setting": "scheduler.cpu_hold_window",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
       "id": "scheduler.cpu_overcommit_on",
       "kind": "problem",
       "title": "scheduler.cpu_overcommit_on",
       "category": "configuration",
       "severity": "warning",
       "detection": "static",
-      "detects": "Each host's CPUs are booked more than once. Every runner keeps its own quota and new starts are held at 85% real CPU, but runners already placed share the cores when they are busy at once, and each job runs slower than its size says. Set it back to 100 to book each host once.",
-      "fix": "Each host's CPUs are booked more than once. Every runner keeps its own quota and new starts are held at 85% real CPU, but runners already placed share the cores when they are busy at once, and each job runs slower than its size says. Set it back to 100 to book each host once.",
+      "detects": "Each host's CPUs are booked more than once. Every runner keeps its own quota and new starts are held at scheduler.cpu_paced_percent, but runners already placed share the cores when they are busy at once, and each job runs slower than its size says. Set it back to 100 to book each host once.",
+      "fix": "Each host's CPUs are booked more than once. Every runner keeps its own quota and new starts are held at scheduler.cpu_paced_percent, but runners already placed share the cores when they are busy at once, and each job runs slower than its size says. Set it back to 100 to book each host once.",
       "verify": null,
       "setting": "scheduler.cpu_overcommit_percent",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
@@ -3452,6 +3661,34 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
     {
+      "id": "scheduler.cpu_paced_percent",
+      "kind": "problem",
+      "title": "scheduler.cpu_paced_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 85.",
+      "fix": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 85.",
+      "verify": null,
+      "setting": "scheduler.cpu_paced_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.cpu_release_percent",
+      "kind": "problem",
+      "title": "scheduler.cpu_release_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a share from 1 to 100 below `scheduler.cpu_hold_percent`, so a held host can be released; the default, 85, is 10 points below the default start line.",
+      "fix": "Use a share from 1 to 100 below `scheduler.cpu_hold_percent`, so a held host can be released; the default, 85, is 10 points below the default start line.",
+      "verify": null,
+      "setting": "scheduler.cpu_release_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
       "id": "scheduler.default_runner_limits_off",
       "kind": "problem",
       "title": "scheduler.default_runner_limits_off",
@@ -3466,6 +3703,62 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
     {
+      "id": "scheduler.elastic_cpu_busy_percent",
+      "kind": "problem",
+      "title": "scheduler.elastic_cpu_busy_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 85.",
+      "fix": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 85.",
+      "verify": null,
+      "setting": "scheduler.elastic_cpu_busy_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.elastic_cpu_history",
+      "kind": "problem",
+      "title": "scheduler.elastic_cpu_history",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use `off`, `shadow` or `on`.",
+      "fix": "Use `off`, `shadow` or `on`.",
+      "verify": null,
+      "setting": "scheduler.elastic_cpu_history",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.history_max_multiple",
+      "kind": "problem",
+      "title": "scheduler.history_max_multiple",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a multiple from 1 to 8; 2 is the default and 1 never raises a runner above its share.",
+      "fix": "Use a multiple from 1 to 8; 2 is the default and 1 never raises a runner above its share.",
+      "verify": null,
+      "setting": "scheduler.history_max_multiple",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.history_percentile",
+      "kind": "problem",
+      "title": "scheduler.history_percentile",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a percentile from 1 to 100; 75 is the default and 100 sizes for the heaviest job waiting.",
+      "fix": "Use a percentile from 1 to 100; 75 is the default and 100 sizes for the heaviest job waiting.",
+      "verify": null,
+      "setting": "scheduler.history_percentile",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
       "id": "scheduler.history_raise",
       "kind": "problem",
       "title": "scheduler.history_raise",
@@ -3476,6 +3769,20 @@
       "fix": "Use `on` or `off`.",
       "verify": null,
       "setting": "scheduler.history_raise",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.history_raise_max_factor",
+      "kind": "problem",
+      "title": "scheduler.history_raise_max_factor",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Choose a factor from 1 to 2. The default is 1.25.",
+      "fix": "Choose a factor from 1 to 2. The default is 1.25.",
+      "verify": null,
+      "setting": "scheduler.history_raise_max_factor",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
@@ -3668,11 +3975,12 @@
       "category": "configuration",
       "severity": "error",
       "detection": "static",
-      "detects": "Credential request concurrency is outside 1–16.",
-      "fix": "Use 1 by default; increase only with measured need.",
+      "detects": "Credential request concurrency is outside 1–16. Use 1 by default; increase only with measured need.",
+      "fix": "Credential request concurrency is outside 1–16. Use 1 by default; increase only with measured need.",
       "verify": null,
-      "docs_html": "https://zoomies.sh/problem-codes/#a-providers-preflight",
-      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#a-providers-preflight"
+      "setting": "scheduler.registration_concurrency",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
     {
       "id": "scheduler.registration_throttled",
@@ -3782,6 +4090,20 @@
       "fix": "A starting runner is held against its host's measured free memory and CPU at less than its size, or at what its job is known to need. Several started together can reach more than the host has free once their jobs run. Set it back to 100 to charge each start its whole size.",
       "verify": null,
       "setting": "scheduler.start_charge_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.starts_under_pressure",
+      "kind": "problem",
+      "title": "scheduler.starts_under_pressure",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "The runners the scheduler may place at once on a host under CPU pressure are outside 1–8. Use 1 by default; raise it a step at a time on a host that can carry it.",
+      "fix": "The runners the scheduler may place at once on a host under CPU pressure are outside 1–8. Use 1 by default; raise it a step at a time on a host that can carry it.",
+      "verify": null,
+      "setting": "scheduler.starts_under_pressure",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
@@ -4121,6 +4443,20 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
     {
+      "id": "webhook.failed",
+      "kind": "problem",
+      "title": "webhook.failed",
+      "category": "reliability",
+      "severity": "warning",
+      "detection": "runtime",
+      "detects": "Deliveries arrived and were cut off or could not be applied, usually because GitHub gave up after ten seconds on a controller or a tunnel that was too slow. Not a signing-secret problem: those are `webhook.rejected`.",
+      "fix": "Deliveries arrived and were cut off or could not be applied, usually because GitHub gave up after ten seconds on a controller or a tunnel that was too slow. Not a signing-secret problem: those are `webhook.rejected`.",
+      "verify": null,
+      "status_sentence": "Some of GitHub's notifications are being cut off before the controller finishes with them, so new jobs may be noticed late.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
+    },
+    {
       "id": "webhook.never_received",
       "kind": "problem",
       "title": "webhook.never_received",
@@ -4141,8 +4477,8 @@
       "category": "reliability",
       "severity": "warning",
       "detection": "runtime",
-      "detects": "Deliveries arrived and were refused, almost always a signing-secret mismatch.",
-      "fix": "Deliveries arrived and were refused, almost always a signing-secret mismatch.",
+      "detects": "Deliveries arrived and were refused because their signature did not verify, almost always a signing-secret mismatch.",
+      "fix": "Deliveries arrived and were refused because their signature did not verify, almost always a signing-secret mismatch.",
       "verify": null,
       "status_sentence": "GitHub's notifications are being refused because their signature does not verify, so new jobs are noticed late.",
       "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
@@ -4203,6 +4539,20 @@
       "area": "ci",
       "docs_html": "https://zoomies.sh/kennel-club/#ci-action_not_pinned",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/kennel-club.md#ci-action_not_pinned"
+    },
+    {
+      "id": "ci.cache_key_never_matches",
+      "kind": "check",
+      "title": "A cache step's key names the commit or the run, with no restore-keys and no other step sharing it, so every run saves a cache and none restores one.",
+      "category": "cost",
+      "severity": "info",
+      "detection": "static",
+      "detects": "A cache step's key names the commit or the run, with no restore-keys and no other step sharing it, so every run saves a cache and none restores one.",
+      "fix": "Key the cache on what its contents depend on, such as a hash of the lockfile, or keep the key and add restore-keys with a stable prefix.",
+      "verify": "Press Recheck after the change reaches the default branch; the finding closes when no cache step's key is new on every run with nothing to fall back on.",
+      "area": "ci",
+      "docs_html": "https://zoomies.sh/kennel-club/#ci-cache_key_never_matches",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/kennel-club.md#ci-cache_key_never_matches"
     },
     {
       "id": "ci.label_unserved",

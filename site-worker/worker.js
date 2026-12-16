@@ -28,6 +28,23 @@ const MARKDOWN_TYPE = "text/markdown";
 // the source tree it is generated from.
 const OPENAPI_URL = "https://raw.githubusercontent.com/eyupio/zoomies/main/api/openapi.yaml";
 
+// Addresses that once answered and now belong elsewhere. A page that is
+// renamed or folded into another leaves its old address in search indexes and
+// in other people's links, where it reports "not found" until a crawler gives
+// up on it. A permanent redirect hands the old address's standing to the page
+// that replaced it. Keys are pathnames without the trailing slash.
+export const REDIRECTS = new Map([
+  ["/ai-context-implementation-plan", "/ai-context/"],
+]);
+
+// The redirect for a pathname, or null when it has none. A trailing slash is
+// ignored on the way in because the site is served both ways, and the target
+// always carries the slash the built pages use.
+export function redirectFor(pathname) {
+  const key = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  return REDIRECTS.get(key) ?? null;
+}
+
 export function discoveryLinks() {
   return [
     '</.well-known/api-catalog>; rel="api-catalog"',
@@ -243,6 +260,12 @@ async function route(request, env) {
         return request.method === "HEAD" ? new Response(null, catalog) : catalog;
       }
     }
+    const moved = redirectFor(url.pathname);
+    if (moved !== null) {
+      const target = new URL(moved, url);
+      target.search = url.search;
+      return new Response(null, { status: 301, headers: { location: target.href } });
+    }
     if (wantsMarkdown(request.headers.get("accept"))) {
       const markdown = await markdownResponse(request, url, env);
       if (markdown !== null) {
@@ -255,7 +278,12 @@ async function route(request, env) {
     // keeps install.sh and the images from wearing links that are not
     // about them. It is also what can be answered as Markdown, so it is the
     // HTML variant of a negotiated page and varies on Accept like the other.
-    if (asset.ok && markdownPath(url.pathname) !== null) {
+    //
+    // A 304 is the same page revalidated, and carries the headers the 200 would
+    // have: a cache updates what it stored from them, so one without Vary: Accept
+    // would be told the page no longer varies on it. It is not "ok", so it is
+    // named here.
+    if ((asset.ok || asset.status === 304) && markdownPath(url.pathname) !== null) {
       const response = new Response(asset.body, asset);
       response.headers.set("link", discoveryLinks());
       response.headers.append("vary", "Accept");

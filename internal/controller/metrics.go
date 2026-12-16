@@ -48,25 +48,45 @@ type metrics struct {
 	kennelRequests, kennelOpened, kennelClosed, kennelWaived                                     *prometheus.CounterVec
 	kennelHolds                                                                                  prometheus.Counter
 	reconcileDuration                                                                            prometheus.Histogram
-	storeWriteWait                                                                               prometheus.Histogram
-	storeWriteHeld                                                                               prometheus.Histogram
-	reconcileErrors                                                                              prometheus.Counter
-	cleanups                                                                                     *prometheus.CounterVec
-	schedulingLatency, cleanupDuration                                                           *prometheus.HistogramVec
-	pollsShed                                                                                    prometheus.Counter
-	agentLimited                                                                                 *prometheus.CounterVec
-	logRelayDropped                                                                              prometheus.Counter
-	buildInfo                                                                                    *prometheus.GaugeVec
-	providerOperations                                                                           *prometheus.CounterVec
-	providerOperationSeconds                                                                     *prometheus.HistogramVec
-	runtimeFailures                                                                              *prometheus.CounterVec
-	imagePullFailures                                                                            *prometheus.CounterVec
-	imagePrewarms                                                                                *prometheus.CounterVec
-	imagePrewarmDuration                                                                         *prometheus.HistogramVec
-	elasticCPUDecisions                                                                          *prometheus.CounterVec
-	elasticCPUFactor                                                                             *prometheus.HistogramVec
-	elasticMemoryDecisions, elasticMemoryNearLimit                                               *prometheus.CounterVec
-	updateAttempts                                                                               *prometheus.CounterVec
+	// loopStep is where a loop's time goes, by loop and step. reconcileDuration
+	// says a pass was slow; this says which part of it was.
+	loopStep *prometheus.HistogramVec
+	// reconcilePasses and nudges together say whether the control loop is
+	// keeping its own pace or being driven by the fleet, and how many wake-ups
+	// the single-token channel folded into each pass.
+	reconcilePasses *prometheus.CounterVec
+	nudges          prometheus.Counter
+	// derivedSkipped counts the times the computed views were not worked out
+	// because nobody was watching, and derivedPaced the times they were left
+	// alone because they had been worked out a moment before.
+	derivedSkipped prometheus.Counter
+	derivedPaced   prometheus.Counter
+	// apiRequests and apiDuration are the controller's own API as it is used,
+	// by route group. They exist because the access log is debug only.
+	apiRequests                                    *prometheus.CounterVec
+	apiDuration                                    *prometheus.HistogramVec
+	storeWriteWait                                 prometheus.Histogram
+	storeWriteHeld                                 prometheus.Histogram
+	reconcileErrors                                prometheus.Counter
+	cleanups                                       *prometheus.CounterVec
+	schedulingLatency, cleanupDuration             *prometheus.HistogramVec
+	pollsShed                                      prometheus.Counter
+	agentLimited                                   *prometheus.CounterVec
+	logRelayDropped                                prometheus.Counter
+	buildInfo                                      *prometheus.GaugeVec
+	providerOperations                             *prometheus.CounterVec
+	providerOperationSeconds                       *prometheus.HistogramVec
+	runtimeFailures                                *prometheus.CounterVec
+	imagePullFailures                              *prometheus.CounterVec
+	imagePrewarms                                  *prometheus.CounterVec
+	toolCacheFills                                 *prometheus.CounterVec
+	imagePrewarmDuration                           *prometheus.HistogramVec
+	elasticCPUDecisions                            *prometheus.CounterVec
+	elasticCPUJobHistory                           *prometheus.CounterVec
+	elasticCPUJobActions                           *prometheus.CounterVec
+	elasticCPUFactor                               *prometheus.HistogramVec
+	elasticMemoryDecisions, elasticMemoryNearLimit *prometheus.CounterVec
+	updateAttempts                                 *prometheus.CounterVec
 }
 
 // UnmatchedPool is the `pool` label for work no pool here claims.
@@ -256,6 +276,38 @@ func newMetrics(c *Controller) *metrics {
 			Name: "zoomies_reconcile_errors_total",
 			Help: "Reconcile passes that failed. The loop carries on, so a rising count is a fleet deciding nothing while looking idle.",
 		}),
+		// The buckets start at a millisecond because most steps are a handful
+		// of queries, and the interesting ones are the few that are not.
+		loopStep: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "zoomies_loop_step_seconds",
+			Help:    "How long one step of a controller loop took, by loop and step: the scheduling pass in its phases, the housekeeping tick in its jobs, and the views worked out for the event stream. Read it beside zoomies_reconcile_duration_seconds to see which part of a slow pass was slow.",
+			Buckets: []float64{.001, .005, .025, .1, .5, 2.5, 10, 30},
+		}, []string{"loop", "step"}),
+		reconcilePasses: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "zoomies_reconcile_passes_total",
+			Help: "Scheduling passes started, by what started them: startup, timer, nudge or request. Against zoomies_reconcile_nudges_total it shows how many wake-ups each pass absorbed.",
+		}, []string{"trigger"}),
+		nudges: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "zoomies_reconcile_nudges_total",
+			Help: "Times something asked the scheduler to look again: a heartbeat, a webhook, an API write. A burst of them costs one pass, so this runs ahead of the nudge passes by the amount that was folded together.",
+		}),
+		derivedSkipped: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "zoomies_derived_skipped_total",
+			Help: "Times the statistics, problems and host views for the event stream were not worked out because nothing connected to it asked for them. While this stays flat and zoomies_event_subscribers is above zero, those views are being worked out whenever the pacing allows.",
+		}),
+		derivedPaced: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "zoomies_derived_paced_total",
+			Help: "Times a scheduling pass or housekeeping tick left the statistics, problems and host views for the event stream alone because they had been worked out less than a few seconds before. The gap is five seconds at least and grows with what the work costs, so that it uses about a tenth of the controller's time. What an operator did skips it once, and a pass it turns away is followed by one when it ends.",
+		}),
+		apiRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "zoomies_api_requests_total",
+			Help: "Requests the controller served, by route group (the first part of the API path, or ui, health, webhook, metrics, mcp) and status class. Long-lived routes (the event stream, a log tail, an agent's task poll) are counted here and left out of the timings.",
+		}, []string{"group", "status"}),
+		apiDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "zoomies_api_request_seconds",
+			Help:    "How long a request took to answer, by route group. A route that holds a connection open for its purpose is not in it.",
+			Buckets: []float64{.005, .025, .1, .5, 2.5, 10, 30},
+		}, []string{"group"}),
 		// Taking a runner away is the half of the lifecycle that leaves
 		// something behind when it goes wrong, and it goes wrong on the host
 		// rather than in the fleet -- so it is invisible in every other series
@@ -314,6 +366,13 @@ func newMetrics(c *Controller) *metrics {
 			Name: "zoomies_image_prewarms_total",
 			Help: "Background image preparations by pool, backend and outcome: prepared, cache_hit, failed or unknown for a successful older agent.",
 		}, []string{"pool", "backend", "outcome"}),
+		// Counted here, as each fill's answer arrives, and not taken from an
+		// agent's totals: a fill is a task the controller sent and hears the
+		// result of, so there is nothing for a restart to reset.
+		toolCacheFills: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "zoomies_tool_cache_fills_total",
+			Help: "Toolchain versions a tool cache fill was asked for, by pool and outcome: installed, present (already there), skipped (not one a fill can serve), failed, or unknown for an outcome this controller does not recognise.",
+		}, []string{"pool", "outcome"}),
 		imagePrewarmDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "zoomies_image_prewarm_duration_seconds",
 			Help:    "Time an agent spent satisfying background image preparation, including local metadata cache hits.",
@@ -323,6 +382,14 @@ func newMetrics(c *Controller) *metrics {
 			Name: "zoomies_elastic_cpu_decisions_total",
 			Help: "Elastic CPU decisions by pool, policy mode and outcome. Observe mode records the same plan without changing quotas.",
 		}, []string{"pool", "mode", "outcome"}),
+		elasticCPUJobHistory: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "zoomies_elastic_cpu_job_history_total",
+			Help: "What a job's recent runs said about its CPU when its runner first took it, by pool, mode and verdict: unknown (too few measured runs), scales (held back by its quota often enough to have something to gain from a loan) or capped (never, so a ceiling applies). One per job, not per heartbeat.",
+		}, []string{"pool", "mode", "verdict"}),
+		elasticCPUJobActions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "zoomies_elastic_cpu_job_actions_total",
+			Help: "What a job's history changed in an elastic CPU plan, by pool, mode and action: ceiling (a capped job's ceiling was lowered), early (a job known to scale was lent CPU on less use than an unknown one) or weighted (a job known to scale was given a larger share of what was spare). In shadow mode the plan is worked out without it and the action is what it would have done. Counted per heartbeat plan, like the decisions counter.",
+		}, []string{"pool", "mode", "action"}),
 		elasticCPUFactor: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "zoomies_elastic_cpu_target_factor",
 			Help:    "Planned CPU target divided by the runner's guaranteed CPU, by pool and policy mode.",
@@ -345,13 +412,26 @@ func newMetrics(c *Controller) *metrics {
 	}
 	m.buildInfo.WithLabelValues(version.Version, version.Commit).Set(1)
 
+	// Read at scrape time, like the fleet gauges: the stream's own count is
+	// the truth, and a copy kept here could only drift from it.
+	subscribers := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "zoomies_event_subscribers",
+		Help: "Clients connected to the live event stream: open browser tabs, MCP clients, anything following changes. While it is zero the controller skips the views it would otherwise work out for them.",
+	}, func() float64 {
+		if c.bus == nil {
+			return 0
+		}
+		return float64(c.bus.Subscribers())
+	})
+
 	m.reg.MustRegister(
+		m.loopStep, m.reconcilePasses, m.nudges, m.derivedSkipped, m.derivedPaced, m.apiRequests, m.apiDuration, subscribers,
 		m.jobsTotal, m.jobsRunnerLost, m.jobReruns, m.jobFailures, m.jobsSized, m.jobsRan, m.jobsRerouted, m.runnerStartFailures, m.queueWait, m.jobDuration, m.jobCPUThrottled, m.scalingEvents,
 		m.registrationsDeferred,
 		m.webhookDeliveries, m.githubRequests, m.kennelRequests, m.kennelOpened, m.kennelClosed, m.kennelWaived, m.kennelHolds, m.reconcileDuration, m.storeWriteWait, m.storeWriteHeld, m.reconcileErrors, m.cleanups, m.pollsShed, m.agentLimited, m.logRelayDropped, m.buildInfo,
 		m.providerOperations, m.providerOperationSeconds,
-		m.imagePrewarms, m.imagePrewarmDuration, m.runtimeFailures, m.imagePullFailures,
-		m.elasticCPUDecisions, m.elasticCPUFactor,
+		m.imagePrewarms, m.toolCacheFills, m.imagePrewarmDuration, m.runtimeFailures, m.imagePullFailures,
+		m.elasticCPUDecisions, m.elasticCPUJobHistory, m.elasticCPUJobActions, m.elasticCPUFactor,
 		m.elasticMemoryDecisions, m.elasticMemoryNearLimit,
 		m.updateAttempts,
 		m.startupWait, m.dindReady, m.queuedToCreate, m.createToContainer, m.containerToRegistered, m.registeredToReady, m.queuedToStarted,
@@ -426,9 +506,11 @@ var (
 		"1 while an installation is inside its GitHub rate-limit backoff and every background sweep is standing down from it, 0 otherwise.",
 		[]string{"installation"}, nil)
 	descHostCPUUsage = prometheus.NewDesc("zoomies_host_cpu_usage_percent",
-		"Recent whole-host CPU occupied, including I/O wait. Absent when stale or unmeasured.", []string{"host"}, nil)
+		"Recent whole-host CPU occupied, including I/O wait and steal. Absent when stale or unmeasured.", []string{"host"}, nil)
 	descHostIOWait = prometheus.NewDesc("zoomies_host_io_wait_percent",
 		"Recent whole-host share of CPU time spent idle with work waiting on disk. cpu_usage_percent counts this as busy. Absent when stale or unmeasured.", []string{"host"}, nil)
+	descHostSteal = prometheus.NewDesc("zoomies_host_steal_percent",
+		"Recent whole-host share of CPU time the hypervisor kept from this virtual machine. cpu_usage_percent counts this as busy. Absent when stale or unmeasured, and on a kernel that does not report it.", []string{"host"}, nil)
 	descHostDiskTotal = prometheus.NewDesc("zoomies_host_disk_total_bytes",
 		"Size of the filesystem holding the agent's work directory. Absent when the host has not measured it.", []string{"host"}, nil)
 	descHostDiskFree = prometheus.NewDesc("zoomies_host_disk_free_bytes",
@@ -487,6 +569,48 @@ var (
 	descUpdateAvailable = prometheus.NewDesc("zoomies_update_available",
 		"1 while the release updates.mode would take is newer than the build this controller is running, whether or not it may be taken yet, 0 otherwise. Always 0 while updates.mode is off, until the release list has been read, and for a build that is not from a release.",
 		nil, nil)
+	// What a host's cache services have done, from the totals each agent sends on
+	// its heartbeat. They are counters the agent keeps, not ones this process
+	// increments, so they are written as constant metrics at scrape time and carry
+	// the host: an agent restart starts its totals again, and only a series of its
+	// own lets rate() read that as a reset.
+	descCacheRestores = prometheus.NewDesc("zoomies_cache_restores_total",
+		"Cache restore lookups the host's cache services answered, by pool, host and result: hit (an exact key or a restore-key prefix matched) or miss. Totals for the agent process; a restart starts them again.",
+		[]string{"pool", "host", "result"}, nil)
+	descCachePuts = prometheus.NewDesc("zoomies_cache_puts_total",
+		"Cache saves by pool, host and outcome: started (a reservation was taken), finalised (it became an entry), duplicate (the key was already stored or being saved) and failed (an upload that was lost, the wrong size, or never finished). Totals for the agent process.",
+		[]string{"pool", "host", "outcome"}, nil)
+	descCacheEvictions = prometheus.NewDesc("zoomies_cache_evictions_total",
+		"Cache entries removed to keep a pool's cache service under its size limit, by pool and host. Totals for the agent process.",
+		[]string{"pool", "host"}, nil)
+	descCacheStoredBytes = prometheus.NewDesc("zoomies_cache_stored_bytes",
+		"Bytes of finished entries a host's cache services hold for a pool, as the agent last reported them.",
+		[]string{"pool", "host"}, nil)
+	// What a host's registry mirror has done, written the same way and for the
+	// same reason as the cache's: the agent keeps the totals and a restart starts
+	// them again, so each carries the host. Only a host whose agent says its mirror
+	// is on has any.
+	descMirrorLookups = prometheus.NewDesc("zoomies_registry_mirror_lookups_total",
+		"Manifest and blob requests the host's registry mirror answered, by host and result: hit (served from the host's disk) or miss (fetched from Docker Hub). A HEAD request for a tag is neither. Totals for the agent process; a restart starts them again.",
+		[]string{"host", "result"}, nil)
+	descMirrorServedBytes = prometheus.NewDesc("zoomies_registry_mirror_served_bytes_total",
+		"Bytes the host's registry mirror sent to the docker-in-docker sidecars that asked. Totals for the agent process.",
+		[]string{"host"}, nil)
+	descMirrorFetchedBytes = prometheus.NewDesc("zoomies_registry_mirror_fetched_bytes_total",
+		"Bytes the host's registry mirror fetched from Docker Hub, which are the bytes it saved the host from fetching again when set against the bytes served. Totals for the agent process.",
+		[]string{"host"}, nil)
+	descMirrorUpstreamErrors = prometheus.NewDesc("zoomies_registry_mirror_upstream_errors_total",
+		"Requests the host's registry mirror could not satisfy because Docker Hub failed it: a rate limit, a server error, an unreachable registry, a transfer that stalled, or a manifest or blob that did not hash to its digest. A sidecar pulls from Docker Hub itself when this happens. Totals for the agent process.",
+		[]string{"host"}, nil)
+	descMirrorEvictions = prometheus.NewDesc("zoomies_registry_mirror_evictions_total",
+		"Objects removed to keep the host's registry mirror under agent.registry_mirror.max_bytes. Evictions keeping pace with misses say the mirror is too small for what the sidecars pull. Totals for the agent process.",
+		[]string{"host"}, nil)
+	descMirrorStoredBytes = prometheus.NewDesc("zoomies_registry_mirror_stored_bytes",
+		"Bytes the host's registry mirror holds on disk, as the agent last reported them.",
+		[]string{"host"}, nil)
+	descMirrorUpstreamFailing = prometheus.NewDesc("zoomies_registry_mirror_upstream_failing_seconds",
+		"How long Docker Hub has failed the host's registry mirror without a break, as the agent last reported it; 0 while the last thing it asked came back. The agent says so as a problem after five minutes.",
+		[]string{"host"}, nil)
 )
 
 // fleetCollector reads the fleet's shape from the database on each scrape.
@@ -514,6 +638,7 @@ func (f *fleetCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- descProviderQuarantined
 	ch <- descHostLoadAverage
 	ch <- descHostIOWait
+	ch <- descHostSteal
 	ch <- descHostDiskTotal
 	ch <- descHostDiskFree
 	ch <- descHostDiskBound
@@ -524,6 +649,17 @@ func (f *fleetCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- descHostRebootPending
 	ch <- descHostHealthReportAge
 	ch <- descUpdateAvailable
+	ch <- descCacheRestores
+	ch <- descCachePuts
+	ch <- descCacheEvictions
+	ch <- descCacheStoredBytes
+	ch <- descMirrorLookups
+	ch <- descMirrorServedBytes
+	ch <- descMirrorFetchedBytes
+	ch <- descMirrorUpstreamErrors
+	ch <- descMirrorEvictions
+	ch <- descMirrorStoredBytes
+	ch <- descMirrorUpstreamFailing
 }
 
 func (f *fleetCollector) Collect(ch chan<- prometheus.Metric) {
@@ -575,6 +711,10 @@ func (f *fleetCollector) Collect(ch chan<- prometheus.Metric) {
 
 	gauge := func(d *prometheus.Desc, v float64, labels ...string) {
 		ch <- prometheus.MustNewConstMetric(d, prometheus.GaugeValue, v, labels...)
+	}
+
+	counter := func(d *prometheus.Desc, v float64, labels ...string) {
+		ch <- prometheus.MustNewConstMetric(d, prometheus.CounterValue, v, labels...)
 	}
 
 	for _, p := range pools {
@@ -638,6 +778,9 @@ func (f *fleetCollector) Collect(ch chan<- prometheus.Metric) {
 			}
 			if v := h.Usage.IOWaitPercent; v != nil {
 				gauge(descHostIOWait, *v, h.ID)
+			}
+			if v := h.Usage.StealPercent; v != nil {
+				gauge(descHostSteal, *v, h.ID)
 			}
 		}
 		// Disk is measured on the host rather than sampled from its heartbeat
@@ -709,6 +852,8 @@ func (f *fleetCollector) Collect(ch chan<- prometheus.Metric) {
 	f.collectMachines(ctx, gauge)
 	f.collectHostHealth(hosts, now, gauge)
 	f.collectUpdates(ctx, gauge)
+	f.collectCaches(hosts, pools, gauge, counter)
+	f.collectRegistryMirrors(hosts, gauge, counter)
 
 	gauge(descHosts, float64(healthy), "healthy")
 	gauge(descHosts, float64(unhealthy), "unhealthy")

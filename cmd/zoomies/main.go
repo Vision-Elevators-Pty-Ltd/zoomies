@@ -93,9 +93,9 @@ func commands() []*command {
 		{"controller", groupRun, "Run the control plane, and an agent alongside it unless told otherwise", runController},
 		{"agent", groupRun, "Run a runner host's agent, or join this host to a controller", runAgent},
 		{"gateway", groupRun, "Publish a private provider API, such as a Proxmox cluster at home, to a controller over Tailcat", runGateway},
+		{"git-worker", groupRun, "Merge one conflict for a controller, in the bounded Git worker image that holds no credentials", runGitWorker},
 
 		{"status", groupFleet, "The Overview, in a terminal", runStatus},
-		{"tui", groupFleet, "A live dashboard for the fleet, in this terminal", runTUI},
 		{"events", groupFleet, "What happened lately, and a wait for the next change", runEvents},
 		{"pools", groupFleet, "What runners to make, and how many", runPools},
 		{"runners", groupFleet, "The runners that exist right now", runRunners},
@@ -116,6 +116,7 @@ func commands() []*command {
 		{"import", groupFleet, "Write an exported installation onto this instance", runImport},
 		{"audit", groupFleet, "Who did what", runAudit},
 		{"diagnostics", groupFleet, "Collect a support bundle for a bug report", runDiagnostics},
+		{"storage", groupFleet, "What is in the controller's state directory, and what it could make again", runStorage},
 		{"users", groupFleet, "User accounts", runUsers},
 		{"tokens", groupFleet, "API tokens", runTokens},
 		{"mcp", groupFleet, "Serve this fleet to a coding agent over the Model Context Protocol", runMCP},
@@ -134,6 +135,7 @@ func commands() []*command {
 		{"config", groupSetup, "Check a configuration file, or print the effective one", runConfig},
 		{"release", groupSetup, "Mint, sign and verify the release signing key", runRelease},
 		{"tune", groupSetup, "Review, apply or revert explicitly approved host tuning", runTune},
+		{"housekeeping", groupSetup, "Review and remove old Docker release images on this host", runHousekeeping},
 		{"doctor", groupSetup, "Check host OS health and explain recommended changes", runDoctor},
 		{"healthcheck", groupSetup, "Probe a controller's /healthz; the container HEALTHCHECK", runHealthcheck},
 		{"version", groupSetup, "Print the version", runVersion},
@@ -156,20 +158,29 @@ func main() {
 	if code, ok := runAsService(ctx, e); ok {
 		os.Exit(code)
 	}
-	os.Exit(dispatch(ctx, e, os.Args[1:]))
+	os.Exit(dispatchWithHome(ctx, e, os.Args[1:]))
 }
 
 // dispatch runs one command and turns its error into an exit code.
 func dispatch(ctx context.Context, e *env, args []string) int {
-	// No arguments at all is not an error the operator made on purpose; it is
-	// somebody finding out what this is. Print the help -- but to stderr, and
-	// exit 2, so a script that reached here by accident notices.
+	// A terminal opens the launcher. A script still gets usage and exits 2,
+	// so accidentally omitting a command cannot leave automation waiting.
 	if len(args) == 0 {
+		if homeAvailable(e) {
+			return report(e, "", runHome(ctx, e))
+		}
 		printHelp(e.err)
 		return exitUsage
 	}
 
 	name := args[0]
+	// These two top-level conveniences share the subcommands' full flag sets.
+	switch name {
+	case "--upgrade":
+		name = "upgrade"
+	case "--doctor":
+		name = "doctor"
+	}
 	if isHelpWord(name) {
 		printHelp(e.out)
 		return exitOK
@@ -179,6 +190,7 @@ func dispatch(ctx context.Context, e *env, args []string) int {
 		if c.name != name {
 			continue
 		}
+		ctx = context.WithValue(ctx, invocationKey{}, append([]string{c.name}, args[1:]...))
 		err := c.run(ctx, e, args[1:])
 		return report(e, c.name, err)
 	}
@@ -269,7 +281,9 @@ func printHelp(w io.Writer) {
 	fmt.Fprintln(w, "A self-hosted GitHub Actions runner fleet controller.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  zoomies                                  open the interactive home")
 	fmt.Fprintln(w, "  zoomies <command> [subcommand] [flags]")
+	fmt.Fprintln(w, "  zoomies --doctor | --upgrade [flags]")
 
 	for _, group := range []string{groupRun, groupFleet, groupSetup} {
 		fmt.Fprintf(w, "\n%s\n", group)
@@ -401,4 +415,15 @@ func printGroupUsage(w io.Writer, parent, summary string, subs []*subcommand) {
 		fmt.Fprintf(w, "  %-*s %s\n", groupBriefColumn, line, s.brief)
 	}
 	fmt.Fprintf(w, "\nRun \"zoomies %s <subcommand> --help\" for the flags each one takes.\n", parent)
+}
+
+// A launcher invokes commands without changing os.Args. An upgrade must still
+// resume the command selected there after replacing this process.
+type invocationKey struct{}
+
+func invocationArgs(ctx context.Context) []string {
+	if args, ok := ctx.Value(invocationKey{}).([]string); ok {
+		return args
+	}
+	return processArgs()
 }

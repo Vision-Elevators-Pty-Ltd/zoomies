@@ -158,6 +158,25 @@ func TestRepeatedSourceReadsDoNotSpendTheAllowanceAgain(t *testing.T) {
 		t.Fatalf("bytes %d reads %d", s.bytes, r.reads)
 	}
 }
+
+// A window of source is as much a place for a secret as a log is: a script
+// that pulls from a registry with its password in the address, a settings file.
+func TestSourceWindowsLoseTheSecretsInThem(t *testing.T) {
+	s := newSourceContext(files{"deploy.sh": {Content: "set -e\ndocker pull https://ci:hunter2@registry.example.com/img\nexport DB_PASSWORD=supersecretvalue\necho done\n"}}, false)
+	parts, err := s.reveal(context.Background(), ReadWindow{Path: "deploy.sh", StartLine: 1, EndLine: 4})
+	if err != nil || len(parts) != 1 {
+		t.Fatalf("reveal: %+v %v", parts, err)
+	}
+	for _, secret := range []string{"hunter2", "supersecretvalue"} {
+		if strings.Contains(parts[0].Content, secret) {
+			t.Errorf("the window shown to the model still holds %q:\n%s", secret, parts[0].Content)
+		}
+	}
+	if !strings.Contains(parts[0].Content, "set -e") || !strings.Contains(parts[0].Content, "echo done") {
+		t.Errorf("the rest of the window was lost:\n%s", parts[0].Content)
+	}
+}
+
 func TestOverlappingWindowsOnlyDiscloseNewSource(t *testing.T) {
 	s := newSourceContext(files{"a": {Content: "one\ntwo\nthree\nfour\n"}}, false)
 	_, err := s.reveal(context.Background(), ReadWindow{Path: "a", StartLine: 1, EndLine: 2})
@@ -732,5 +751,53 @@ func TestAReadIsRefusedWhenTheSnapshotLeavesLessInputRoomThanSource(t *testing.T
 	}
 	if s.bytes != 0 {
 		t.Fatalf("the refused read spent %d bytes", s.bytes)
+	}
+}
+
+// A large snapshot lowers the effective source allowance. Reporting the nominal
+// allowance sent a model round in circles asking for progressively smaller CSS
+// windows, although none of that advertised space was actually available.
+func TestReducedAllowanceReportsUsableSpaceAndAllowsANarrowerRepair(t *testing.T) {
+	const path = "web/src/app.css"
+	reader := files{path: {Path: path, Content: "old\n" + source(MaxFileBytes-4), Mode: "100644"}}
+	step := 0
+	remaining := 0
+	model := budgetModel(func(messages []Message) (string, error) {
+		step++
+		note := messages[len(messages)-1].Content
+		switch step {
+		case 1:
+			at := strings.LastIndex(note, "Source budget:")
+			var supplied int
+			if at < 0 {
+				t.Fatal("source budget was not supplied")
+			}
+			if _, err := fmt.Sscanf(note[at:], "Source budget: %d bytes supplied; %d bytes remain", &supplied, &remaining); err != nil {
+				t.Fatal(err)
+			}
+			if remaining <= 4 || remaining >= MaxFileBytes {
+				t.Fatalf("fixture did not lower the allowance: %d", remaining)
+			}
+			return `{"read":["web/src/app.css"]}`, nil
+		case 2:
+			if !strings.Contains(note, fmt.Sprintf("%d bytes of the", remaining)) {
+				t.Fatalf("refusal advertised unusable space: %s", note)
+			}
+			return `{"windows":[{"path":"web/src/app.css","start_line":1,"end_line":1}]}`, nil
+		case 3:
+			if !strings.Contains(note, `"content":"old\n"`) {
+				t.Fatalf("narrower source was not supplied: %s", note)
+			}
+			return `{"summary":"Fix the sizing rule","edits":[{"path":"web/src/app.css","before":"old\n","after":"fixed\n"}]}`, nil
+		}
+		t.Fatal("unexpected extra model call")
+		return "", nil
+	})
+	plan, err := Generate(t.Context(), model, reader, Snapshot{Body: strings.Repeat("x", 110<<10), Files: []File{{Path: "app.svelte", Content: source(MaxFileBytes), Mode: "100644"}}}, "fix the overflow", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if step != 3 || len(plan.Files) != 1 || !strings.HasPrefix(plan.Files[0].Content, "fixed\n") {
+		t.Fatalf("no supported fix: %+v", plan)
 	}
 }

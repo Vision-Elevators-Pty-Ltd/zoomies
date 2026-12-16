@@ -34,6 +34,21 @@ const (
 
 func (t TargetType) Valid() bool { return t == TargetOrg || t == TargetRepo }
 
+// AccountType is what GitHub says the account behind an installation is. It is
+// learned from GitHub by the credential probe, never typed by an operator, so
+// it is empty on an installation that has not been probed yet.
+type AccountType string
+
+const (
+	AccountUnknown      AccountType = ""
+	AccountOrganization AccountType = "organization"
+	AccountUser         AccountType = "user"
+)
+
+func (t AccountType) Valid() bool {
+	return t == AccountUnknown || t == AccountOrganization || t == AccountUser
+}
+
 // BackendKind selects how an agent materialises a runner on its host.
 type BackendKind string
 
@@ -355,6 +370,12 @@ type HostBackend struct {
 	// outright, however many cores the agent's machine has.
 	CPUs     int   `json:"cpus,omitempty"`
 	MemoryMB int64 `json:"memory_mb,omitempty"`
+	// OS and Arch are the platform the daemon runs containers on, as it
+	// reported them; empty from an agent that predates them and from a
+	// backend that is not a container runtime. A container runner registers
+	// as this platform, not as the host the agent runs on.
+	OS   string `json:"os,omitempty"`
+	Arch string `json:"arch,omitempty"`
 	// Limits is whether the daemon behind this backend can enforce a CPU
 	// quota, a memory limit and a pids limit at all. A rootless daemon on
 	// cgroup v1, or on cgroup v2 with no cpu controller delegated to the user,
@@ -444,8 +465,11 @@ type Installation struct {
 	InstallationID int64      `json:"installation_id"`
 	Target         string     `json:"target"`      // "acme" or "acme/widgets"
 	TargetType     TargetType `json:"target_type"` // org | repo
-	APIBaseURL     string     `json:"api_base_url"`
-	UploadBaseURL  string     `json:"upload_base_url"`
+	// AccountType is what GitHub says the target's account is: an organisation
+	// or a person. Empty until the first credential probe has asked.
+	AccountType   AccountType `json:"account_type,omitempty"`
+	APIBaseURL    string      `json:"api_base_url"`
+	UploadBaseURL string      `json:"upload_base_url"`
 	// PrivateKeyEnc holds the PEM private key sealed with the instance key.
 	// It is never rendered by the API.
 	PrivateKeyEnc []byte `json:"-"`
@@ -461,6 +485,25 @@ type Installation struct {
 
 // Healthy reports whether the last credential check succeeded.
 func (i *Installation) Healthy() bool { return i.LastError == "" }
+
+// Personal reports whether this installation covers a personal account as a
+// whole, rather than an organisation or one repository.
+//
+// It matters because GitHub has no account-wide runners for a person: every
+// runner of such an installation is registered on one repository and takes
+// only that repository's jobs, so registration, listing and scheduling all
+// have to work a repository at a time.
+func (i *Installation) Personal() bool {
+	return i != nil && i.TargetType == TargetOrg && i.AccountType == AccountUser
+}
+
+// Organisation reports whether this installation covers an organisation, which
+// is what has runners of its own, runner groups, and an App whose settings
+// live under the account's name. A personal account covered as a whole has
+// none of the three, though it shares the target type.
+func (i *Installation) Organisation() bool {
+	return i != nil && i.TargetType == TargetOrg && i.AccountType != AccountUser
+}
 
 // Platform is the machine a pool's runners need, or the machine a host is.
 //
@@ -544,9 +587,9 @@ type Resources struct {
 	MinCPUs     float64 `json:"min_cpus,omitempty"`
 	MinMemoryMB int64   `json:"min_memory_mb,omitempty"`
 	// DaemonSharePercent is the part of a host-sized slot a docker-in-docker pool
-	// gives its daemon; the runner keeps the rest. Zero is the even split. It
-	// divides only a share the host chose (SplitWithDaemonShares): a limit typed
-	// above is given to both containers in full whatever this says.
+	// gives its daemon; the runner keeps the rest. Zero is the even split. A limit
+	// typed above is given to both containers in full unless PairSize says it is
+	// the pair's, which divides it the same way (SplitsTypedCPU, SplitsTypedMemory).
 	//
 	// It is one figure for both resources, which is what a pool that has not
 	// thought about it wants. The two below say it per resource, because the two
@@ -557,6 +600,14 @@ type Resources struct {
 	DaemonSharePercent       int `json:"daemon_share_percent,omitempty"`
 	DaemonCPUSharePercent    int `json:"daemon_cpu_share_percent,omitempty"`
 	DaemonMemorySharePercent int `json:"daemon_memory_share_percent,omitempty"`
+	// PairSize makes the typed CPUs and MemoryMB of a docker-in-docker pool the
+	// size of the runner and its daemon together: divided between the two by the
+	// daemon's share, even where none is said, and charged once. Without it a
+	// typed figure is given to each container in full and charged twice, which is
+	// what every pool had before, so a pool that has not asked keeps it: a share
+	// stored beside a typed size never divided it, and an upgrade must not start
+	// to.
+	PairSize bool `json:"pair_size,omitempty"`
 	// DinDSharedLimit holds a docker-in-docker runner and its sidecar to the
 	// typed CPUs and memory between them, instead of giving each container the
 	// whole figure. The two are placed under one parent cgroup limited to the
@@ -592,7 +643,7 @@ func (p *Pool) SharesPairLimit(h *Host) bool {
 // container the whole figure, and one for every other runner, a shared pair
 // included.
 func (p *Pool) TypedPairFactor(h *Host) int {
-	if p != nil && p.DockerMode == DockerDinD && !p.SharesPairLimit(h) {
+	if p != nil && p.DockerMode == DockerDinD && (!p.Resources.PairSize || (h != nil && !h.Supports("pair-size"))) && !p.SharesPairLimit(h) {
 		return 2
 	}
 	return 1
@@ -629,6 +680,19 @@ func (r Resources) DaemonCPUPercent() int {
 // DaemonMemoryPercent is the daemon's share of a split slot's memory.
 func (r Resources) DaemonMemoryPercent() int {
 	return daemonShare(r.DaemonMemorySharePercent, r.DaemonSharePercent)
+}
+
+// SplitsTypedCPU and SplitsTypedMemory report whether a typed figure is the size
+// of a docker-in-docker pair rather than of each container: the pool typed it and
+// said it is the pair's (PairSize). Such a figure is divided between the two by
+// the daemon's share and charged once, like a slot; any other typed figure is
+// given to both containers in full and charged twice.
+func (r Resources) SplitsTypedCPU() bool {
+	return r.PairSize && r.CPUs > 0
+}
+
+func (r Resources) SplitsTypedMemory() bool {
+	return r.PairSize && r.MemoryMB > 0
 }
 
 // pairFactor is how many times the smaller half a slot must hold at a share:
@@ -773,7 +837,9 @@ func (p MemoryBurstPolicy) Enforces() bool { return p.Mode == MemoryBurstAutomat
 // has to decide which half to starve.
 //
 // Limits an operator typed are not split: those say what the job may have, the
-// daemon is given the same, and scheduler.Reserve charges the host for both.
+// daemon is given the same, and scheduler.Reserve charges the host for both,
+// unless the pool says they are the pair's (PairSize), which makes the typed
+// figure one to divide here (SplitsTypedCPU, SplitsTypedMemory).
 func (r Resources) SplitWithDaemon() (runner, daemon Resources) {
 	return r.SplitWithDaemonShares(DefaultDaemonSharePercent, DefaultDaemonSharePercent)
 }
@@ -1025,6 +1091,40 @@ func (p *Pool) Automatic() bool {
 	return p.Resources.CPUs <= 0 && p.Resources.MemoryMB <= 0
 }
 
+// TypedCPUPerContainer and TypedMemoryPerContainer report whether a figure this
+// pool typed is given to each of a docker-in-docker pair's containers in full,
+// and so charged twice: a dind pool's typed figure the pool has not said is the
+// pair's (PairSize). A typed figure that is the pair's is split and charged once.
+func (p *Pool) TypedCPUPerContainer() bool {
+	return p.DockerMode == DockerDinD && p.Resources.CPUs > 0 && !p.Resources.SplitsTypedCPU()
+}
+
+func (p *Pool) TypedMemoryPerContainer() bool {
+	return p.DockerMode == DockerDinD && p.Resources.MemoryMB > 0 && !p.Resources.SplitsTypedMemory()
+}
+
+// AsCreated is p as it was sized for r: the pool with its pair_size as the
+// runner was given it. A runner keeps the limits it was created with, so what
+// it is charged, and how its size reads, follow what it holds and not a
+// setting changed since; every other field is the pool's own. It is p itself
+// where nothing differs, and where there is no runner to read.
+func (p *Pool) AsCreated(r *Runner) *Pool {
+	if p == nil || r == nil || p.DockerMode != DockerDinD || p.Resources.PairSize == r.PairSized {
+		return p
+	}
+	c := *p
+	c.Resources.PairSize = r.PairSized
+	return &c
+}
+
+// CPUFromHost reports whether this pool leaves its runners' CPU to the host,
+// whatever it says about memory. A pool that types only its memory still has a
+// slot's share of the host's CPU as its guarantee, which is all CPU elasticity
+// needs to grow from; Automatic is the stricter question of both.
+func (p *Pool) CPUFromHost() bool {
+	return p.Resources.CPUs <= 0
+}
+
 type CacheScope string
 
 const (
@@ -1040,10 +1140,11 @@ func (s CacheScope) Valid() bool { return s == CacheScopePool || s == CacheScope
 type CacheConfig struct {
 	Enabled bool       `json:"enabled"`
 	Scope   CacheScope `json:"scope"`
-	// SizeLimit is enforced by evicting whole cache entries, least recently
-	// modified first, in the gap between one runner and the next. Only a cache
-	// in a host directory can be measured, so a limit is refused on a named
-	// volume rather than accepted and quietly ignored. Zero is unlimited.
+	// SizeLimit covers packages, tools and the local Actions cache service on
+	// each host. Idle maintenance evicts disposable entries and gives the
+	// service the room left over. A live job may exceed it; it is not a quota.
+	// A non-zero limit requires a host directory. Zero leaves package/tools
+	// unlimited; the service retains its own 10 GiB default.
 	SizeLimit int64  `json:"size_limit,omitempty"`
 	Source    string `json:"source,omitempty"`
 	// Repository names the repository a repository-scoped cache belongs to,
@@ -1058,6 +1159,12 @@ type CacheConfig struct {
 	// job that can write to it can replace a tool the next job runs, which is
 	// why it follows the cache's scope rather than being fleet-wide.
 	Tools bool `json:"tools,omitempty"`
+	// Service runs a cache service on each host for this pool's runners, so the
+	// Actions cache (actions/cache, the setup-* actions)
+	// is kept on the host instead of in GitHub's service, with no change to any
+	// workflow. It follows this cache's scope, because what a job saves there a
+	// later job restores. Off unless asked for, and an older agent ignores it.
+	Service bool `json:"service,omitempty"`
 }
 
 // Pool is a named group of interchangeable runners: what labels they answer to,
@@ -1471,11 +1578,14 @@ type Host struct {
 // pool asking for Ubuntu 24.04 needs to know it landed on Ubuntu. macOS and
 // Windows report no distribution, so for them the kernel is the answer.
 func (h *Host) Platform() Platform {
-	os := h.Distro
-	if naming.NormalizeOS(os) == "" {
-		os = h.OS
+	// Each field is normalised once, here. Building the struct and calling
+	// Normalized on it re-ran NormalizeOS over the result, and the scheduler
+	// asks this of every host for every pool it considers.
+	os := naming.NormalizeOS(h.Distro)
+	if os == "" {
+		os = naming.NormalizeOS(h.OS)
 	}
-	return Platform{OS: os, OSVersion: h.OSVersion, Arch: h.Arch}.Normalized()
+	return Platform{OS: os, OSVersion: strings.TrimSpace(h.OSVersion), Arch: naming.NormalizeArch(h.Arch)}
 }
 
 // The values of Host.AutoAdjust. Empty means the host follows the fleet.
@@ -1691,6 +1801,12 @@ type Runner struct {
 	HostID string      `json:"host_id"`
 	Name   string      `json:"name"`
 	State  RunnerState `json:"state"`
+	// Repo is the repository this runner was registered on, in owner/name
+	// form, when its installation is a personal account: GitHub registers such
+	// a runner on one repository and it takes only that repository's jobs. It
+	// is empty for a runner registered on an organisation or on its
+	// installation's own repository.
+	Repo string `json:"repo,omitempty"`
 	// GitHubRunnerID is assigned once GitHub acknowledges the registration.
 	GitHubRunnerID int64 `json:"github_runner_id,omitempty"`
 	// ContainerID (or PID, for the process backend) identifies the workload
@@ -1754,6 +1870,11 @@ type Runner struct {
 	// drain timeout is counted from. Created-at is the wrong one: a runner that
 	// worked all day before being drained is not overdue the moment it drains.
 	DrainingSince *time.Time `json:"draining_since,omitempty"`
+	// DrainAfterJob says this draining runner was busy when it was drained and
+	// is waiting for that job to end: GitHub assigns it no other, and its
+	// registration is withdrawn and its container stopped once the job is over,
+	// instead of at the start of the drain.
+	DrainAfterJob bool       `json:"drain_after_job,omitempty"`
 	StartedAt     *time.Time `json:"started_at,omitempty"`
 	// LastIdleAt is when the runner most recently became idle; the scale-down
 	// path measures the idle timeout from here.
@@ -1796,6 +1917,14 @@ type Runner struct {
 	// because a pool edited since would give a different answer than the one
 	// the running job was started with.
 	SizedForCPUs int `json:"sized_for_cpus,omitempty"`
+	// PairSized is whether this docker-in-docker runner's typed size was the
+	// pair's (pool resources.pair_size), divided between the runner and its
+	// daemon, rather than given to each container in full. It is the pool's
+	// setting when the runner was created and the host's agent divided by it,
+	// recorded for the reason the allocation is: the setting may be changed while
+	// the runner lives, and the runner keeps the limits it was given (see
+	// Pool.AsCreated).
+	PairSized bool `json:"pair_sized,omitempty"`
 	// FaultKind categorises why a failed runner failed. Message says it in the
 	// backend's or GitHub's own words; this is what makes "every runner in this
 	// pool fails to start, and always for the same reason" visible from

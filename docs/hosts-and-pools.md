@@ -208,8 +208,9 @@ it is in WSL2 (`WSL_DISTRO_NAME`, or `microsoft-standard-WSL2` in
   `zoomies agent --wsl-ensure` when the distro starts (a command you already had
   there is kept, and ours is chained after it), and two Windows scheduled tasks
   start the distro if it is not running: `Zoomies\WslOnStart` at startup and
-  `Zoomies\WslEvery5Minutes`. Both run a small script under
-  `%LOCALAPPDATA%\Zoomies` that checks `wsl -l --running` first.
+  `Zoomies\WslEvery5Minutes`. Both run `zoomies-wsl.exe`, a small program under
+  `%LOCALAPPDATA%\Zoomies` that checks `wsl -l --running` first, and never open
+  a window (see below).
 
 `zoomies init`, `zoomies upgrade` and `zoomies agent join` notice a WSL2 distro
 and offer all of this, listing what is missing and asking before anything is
@@ -225,6 +226,49 @@ password: writing `/etc/wsl.conf` needs root, and an `ONSTART` task needs an
 elevated Windows session, so without those it says so and carries on with the
 rest (the five-minute task runs as you, and only while you are signed in).
 `zoomies agent join` runs the same step as root.
+
+#### The scheduled tasks never open a window
+
+Earlier versions registered the two tasks to run `powershell.exe -WindowStyle
+Hidden -File wsl-ensure.ps1`. `powershell.exe` and `wsl.exe` are console
+programs, so Task Scheduler gave each run a console, and where Windows Terminal
+is the default terminal that console is a visible terminal window that took
+focus every five minutes. `-WindowStyle Hidden` is applied after the window
+exists, and a task's own Hidden setting only hides it from the task list, so
+neither helped.
+
+The tasks now run `zoomies-wsl.exe ensure <distro>`, built for the Windows GUI
+subsystem, which is never given a console. It starts `wsl.exe` with
+`CREATE_NO_WINDOW`, so neither does its child. It does what the script did: ask
+`wsl -l --running -q`, and start the distro with `wsl.exe -d <distro> --exec
+/bin/sleep 120` only if it is not running. Its exit code is wsl.exe's. The
+tasks still run as you, only while you are signed in, and `zoomies agent
+--wsl-ensure` still never asks for a password. Interactive use is not touched:
+a terminal you open yourself is opened as it always was, and so is `wsl.exe`
+run by hand.
+
+**Existing installations repair themselves.** The next time `zoomies agent
+--wsl-ensure` runs (the agent runs it at start-up, the boot command runs it when
+the distro starts, and `zoomies upgrade` offers it) it writes the launcher,
+replaces the two tasks in place under the same names (so there is no
+duplicate), and removes `wsl-ensure.ps1`. It does nothing on a run after that.
+It also deletes tasks named `Zoomies WSL` and `Zoomies WSL keepalive` when their
+definition runs `wsl.exe`; a task under those names that runs something else is
+left alone. Deleting or replacing a task made elevated needs an elevated
+session once: without one the step is a warning that says so, and nothing is
+asked of you. A zoomies binary built without `make build` or `make dist` carries
+no launcher, says so, and leaves the tasks as they are.
+
+**Diagnosing without a window.** Run `sudo zoomies agent --wsl-ensure` to see
+each step. The launcher writes what it did, and why anything failed, to
+`%LOCALAPPDATA%\Zoomies\wsl-launcher.log` (it is trimmed at 256 KB); a run
+that found the distro already up writes nothing. Task Scheduler's **Last Run
+Result** is wsl.exe's exit code (0 is success, 1 means wsl.exe could not be
+started, 2 means the task had no distro name). Check a task from a terminal:
+
+```bash
+schtasks.exe /Query /TN 'Zoomies\WslEvery5Minutes' /V /FO LIST
+```
 
 When a host goes away, the controller fails its runners after five minutes and
 removes their GitHub registrations. A registration GitHub still reports as busy
@@ -356,8 +400,8 @@ pass; the runners already on it stay where they are.
 
 ## Adding a pool
 
-![The Pools page: a band saying how many pools are enabled, then the pool list with a folded explanation of queue pressure and headroom under it](screenshots/pools-dark.webp#only-dark){ .zoomies-shot }
-![The Pools page: a band saying how many pools are enabled, then the pool list with a folded explanation of queue pressure and headroom under it](screenshots/pools-light.webp#only-light){ .zoomies-shot }
+![The Pools page: a band saying how many pools are enabled, then one card with the pool count over its title, Enabled and Disabled as chips and the pool list inside, with a folded explanation of queue pressure and headroom under it](screenshots/pools-dark.webp#only-dark){ .zoomies-shot }
+![The Pools page: a band saying how many pools are enabled, then one card with the pool count over its title, Enabled and Disabled as chips and the pool list inside, with a folded explanation of queue pressure and headroom under it](screenshots/pools-light.webp#only-light){ .zoomies-shot }
 
 One pool is enough until the fleet has to answer two different questions. Add a
 second when a job needs something the first cannot give it:
@@ -376,7 +420,10 @@ second when a job needs something the first cannot give it:
   some of it: once a lower-priority pool's oldest queued job has waited a
   full scheduler interval, it gets one create in each pass before the higher
   tier takes the rest, and the higher pool's scaling reason says it was
-  deferred for fairness across priorities.
+  deferred for fairness across priorities. Where
+  [`scheduler.registration_concurrency`](configuration.md#schedulerregistration_concurrency)
+  admits fewer creates than a pass plans, a pool turned away goes first on the
+  next pass, so the two tiers take turns instead of the share taking every one.
 
 A fleet of mixed machines can also leave pool-making to the controller: with
 [`scheduler.auto_pools`](configuration.md) on it keeps one pool for each
@@ -412,8 +459,8 @@ it is confirmed deliberately.
 
 A `dind` pool starts a sidecar from the host's image (`agent.dind_image`,
 which is `docker:27-dind` until a host says otherwise). A pool that needs a
-different one names it in **Runner**, under *Your own image, or a pinned runner
-version*, as the Docker-in-Docker image; the field appears only when the pool
+different one names it in **Runner**, under *A pinned runner version or
+Docker-in-Docker image*, as the Docker-in-Docker image; the field appears only when the pool
 is `dind`, and empty follows the host. The sidecar runs privileged, so the field
 chooses which image gets that access. See
 [`agent.dind_image`](configuration.md#agentdind_image-your-own-docker-in-docker-sidecar)
@@ -569,6 +616,58 @@ against the free disk on the smallest host the pool reaches
 one runner and the next, so a limit above the free space is not a limit at all:
 the disk fills first, and a host at or below its disk reserve takes no runner
 of any pool.
+
+### Sizing from what the fleet measured
+
+A host's slots are its machine, less the reserve, divided by what one runner
+asks, and for a pool that leaves its size to its host that ask is the fleet's
+default, `runners.default_cpus` and `runners.default_memory_mb` (two cores and
+four gigabytes out of the box). The figure was chosen for nobody in particular.
+A fleet whose runners use a fraction of it queues jobs for want of a slot while
+its processors idle, and the way out is a smaller ask, which gives the same
+hosts more slots.
+
+`GET /api/v1/pools/performance` (and the `pool_performance` MCP tool) works out
+whether that is happening here, from three measurements the controller already
+keeps:
+
+* the CPU one working runner used: each host's CPU in use, divided by its
+  runners at work, over the last day of minute samples;
+* the memory the pool's jobs peaked at: the ninetieth percentile over the last
+  week, with a fifth more, as [job-history sizing](#sizing-from-job-history)
+  does it;
+* how much of the time jobs waited was spent with no room for another runner,
+  which is the pool at its maximum or every host full.
+
+If at least an hour of load has been measured, jobs did wait for room (a third
+or more of their waiting), and no job was killed for memory, the answer is
+`raise`: a share of one and a half times the measured CPU use, rounded up to a
+quarter of a core, and the memory figure the jobs need, never below the fleet's
+`runners.minimum_cpus` and `runners.minimum_memory_mb`. It says how many slots
+each host would have, what limited it, and the pool maximum that leaves room for
+them. Otherwise it says `keep`, with the reason (the wait was somewhere else, or
+memory is the limit), or `unknown` where too little has been measured.
+
+Three things keep it from doing harm. It never takes a host down: a host with
+more slots than the new ask would give keeps them. It never fills a disk: a host
+stops at the runners its free disk holds, and says so. And it names the other
+pools that follow the fleet default, because changing it resizes theirs too; a
+pool that types its own size is told that the default would change nothing for
+it, since the largest ask across the pools decides how many runners a host
+holds.
+
+It reads and changes nothing. In the pool editor, the **Size** section shows it
+for a pool whose runners are one share of each host: a card saying how many
+runners the hosts could hold, host by host, with what to know before applying
+it. Nothing is shown when there is nothing to recommend. **Apply this size**
+writes the two fleet settings, so it is for an administrator, and where other
+pools follow the default it names them and waits for a tick. The pool's
+maximum is set in the form, never saved behind your back: save the pool to keep
+it. Over the API or MCP, applying a `raise` is writing the two fleet settings and
+the pool's maximum. A runner keeps the size it was created with,
+so the new slots fill as the runners now running finish their jobs, usually
+within the length of your longest job. A host whose disk is nearly full is the
+one to watch; free some space there before going further.
 
 ### Runner profiles: how big a runner is on one host
 
@@ -1021,16 +1120,35 @@ pool is sized.
   and got it only in the container that is not building would have asked for
   nothing) and the host is charged for both. The proposal covers whichever
   container needs more, not the sum, because each is charged for its own folders.
+- *A typed size with `dind_shared_limit`* puts both containers under one
+  systemd slice. Either container can use the entire typed budget while the
+  other is idle. A supporting agent charges the pair once. Older agents give
+  each container its own budget and charge twice. This requires the systemd
+  cgroup driver and excludes both `pair_size` and automatic memory lending.
+- *A typed size with `pair_size`* is the size of the pair, not of each container:
+  a pool that types `cpus: 3`, sets `pair_size` and `daemon_cpu_share_percent: 20`
+  gives the runner 2.4 CPU and the daemon 0.6, and the host is charged 3. With no
+  share set the pair splits it evenly. Use it when the daemon needs far less than
+  the runner, so a typed pair is not charged two whole runners. Each half has to
+  clear what any runner needs (a quarter of a core, 512 MB), and a typed size or
+  minimum whose thinner half would not is refused.
+  The division is made by the host's agent, and an agent too old to make it gives
+  each container the whole figure: such a runner is charged twice, as its
+  containers hold, and `pool.pair_size_unsupported` names the hosts. A runner
+  keeps the division it was created with, so turning `pair_size` on or off
+  leaves the runners already running charged by what they were given until they
+  are replaced.
 - *A size left to the host* is one slot's share, and the pair splits it evenly,
   because a slot is one runner: a host set to eight slots may carry eight runners,
   not four because half of them brought a daemon. The host is charged once. The
   split is an accounting rule, not a measurement of where a build's memory goes;
   the memory a Docker-in-Docker job reports is the two containers added together.
   Where your jobs do their work decides how the slot should be divided, so it is
-  yours to set, see the next paragraph. It divides only a share the host chose;
-  a typed size goes to both containers in full whatever it says.
+  yours to set, see the next paragraph. A typed size goes to both containers in
+  full unless the pool sets `pair_size`, as above.
 - *One field typed, the other left to the host* is each of the two at once: the
-  typed field goes to both containers in full and is charged twice, and the field
+  typed field goes to both containers in full and is charged twice (or, with
+  `pair_size`, is the pair's and is charged once), and the field
   the host decided is one slot's share that the pair divides. That share is held to
   the same floor as a pool left entirely to the host (about 2 CPU and 4 GB for the
   two containers between them, more with a larger minimum) and a host whose slots
@@ -1039,7 +1157,9 @@ pool is sized.
   divided in two as well, so a job given 4 CPU ran on 2+2.
 
 **Dividing a slot: CPU and memory apart.** The Size section of the pool editor has a
-*Runner and Docker sidecar* choice for a Docker-in-Docker pool sized by its hosts.
+*Runner and Docker sidecar* choice for a Docker-in-Docker pool sized by its hosts
+(`pair_size`, which divides a typed size, is set through the API or `zoomies pools`
+for now).
 CPU and memory are two shares, not one, because the two are not used alike: an
 image build is CPU in the sidecar, so that is the share worth raising, while the
 runner's memory holds the checkout, the toolchain and any in-memory work folder
@@ -1208,11 +1328,29 @@ pool only if the pool lists that label itself. A job naming only the pool's own
 labels matches as before.
 
 Only a pool with `ephemeral` off can do this. An ephemeral runner registers with
-a just-in-time configuration, and GitHub adds `self-hosted`, the operating
-system and the architecture to every one of those itself (the request has no
-way to ask otherwise) so the API refuses the combination rather than keep a
-pool whose runners advertise labels the scheduler thinks they do not. Existing
-pools keep the default labels; the setting is off until you turn it on.
+a just-in-time configuration, which carries exactly the labels it is minted
+with: GitHub adds no `self-hosted`, operating system or architecture label to
+one. Zoomies mints every one of those runners with them, so that they advertise
+what the scheduler assumes, and the API keeps ephemeral pools on the default
+labels. The operating system and architecture are the pool's platform where it
+states them, and otherwise what the runner really is on the host it lands on:
+the host itself for a process runner, and the platform its container runtime
+runs for a container runner (Docker Desktop on a Mac runs `linux` containers).
+A pool whose stated platform contradicts what its runner would run as on the
+host it was placed on (a `macos` pool whose Docker runs Linux containers) has
+that runner refused before it is registered, with a message naming the pool and
+both platforms; a host whose agent has not reported its runtime's platform is
+taken at the pool's word, as before. GitHub accepts at most 100 labels for one such runner, these included, so a
+pool with more fails each runner it starts with a message naming the pool and
+the limit. Existing pools keep the default labels; the setting is off until you
+turn it on.
+
+A queued job can ask for an operating system or architecture in its
+`runs-on` list even when its pool leaves that part of the platform open.
+Zoomies checks those labels when choosing the host and when counting idle or
+starting runners that can take the job. If none of the hosts that can take
+the pool can provide the job's requested platform, the pool explains which
+labels are blocking the start.
 
 ### A pool belongs to one installation
 
@@ -1306,7 +1444,27 @@ figure that tells the two apart. It is judged the way CPU is: it starts a clock
 at 20% and holds it until it falls below 10%, and a host that has been there for
 ten minutes is called *disk-bound*, which is what
 [keeping the work folder in memory](#keeping-the-work-folder-in-memory) is
-suggested on. Available memory includes reclaimable cache. The load
+suggested on. Steal is the same kind of figure for a virtual machine: the share of
+time its hypervisor kept the CPU from it, which CPU occupancy also counts as
+busy, so a machine that is being starved by the host it runs on reads as one
+hard at work. A host at 70% busy with 40% of it steal is doing about 30% of its
+own work, and no change to the pools on it will give the rest back. It is a
+measurement only, shown beside the CPU figure and kept in the history; nothing
+the scheduler decides is judged on it. A physical machine measures zero, and a
+kernel that does not report it measures nothing, which is not the same.
+Available memory includes reclaimable cache. The machine the controller itself runs on is
+sampled the same way on the controller's thirty-second tick and read from
+`GET /api/v1/controller/machine`: it is for a controller whose agents are all
+elsewhere, which has no host of its own to read that machine from and would
+otherwise be a machine nobody can see. It is the machine as the controller's
+procfs describes it, which in a container is the host's, so its CPU count and
+memory come from the same files its figures do. A controller with an embedded
+agent reports the same machine as a host. The reading also carries
+`process_cpu_percent`, the share of the machine's CPU the controller process
+itself used over the same interval, and the Hosts page's **This machine** card
+shows it as **Controller** beside **CPU busy**: a machine at 70% with the
+controller at 0.1% is busy with something else. A controller too old to send it
+leaves the figure out, and the card without it. The load
 average is there because CPU occupancy pins at 100% and then stops saying
 anything: load keeps counting what is queued behind the cores, so it is what
 says a host has been pushed *past* them rather than merely to them. Sampling
@@ -1341,14 +1499,14 @@ because that figure is what its jobs need.
 | Observation | New runner placement |
 | --- | --- |
 | CPU below 85% | Balance across eligible hosts using CPU and memory headroom. |
-| CPU at least 85% | Start at most one runner at a time on that host. Other compatible hosts remain available. |
+| CPU at least 85% | The scheduler places at most as many runners at once on that host as `scheduler.starts_under_pressure` allows (one by default). Other compatible hosts remain available. |
 | CPU at least 95% for 30 seconds across fresh samples | Hold new starts until CPU falls below 85%. |
 | Available memory at or below the host reserve | Hold new starts until memory becomes available. A pool whose next runner would not fit waits too. |
 | Usage missing, older than 90 seconds, or inconsistent with the reported host size | Use configured capacity and reservations; show usage as unavailable. |
-| **Overwhelmed** on a fresh sample: CPU at or above 95% for 30 seconds while a runner with no CPU limit is on the host, the one-minute load average at least twice the host's CPUs while CPU is at or above 85%, or available memory at or below the reserve | **Throttle, step 1 of 3.** The host is stepped down to three quarters of its slots, and every runner on it that has a CPU limit is left 75% of it. The host card says so, `host.throttled` is raised, and the step is audited as `host.throttle`. |
+| **Overwhelmed** on a fresh sample: CPU at or above 95% for 30 seconds while a runner with no CPU limit is on the host, the one-minute load average at least twice the host's CPUs **while its CPU is at or above 85%**, or available memory at or below the reserve | **Throttle, step 1 of 3.** The host is stepped down to three quarters of its slots, and every runner on it that has a CPU limit is left 75% of it. The host card says so, `host.throttled` is raised, and the step is audited as `host.throttle`. |
 | Still overwhelmed two minutes after the last step | **Step 2:** half the slots, and running jobs at half their CPU allocation. |
 | Still overwhelmed two minutes after that | **Step 3:** a quarter of the slots. Running jobs stay at half; the top rung takes slots and nothing else. |
-| **Calm**: CPU below 85% (the load average is not read then), or a load average under one per CPU where CPU is busier, and memory above the reserve, for five minutes without a break. Linux counts tasks waiting on disk in the load average, so below 85% CPU a high load is the disks, not the cores, and fewer slots would not help | **One step back down**, audited as `host.throttle_lift`. The streak starts again, and the throttle is gone once the last step is taken. |
+| **Calm**: CPU below 85% and memory above the reserve, for five minutes without a break. A load average is not a calm test of its own: a load past one per core with the CPU idle is tasks blocked on I/O, which the ladder never acted on going up. | **One step back down**, audited as `host.throttle_lift`. The streak starts again, and the throttle is gone once the last step is taken. |
 | Neither, 90% CPU, say | The rung is kept and the calm streak is broken. Not overwhelmed, and not a host to give slots back to either. |
 | Usage stale for ten minutes while throttled | The throttle is lifted anyway. A host nobody can measure is placed by its configured capacity, exactly as the holds fall back. |
 
@@ -1390,9 +1548,12 @@ agent: a host that offers only the `process` backend has no container to
 update, so its throttle is slots only, and its reason says so.
 
 **How a throttle ends.** Five minutes of calm (every fresh sample under 85%
-CPU, under one runnable task per core and above the memory reserve) lifts one
-rung, and the streak starts again for the next; a sample that is neither calm
-nor overwhelmed breaks the streak without moving the rung. Recovery is longer
+CPU and above the memory reserve) lifts one rung, and the streak starts again
+for the next; a sample that is neither calm nor overwhelmed breaks the streak
+without moving the rung. A high load average with the CPU under the bar is not
+pressure: the kernel counts tasks blocked on a disk or a network filesystem in
+it, and no throttle can relieve those, so it neither climbs the ladder nor
+holds a host on it. Recovery is longer
 than a step up on purpose: a host that recovered in a minute and was pushed
 straight back over would otherwise oscillate with the ladder rather than settle
 on it. If the samples stop (an agent downgraded to a build that does not send
@@ -1479,7 +1640,8 @@ may have, and the build runs in the daemon, so the daemon is given the same and
 the host is charged twice: two of what the pool asked for. A size that came
 from **the host's slot** is one slot, and the pair splits it between them, so
 the host is charged one, and eight slots are eight runners whether or not their
-jobs build images.
+jobs build images. A typed size the pool marks as **the pair's** (`pair_size`) is
+split by the daemon's share like a slot and charged once.
 
 Both halves of that have to stay true together, and each has been wrong once.
 Charging a defaulted pair one share while giving each container a whole one is
@@ -1710,8 +1872,9 @@ charged what its pool asks for, a field left unset is charged one slot's worth
 of the host instead, and a **docker-in-docker pool is charged twice over for
 a figure it typed**, because the backend gives the build's sidecar the same
 limits as the runner. A field left to the host is one slot's share that the pair
-splits between them, and is charged once:
-so a pool asking for 8 CPU needs a 16-CPU host, and a 12-CPU machine that
+splits between them, and is charged once, and so is a typed figure the pool marks
+as the pair's (`pair_size`), which the pair splits the same way. Without it,
+a pool asking for 8 CPU needs a 16-CPU host, and a 12-CPU machine that
 matches its selector in every other way will never take one. The pool editor
 says so as the limits are typed: it names each host its selector reaches that
 could not run the pool, and what that host has against what a runner costs. Note also what a
@@ -1738,17 +1901,26 @@ fleet's rather than the workflow's. In a Docker-in-Docker pool the builds run
 in the sidecar, under a limit of its own, so a kill there leaves a runner that
 finishes its job cleanly; the sidecar's own `OOMKilled` is read once the runner
 has stopped, and the job's explanation says it was the sidecar that was short of
-room. Both show on the job's page, in
+room. A build runs in a container of the sidecar's own daemon, and a kill there
+need not set that flag, so on a host with cgroup v2 the agent also reads the
+kernel's own count of kills (`memory.events`) in each container while it runs,
+and a count above nothing marks the job the same way. That count includes
+containers a job started with a limit of their own (`docker run -m`), so a kill
+is the runner's only where the container's own limit is what ran out
+(`memory.events.local`, on kernels that keep it): a job that carries on past a
+kill under a limit it set itself is left as it ended. It cannot be read where
+the Docker daemon is in a virtual machine or on another host, and a kill that
+ends the job within a second or two can still be missed. Both show on the job's page, in
 `GET /api/v1/jobs/{id}`, in `job_stats` and in the MCP tools.
 
 A job's **requirement** is the ninetieth percentile of the peaks of its last
 twenty measured runs, keyed by repository, workflow, job name and pool, with
 a fifth more memory. A run that was OOM-killed counts as having needed half
-as much memory again as its peak, because its peak is the limit it hit. CPU
-gets no margin: a build uses every core it is given, and a margin would ratchet
-the requirement up run after run. The requirement is never below the pool's
-minimum, and the history is the job rows themselves, so it rolls forward and is
-pruned with `retention.jobs`.
+as much memory again as its peak, because its peak is the limit it hit. The
+requirement is never below the pool's minimum, and the history is the job rows
+themselves, so it rolls forward and is pruned with `retention.jobs`. The job's
+page and `job_stats` still show its CPU peak, but the CPU is never placed for:
+see below.
 
 `scheduler.history_sizing` decides what the requirement does:
 
@@ -1756,16 +1928,30 @@ pruned with `retention.jobs`.
 | --- | --- |
 | `off` | Nothing. Placement is the pool's size and the host's room. |
 | `shadow` (default) | The requirement is worked out, and where a runner went to a host short of it, a waiting job's explanation (`GET /api/v1/jobs/{id}/explanation`, and `get_job`) says so, and so does the controller's debug log. Placement is unchanged. |
-| `on` | A runner created for the pool's queue goes only to a host whose unpromised and measured-free CPU and memory hold the largest requirement among the jobs waiting, and a field the pool leaves to the host is sized up to it (allocation source `history`). A field the pool states is never raised: the requirement then only chooses the host. |
+| `on` | A runner created for the pool's queue goes only to a host whose unpromised memory holds what the jobs waiting need, and where the pool leaves its memory to the host the runner is sized up to it (allocation source `history`). A field the pool states is never raised: the requirement then only chooses the host. |
 
-The constraint is GitHub's: GitHub, not Zoomies, hands a queued job to an
-idle runner, so the fleet cannot put a particular job on a particular runner.
-It places and sizes each runner for the **largest** requirement among the jobs
-waiting on that pool, because any of them may be the one it is given. A light
-job may therefore run on a runner sized for a heavy one beside it, and a
-runner that was already idle before the heavy job queued may take it anyway.
-Pools with distinct labels for heavy jobs are still the way to guarantee a
-size.
+**Memory only.** A job is killed for want of memory and merely slowed for want
+of CPU, and elastic CPU lends a build the cores a host has idle, so a CPU figure
+is no reason to hold a runner back or make it bigger. It used to be one, and it
+went wrong: a build uses every core it is given, so a job's CPU peak is just the
+cores it was handed, and sizing every runner for the heaviest waiting job's
+cores left a handful of runners holding a whole host (seven runners and fifty
+jobs queued, on hosts that were mostly idle).
+
+**Not the heaviest job.** GitHub, not Zoomies, hands a queued job to an idle
+runner, so the fleet cannot put a particular job on a particular runner, and a
+runner created for a queue may be given any job in it. It is sized for the
+`scheduler.history_percentile` of the memory the waiting jobs need (the
+seventy-fifth by default, each job counted once), not for the heaviest, so a few
+heavy jobs do not size every runner and the heaviest quarter lean on the memory
+valve instead. `100` is the old behaviour, sized for the heaviest.
+
+**A bound.** No runner is given more than `scheduler.history_max_multiple`
+times its slot's share of its host's memory (twice by default), however much a
+job wants, and a host is held off only for what a runner could be given there.
+A multiple of `1` never raises a runner above its share and leaves history to
+choose the host alone. Pools with distinct labels for heavy jobs are still the
+way to guarantee a size.
 
 A host short of the requirement gets no runner for it, and the reason says
 why:

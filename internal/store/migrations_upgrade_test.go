@@ -6,9 +6,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // atSchemaBefore builds a database carrying every migration up to but not
@@ -44,9 +46,6 @@ func atSchemaBefore(t *testing.T, name string) string {
 // existed.
 func atSchema(t *testing.T, n int) string {
 	t.Helper()
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "zoomies.db")
-
 	migs, err := loadMigrations()
 	if err != nil {
 		t.Fatalf("loadMigrations: %v", err)
@@ -54,6 +53,14 @@ func atSchema(t *testing.T, n int) string {
 	if n > len(migs) {
 		t.Fatalf("this build has %d migrations, so it cannot be rolled back to %d", len(migs), n)
 	}
+
+	return withMigrations(t, migs[:n])
+}
+
+func withMigrations(t *testing.T, migs []migration) string {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "zoomies.db")
 
 	// Applied straight onto the file rather than through Open, which would
 	// migrate to head on the way past. Trimming the ledger afterwards was the
@@ -69,7 +76,7 @@ func atSchema(t *testing.T, n int) string {
 		name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
 		t.Fatalf("creating the ledger: %v", err)
 	}
-	for _, m := range migs[:n] {
+	for _, m := range migs {
 		if _, err := db.ExecContext(ctx, m.sql); err != nil {
 			t.Fatalf("applying %s: %v", m.name, err)
 		}
@@ -419,11 +426,12 @@ func TestAnOpenWithNothingPendingTakesNoCopy(t *testing.T) {
 	}
 }
 
-// Two is what is worth keeping: the upgrade that just happened, and the one
-// before it -- which is the one an operator reaches for when the first went
-// unnoticed. More would be a copy of the whole database per release, kept
-// forever, on the disk the fleet also needs.
-func TestOnlyTheLastTwoCopiesAreKept(t *testing.T) {
+// Open takes the copy and prunes nothing. It runs before any setting can be read,
+// so the only number it could prune to is one compiled in, and that would delete
+// copies an operator's higher backup.pre_migration_keep was meant to keep: a
+// later pass can lower a count, but cannot bring back a copy that is gone. The
+// controller prunes once its configuration is loaded (PrunePreMigration).
+func TestOpenTakesACopyBeforeMigratingAndRemovesNone(t *testing.T) {
 	ctx := context.Background()
 	path := atSchema(t, 1)
 	root := filepath.Join(filepath.Dir(path), PreMigrationDir)
@@ -446,16 +454,137 @@ func TestOnlyTheLastTwoCopiesAreKept(t *testing.T) {
 	}
 	defer s.Close()
 
+	// The three that were there, and the one this open just took.
 	copies := preMigrationCopies(t, path)
-	// The newest two: the one this open just took, and 20260101.
-	if len(copies) != preMigrationKeep {
-		t.Fatalf("kept %v, want %d", copies, preMigrationKeep)
+	if len(copies) != 4 {
+		t.Fatalf("copies after Open = %v, want the three older ones and the new one", copies)
 	}
-	if contains(copies, BackupDirPrefix+"20240101-000000") {
-		t.Errorf("the oldest copy survived: %v", copies)
+	if !contains(copies, BackupDirPrefix+"20240101-000000") {
+		t.Errorf("Open removed the oldest copy, which only the controller may do once it knows the setting: %v", copies)
 	}
 	if _, err := os.Stat(stranger); err != nil {
-		t.Errorf("retention removed a directory this package did not name: %v", err)
+		t.Errorf("a directory this package did not name was removed: %v", err)
+	}
+}
+
+// breakTable puts a table where a migration is about to create one, so that the
+// migration fails, as one does on a database that has been edited by hand.
+func breakTable(t *testing.T, path, table string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE ` + table + ` (x INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A migration that fails stops the controller from starting, and the service
+// unit restarts it every five seconds. Every start used to take another full
+// copy of the database before trying the migration again, so a database of
+// hundreds of megabytes filled the disk it shares with the runner images in
+// minutes, which made the migration less likely to ever succeed.
+func TestAMigrationThatFailsAgainDoesNotCopyTheDatabaseAgain(t *testing.T) {
+	ctx := context.Background()
+	path := atSchemaBefore(t, "0030_providers.sql")
+	breakTable(t, path, "providers")
+
+	start := time.Now()
+	for i := range 3 {
+		// A second apart, so that a copy per start would have a name of its own.
+		now := start.Add(time.Duration(i) * time.Second)
+		if s, err := Open(ctx, Options{Path: path, Now: func() time.Time { return now }}); err == nil {
+			s.Close()
+			t.Fatalf("open %d succeeded although a migration cannot apply", i+1)
+		}
+	}
+	if copies := preMigrationCopies(t, path); len(copies) != 1 {
+		t.Fatalf("three starts that failed the same migration left %d copies, want 1: %v", len(copies), copies)
+	}
+}
+
+// A copy is only the way back to the database it was taken of. One taken before
+// an earlier migration is not the way back to a database that has moved past it,
+// so a start whose ledger has changed since takes a copy of its own, and the
+// start after that reuses it.
+func TestAMigrationThatFailsLaterStillGetsACopyOfWhereTheDatabaseIsNow(t *testing.T) {
+	ctx := context.Background()
+	path := atSchemaBefore(t, "0030_providers.sql")
+	// 0030 and 0031 apply, 0032 fails: the ledger moves between the first start and the second.
+	breakTable(t, path, "host_samples")
+
+	start := time.Now()
+	var counts []int
+	for i := range 3 {
+		now := start.Add(time.Duration(i) * time.Second)
+		if s, err := Open(ctx, Options{Path: path, Now: func() time.Time { return now }}); err == nil {
+			s.Close()
+			t.Fatalf("open %d succeeded although a migration cannot apply", i+1)
+		}
+		counts = append(counts, len(preMigrationCopies(t, path)))
+	}
+	if want := []int{1, 2, 2}; !slices.Equal(counts, want) {
+		t.Fatalf("copies after each start = %v, want %v: one before the first migration, one once the ledger had moved, then none", counts, want)
+	}
+}
+
+// A migration that fails leaves the ledger as it was, so the release before it
+// still opens the database, and it is what gets put back, by hand or by the
+// upgrade's own rollback. It then writes for as long as it runs. The next
+// upgrade found the first one's copy at the ledger the database still had and
+// kept it as the way back, short of everything written in between.
+func TestACopyIsNotReusedOnceTheDatabaseHasBeenWrittenSince(t *testing.T) {
+	ctx := context.Background()
+	path := atSchemaBefore(t, "0030_providers.sql")
+	breakTable(t, path, "providers")
+	failToOpen := func(now time.Time) {
+		t.Helper()
+		if s, err := Open(ctx, Options{Path: path, Now: func() time.Time { return now }}); err == nil {
+			s.Close()
+			t.Fatal("the open succeeded although a migration cannot apply")
+		}
+	}
+	start := time.Now()
+	failToOpen(start)
+	copies := preMigrationCopies(t, path)
+	if len(copies) != 1 {
+		t.Fatalf("the first failed start left %d copies, want 1: %v", len(copies), copies)
+	}
+
+	// Both as they were an hour ago, so that the write below is later than the
+	// copy on any file system's clock and not by the few milliseconds a test takes.
+	earlier := time.Now().Add(-time.Hour)
+	for _, file := range []string{path, filepath.Join(filepath.Dir(path), PreMigrationDir, copies[0], BackupDBName)} {
+		if err := os.Chtimes(file, earlier, earlier); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO settings (key, value, secret, updated_at) VALUES ('written-since', 'the old release at work', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	failToOpen(start.Add(21 * 24 * time.Hour))
+	copies = preMigrationCopies(t, path)
+	if len(copies) != 2 {
+		t.Fatalf("a start after the database was written again left %d copies, want 2: the first one no longer holds what the database does: %v", len(copies), copies)
+	}
+	newest, err := sql.Open("sqlite", "file:"+filepath.Join(filepath.Dir(path), PreMigrationDir, copies[1], BackupDBName)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newest.Close()
+	var kept int
+	if err := newest.QueryRow(`SELECT COUNT(*) FROM settings WHERE key = 'written-since'`).Scan(&kept); err != nil || kept != 1 {
+		t.Fatalf("the newest copy holds %d of the one row written since the first (%v)", kept, err)
 	}
 }
 
@@ -719,5 +848,37 @@ func TestAnUpgradeDoesNotPromoteWhatWasMadeAfterTheRoleSplit(t *testing.T) {
 	}
 	if got := roleOf("tok_after"); got != string(RoleAdmin) {
 		t.Errorf("a token minted after the split was elevated to %q", got)
+	}
+}
+
+// Vision shipped two migrations with prefixes later used upstream. Opening an
+// existing ledger must apply both upstream names without replaying Vision SQL.
+func TestVisionWorkingSetUpgrade(t *testing.T) {
+	migs, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vision []migration
+	for _, m := range migs {
+		if m.name < "0135_" || m.name == "0135_job_working_set_peak.sql" || m.name == "0136_job_working_set_final.sql" {
+			vision = append(vision, m)
+		}
+	}
+	path := withMigrations(t, vision)
+	ctx := context.Background()
+	s, err := Open(ctx, Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	applied, err := s.AppliedMigrations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != len(migs) || len(applied)-len(vision) < 14 {
+		t.Fatalf("upgraded %d names to %d, want all %d", len(vision), len(applied), len(migs))
+	}
+	if err := s.IntegrityCheck(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

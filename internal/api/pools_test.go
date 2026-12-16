@@ -5,8 +5,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/eyupio/zoomies/internal/controller"
+	"github.com/eyupio/zoomies/internal/events"
 	"github.com/eyupio/zoomies/internal/store"
 )
 
@@ -187,6 +189,15 @@ func TestPoolValidationNamesTheField(t *testing.T) {
 			b["backend"] = "process"
 			b["cache"] = map[string]any{"enabled": true, "scope": "pool", "tools": true}
 		}, "cache.tools", "container runners"},
+		// The cache service keeps the Actions cache under the pool cache's scope,
+		// and listens on a container network a process runner is not on.
+		{"cache service without the cache", func(b map[string]any) {
+			b["cache"] = map[string]any{"enabled": false, "scope": "pool", "service": true}
+		}, "cache.service", "turn the cache on"},
+		{"cache service on a process runner", func(b map[string]any) {
+			b["backend"] = "process"
+			b["cache"] = map[string]any{"enabled": true, "scope": "pool", "service": true}
+		}, "cache.service", "container runners"},
 		// In-memory folders are a mount on a container, and a tmpfs is charged
 		// to the runner's memory limit: a size that cannot work is refused where
 		// it is typed, naming the folder, rather than becoming a runner that is
@@ -231,9 +242,28 @@ func TestPoolValidationNamesTheField(t *testing.T) {
 			b["docker_mode"] = "dind"
 			b["resources"] = map[string]any{"daemon_share_percent": 97}
 		}, "resources.daemon_share_percent", "between 10 and 90"},
+		// pair_size says what a typed size is, so it needs a daemon to share it
+		// with and a typed size to be; and each half it makes has to be a
+		// runner's worth.
+		{"pair_size on a pool with no daemon", func(b map[string]any) {
+			b["docker_mode"] = "none"
+			b["resources"] = map[string]any{"cpus": 2, "pair_size": true}
+		}, "resources.pair_size", "docker_mode dind"},
+		{"pair_size with no typed size", func(b map[string]any) {
+			b["docker_mode"] = "dind"
+			b["resources"] = map[string]any{"pair_size": true}
+		}, "resources.pair_size", "types none"},
+		{"a pair size whose thinner half is under a quarter of a core", func(b map[string]any) {
+			b["docker_mode"] = "dind"
+			b["resources"] = map[string]any{"cpus": 1, "pair_size": true, "daemon_cpu_share_percent": 80}
+		}, "resources.cpus", "with pair_size"},
 		// A shared limit is a parent cgroup over a runner and its sidecar at the
 		// typed size: it needs both a sidecar and a typed size, and it would cap
 		// every loan the memory valve made.
+		{"shared and split limits are mutually exclusive", func(b map[string]any) {
+			b["docker_mode"] = "dind"
+			b["resources"] = map[string]any{"memory_mb": 8192, "pair_size": true, "dind_shared_limit": true}
+		}, "resources.dind_shared_limit", "pair_size"},
 		{"a shared limit on a pool with no sidecar", func(b map[string]any) {
 			b["docker_mode"] = "none"
 			b["resources"] = map[string]any{"memory_mb": 8192, "dind_shared_limit": true}
@@ -847,9 +877,9 @@ func TestAPoolWithNoPlatformFallsBackToTheInstanceDefault(t *testing.T) {
 	}
 }
 
-// GitHub adds self-hosted and the os and arch labels to every just-in-time
-// runner itself, so an ephemeral pool cannot promise to leave them out; saying
-// so at creation is better than a scheduler that disagrees with GitHub.
+// Zoomies mints every just-in-time runner with self-hosted and the os and
+// arch labels, so an ephemeral pool cannot promise to leave them out; saying
+// so at creation is better than a pool that says one thing and does another.
 func TestOnlyANonEphemeralPoolMayLeaveOutTheDefaultLabels(t *testing.T) {
 	h := newHarness(t)
 	inst := h.installation()
@@ -1759,6 +1789,68 @@ func TestAPoolsSidecarImageIsSetReadBackAndCleared(t *testing.T) {
 	cleared.mustStatus(t, http.StatusOK, "clear")
 	if stored, err := h.st.GetPool(h.ctx, pool.ID); err != nil || stored.DinDImage != "" {
 		t.Fatalf("a cleared dind image = %v, %v", stored, err)
+	}
+}
+
+// An operator who edits a pool is looking at the page, and the problems bell has
+// to follow the edit and not stand still for the gap the controller leaves between
+// workings out of the figures it sends. The edit is made straight after a pass that
+// worked them out, which is where a bell that waited would be caught.
+func TestAPoolEditIsShownInTheProblemsListWithoutWaitingOutTheGap(t *testing.T) {
+	h := newHarness(t)
+	inst := h.installation()
+	h.host("vm-1")
+	pool := h.pool(inst, "zoomies-arm")
+	admin, _ := h.user("admin", store.RoleAdmin)
+
+	sub := h.ctrl.Events().Subscribe(h.ctx, events.SubscribeOptions{Kinds: []events.Kind{events.KindProblems}})
+	if err := h.ctrl.Reconcile(h.ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	select {
+	case <-sub.C:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the first pass told the stream no problems list, so there is no gap to be inside")
+	}
+
+	h.do(request{method: http.MethodPatch, path: "/api/v1/pools/" + pool.ID, cookie: h.session(admin),
+		body: map[string]any{"run_as_root": true}}).
+		mustStatus(t, http.StatusOK, "edit the pool")
+	if err := h.ctrl.Reconcile(h.ctx); err != nil {
+		t.Fatalf("Reconcile after the edit: %v", err)
+	}
+	select {
+	case <-sub.C:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the pass after a pool edit told the stream no problems list; the bell would stand still for the rest of the gap")
+	}
+}
+
+// The editor offers the toolchain image only where one is published, and takes
+// its reference from here rather than building the string itself: an operating
+// system with no such image would otherwise be a pool that validates and then
+// never starts a runner.
+func TestThePlatformCatalogueNamesTheFullImageOnlyWhereOneIsPublished(t *testing.T) {
+	h := newHarness(t)
+	u, _ := h.user("viewer", store.RoleViewer)
+	resp := h.do(request{method: http.MethodGet, path: "/api/v1/pools/platforms", cookie: h.session(u)})
+	resp.mustStatus(t, http.StatusOK, "platforms")
+	var list struct {
+		Items []platformOption `json:"items"`
+	}
+	resp.into(t, &list)
+	byKey := map[string]platformOption{}
+	for _, p := range list.Items {
+		byKey[p.OS+" "+p.OSVersion] = p
+	}
+	if got := byKey["ubuntu 24.04"].FullImage; got != "ghcr.io/eyupio/zoomies-runner-full:ubuntu-2404" {
+		t.Errorf("ubuntu 24.04 full image = %q", got)
+	}
+	for _, other := range []string{"debian 12", "fedora 42", "rocky 9"} {
+		p, ok := byKey[other]
+		if !ok || p.FullImage != "" {
+			t.Errorf("%s: present=%v full image=%q, want one that exists and has none", other, ok, p.FullImage)
+		}
 	}
 }
 

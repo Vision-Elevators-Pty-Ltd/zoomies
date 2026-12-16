@@ -179,18 +179,21 @@ func TestRepairSourceLeavesOutAFileItMayNotHaveAndNamesIt(t *testing.T) {
 func itoa(n int) string { return strconv.Itoa(n) }
 
 // GitHub omits PR links on some runs. Commit lookup must recover the PR
-// without admitting a closed PR, a fork or a different head.
+// without admitting a closed PR, a fork or a different head. A commit no open
+// PR points at is settled as closed: the PR was closed, merged or superseded,
+// and a failure of it must leave the attention list rather than be offered for
+// a repair that can never start.
 func TestRepairRunResolvesMissingPullLinksAndKeepsAdmissionChecks(t *testing.T) {
 	for _, tc := range []struct {
-		name, candidates, pull, message string
+		name, candidates, pull, message, changed string
 	}{
-		{"open PR", `[{"number":1}]`, testPull, ""},
-		{"missing PR state", `[{"number":1}]`, strings.Replace(testPull, `"open"`, `""`, 1), "open PR"},
-		{"closed PR", `[{"number":1}]`, strings.Replace(testPull, `"open"`, `"closed"`, 1), "PR #1 is closed or merged"},
-		{"stale head", `[{"number":1}]`, strings.Replace(testPull, `"old"`, `"new"`, 1), "newer commits"},
-		{"no PR", `[]`, "", "single PR"},
-		{"ambiguous commit", `[{"number":1},{"number":2}]`, "", "single PR"},
-		{"fork PR", `[{"number":1}]`, strings.Replace(testPull, "acme/repo", "other/repo", 1), "forks"},
+		{"open PR", `[{"number":1}]`, testPull, "", ""},
+		{"missing PR state", `[{"number":1}]`, strings.Replace(testPull, `"open"`, `""`, 1), "open PR", ""},
+		{"closed PR", `[{"number":1}]`, strings.Replace(testPull, `"open"`, `"closed"`, 1), "PR #1 is closed or merged", ""},
+		{"stale head", `[{"number":1}]`, strings.Replace(testPull, `"old"`, `"new"`, 1), "newer commits", ""},
+		{"no PR", `[]`, "", "No open pull request is at this failed run", "closed"},
+		{"ambiguous commit", `[{"number":1},{"number":2}]`, "", "single PR", ""},
+		{"fork PR", `[{"number":1}]`, strings.Replace(testPull, "acme/repo", "other/repo", 1), "forks", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -214,7 +217,12 @@ func TestRepairRunResolvesMissingPullLinksAndKeepsAdmissionChecks(t *testing.T) 
 				}
 			})
 			p, err := c.RepairPullForRun(context.Background(), "acme/repo", 9)
-			if tc.message != "" {
+			if tc.changed != "" {
+				var changed *RepairTargetChanged
+				if !errors.As(err, &changed) || changed.Code != tc.changed || !strings.Contains(err.Error(), tc.message) {
+					t.Fatalf("pull %+v, error %v; want settled as %q with %q", p, err, tc.changed, tc.message)
+				}
+			} else if tc.message != "" {
 				if !errors.Is(err, ErrRepairUnsupported) || !strings.Contains(err.Error(), tc.message) {
 					t.Fatalf("pull %+v, error %v; want %q", p, err, tc.message)
 				}
@@ -228,21 +236,21 @@ func TestRepairRunResolvesMissingPullLinksAndKeepsAdmissionChecks(t *testing.T) 
 // A repair page names the pull request it is about, and where it is going. The
 // base is not the repository's default branch: a pull request can target a
 // release branch, and the page must say which.
-func TestRepairPullReadsTitleAuthorBranchAndBase(t *testing.T) {
+func TestRepairPullReadsTitleAuthorBranchAndBaseIdentity(t *testing.T) {
 	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path != "/repos/acme/repo/pulls/7" {
 			http.NotFound(w, r)
 			return
 		}
-		w.Write([]byte(`{"number":7,"state":"open","title":"Retry transient 502s","html_url":"https://github.com/acme/repo/pull/7","user":{"id":9,"login":"dana"},"head":{"ref":"fix/retry","sha":"abc","repo":{"full_name":"acme/repo","default_branch":"main"}},"base":{"ref":"release/1.2"}}`))
+		w.Write([]byte(`{"number":7,"state":"open","title":"Retry transient 502s","html_url":"https://github.com/acme/repo/pull/7","user":{"id":9,"login":"dana"},"head":{"ref":"fix/retry","sha":"abc","repo":{"full_name":"acme/repo","default_branch":"main"}},"base":{"ref":"release/1.2","sha":"def"}}`))
 	})
 	got, err := c.RepairPull(t.Context(), "acme/repo", 7)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := RepairPull{
-		Number: 7, AuthorID: 9, Author: "dana", Branch: "fix/retry", Base: "release/1.2",
+		Number: 7, AuthorID: 9, Author: "dana", Branch: "fix/retry", Base: "release/1.2", BaseSHA: "def",
 		HeadSHA: "abc", Title: "Retry transient 502s", URL: "https://github.com/acme/repo/pull/7",
 		DefaultBranch: "main", Open: true,
 	}
@@ -492,5 +500,211 @@ func TestRepairFailuresSkipsFailedJobsWithNoLog(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] != "test: real failure" {
 		t.Fatalf("evidence = %q, want only the job with a log", got)
+	}
+}
+
+// A failed job's log goes to the model as evidence, and GitHub masks only the
+// secrets it was given: a password a script put in an address is in it as written.
+func TestRepairFailuresDoNotSendTheSecretsInALogToTheModel(t *testing.T) {
+	var base string
+	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/acme/repo/actions/runs":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"workflow_runs":[{"id":7,"head_sha":"old","status":"completed"}]}`))
+		case r.URL.Path == "/repos/acme/repo/actions/runs/7/jobs":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"jobs":[{"id":2,"name":"deploy","conclusion":"failure"}]}`))
+		case r.URL.Path == "/repos/acme/repo/actions/jobs/2/logs":
+			http.Redirect(w, r, base+"/_logs/2", http.StatusFound)
+		case r.URL.Path == "/_logs/2":
+			w.Write([]byte("2026-10-30T20:00:00.0000000Z ##[error]pull failed for https://ci:hunter2@registry.example.com/img\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	base = strings.TrimSuffix(c.asInstallation.BaseURL(), "/")
+	got, err := c.RepairFailures(t.Context(), "acme/repo", RepairPull{Number: 1, HeadSHA: "old"}, 0)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("evidence = %q, %v", got, err)
+	}
+	if strings.Contains(got[0], "hunter2") {
+		t.Fatalf("the evidence sent to the model holds the password: %q", got[0])
+	}
+	if !strings.Contains(got[0], "pull failed") {
+		t.Fatalf("the failure itself was lost: %q", got[0])
+	}
+}
+
+func TestRepairOpenPullsReadsOpenPullIdentityAndDraftState(t *testing.T) {
+	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/repos/acme/repo/pulls" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write([]byte(`[{"number":7,"title":"Retry transient 502s","state":"open","draft":true,"html_url":"https://github.com/acme/repo/pull/7","head":{"ref":"fix/retry","sha":"abc","repo":{"full_name":"acme/repo","default_branch":"main"}},"base":{"ref":"release/1.2","sha":"def"}}]`))
+	})
+	pulls, capped, err := c.RepairOpenPulls(t.Context(), "acme/repo", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capped || len(pulls) != 1 {
+		t.Fatalf("pulls %+v capped %t", pulls, capped)
+	}
+	want := RepairPull{
+		Number: 7, Title: "Retry transient 502s", Branch: "fix/retry", Base: "release/1.2",
+		BaseSHA: "def", HeadSHA: "abc", URL: "https://github.com/acme/repo/pull/7",
+		DefaultBranch: "main", Draft: true, Open: true,
+	}
+	if pulls[0] != want {
+		t.Fatalf("got  %+v\nwant %+v", pulls[0], want)
+	}
+}
+
+func TestRepairPullRefusesADraft(t *testing.T) {
+	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"number":7,"state":"open","draft":true,"head":{"ref":"fix/retry","sha":"abc","repo":{"full_name":"acme/repo","default_branch":"main"}},"base":{"ref":"main"}}`))
+	})
+	if _, err := c.RepairPull(t.Context(), "acme/repo", 7); !errors.Is(err, ErrRepairUnsupported) {
+		t.Fatalf("a draft was admitted: %v", err)
+	}
+}
+
+func TestRepairCheckEvidenceKeepsEachProducerAndOutcome(t *testing.T) {
+	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/repo/commits/abc/check-runs":
+			w.Write([]byte(`{"total_count":1,"check_runs":[{"name":"build","status":"completed","conclusion":"failure","details_url":"https://github.test/build","app":{"slug":"github-actions"}}]}`))
+		case "/repos/acme/repo/commits/abc/status":
+			w.Write([]byte(`{"total_count":1,"state":"failure","statuses":[{"context":"ci/legacy","state":"failure","target_url":"https://github.test/legacy"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	got, err := c.RepairCheckEvidence(t.Context(), "acme/repo", "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "failed" || got.Total != 2 || got.Truncated || len(got.Checks) != 2 {
+		t.Fatalf("evidence %+v", got)
+	}
+	if got.Checks[0].Name != "build" || got.Checks[0].App != "github-actions" || got.Checks[0].Kind != "check_run" {
+		t.Fatalf("check run evidence lost: %+v", got.Checks[0])
+	}
+	if got.Checks[1].Name != "ci/legacy" || got.Checks[1].Kind != "status" || got.Checks[1].Conclusion != "failure" {
+		t.Fatalf("legacy status evidence lost: %+v", got.Checks[1])
+	}
+}
+
+func TestRepairConflictEvidencePinsMergeabilityAndMergeBase(t *testing.T) {
+	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/repo/pulls/7":
+			w.Write([]byte(`{"number":7,"state":"open","mergeable":false,"mergeable_state":"dirty","head":{"sha":"head","repo":{"full_name":"acme/repo"}},"base":{"ref":"main","sha":"base"}}`))
+		case "/repos/acme/repo/compare/base...head":
+			w.Write([]byte(`{"merge_base_commit":{"sha":"merge-base"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	got, err := c.RepairConflictEvidence(t.Context(), "acme/repo", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HeadSHA != "head" || got.BaseRef != "main" || got.BaseSHA != "base" || got.MergeBaseSHA != "merge-base" ||
+		!got.MergeableKnown || got.Mergeable || got.MergeState != "dirty" {
+		t.Fatalf("conflict evidence %+v", got)
+	}
+}
+
+func TestRepairConflictEvidenceLeavesUnknownMergeabilityUnknown(t *testing.T) {
+	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/repo/pulls/7":
+			w.Write([]byte(`{"number":7,"state":"open","mergeable":null,"head":{"sha":"head","repo":{"full_name":"acme/repo"}},"base":{"ref":"main","sha":"base"}}`))
+		case "/repos/acme/repo/compare/base...head":
+			w.Write([]byte(`{"merge_base_commit":{"sha":"merge-base"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	got, err := c.RepairConflictEvidence(t.Context(), "acme/repo", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MergeableKnown || got.MergeBaseSHA != "merge-base" {
+		t.Fatalf("unknown mergeability was guessed: %+v", got)
+	}
+}
+
+// A watch reads the pull request, then its conflicts. The second read used to
+// fetch the same pull request again; the conflict reading must come out the same
+// from the first read plus the one request only the compare endpoint can answer.
+func TestRepairConflictForGivesTheSameReadingFromOneFewerRequest(t *testing.T) {
+	var requests []string
+	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/repo/pulls/7":
+			w.Write([]byte(`{"number":7,"state":"open","mergeable":false,"mergeable_state":"dirty","head":{"ref":"fix","sha":"head","repo":{"full_name":"acme/repo","default_branch":"main"}},"base":{"ref":"main","sha":"base"}}`))
+		case "/repos/acme/repo/compare/base...head":
+			w.Write([]byte(`{"merge_base_commit":{"sha":"merge-base"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	want, err := c.RepairConflictEvidence(t.Context(), "acme/repo", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("RepairConflictEvidence made %d requests, want the pull request and the compare: %v", len(requests), requests)
+	}
+
+	requests = nil
+	pull, err := c.RepairPull(t.Context(), "acme/repo", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pull.MergeableKnown || pull.Mergeable || pull.MergeState != "dirty" {
+		t.Fatalf("the pull read lost its mergeability: %+v", pull)
+	}
+	got, err := c.RepairConflictFor(t.Context(), "acme/repo", pull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("reading from the pull = %+v, want %+v", got, want)
+	}
+	if len(requests) != 2 || requests[1] != "/repos/acme/repo/compare/base...head" {
+		t.Fatalf("the pull and its conflicts took %v, want the pull once and then only the compare", requests)
+	}
+}
+
+func TestRepairConflictForLeavesUnknownMergeabilityUnknown(t *testing.T) {
+	c := repairTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/repo/pulls/7":
+			w.Write([]byte(`{"number":7,"state":"open","mergeable":null,"head":{"ref":"fix","sha":"head","repo":{"full_name":"acme/repo","default_branch":"main"}},"base":{"ref":"main","sha":"base"}}`))
+		case "/repos/acme/repo/compare/base...head":
+			w.Write([]byte(`{"merge_base_commit":{"sha":"merge-base"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	pull, err := c.RepairPull(t.Context(), "acme/repo", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.RepairConflictFor(t.Context(), "acme/repo", pull)
+	if err != nil || got.MergeableKnown || got.MergeBaseSHA != "merge-base" {
+		t.Fatalf("unknown mergeability was guessed: %+v, %v", got, err)
 	}
 }

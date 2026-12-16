@@ -211,7 +211,7 @@
   --z-radius-md: 8px;
   --z-radius-lg: 12px;
   /* The stage: the dark panel the dog stands on, on the pages before sign-in. */
-  --z-radius-xl: 28px;
+  --z-radius-xl: 14px;
   --z-radius-full: 9999px;
 
   /* Borders --------------------------------------------------------------
@@ -273,8 +273,8 @@
    * up needs the opposite. Body text is left alone.
    * ------------------------------------------------------------------ */
   --z-tracking-tight: -0.01em;
-  --z-tracking-wide: 0.04em;
-  --z-tracking-wider: 0.08em;
+  --z-tracking-wide: 0.01em;
+  --z-tracking-wider: 0.02em;
   /* How far a hover underline sits below a quiet link, clear of the
      descenders so "EyUp.io" does not read as a strikethrough. */
   --z-underline-offset: 0.15em;
@@ -344,6 +344,20 @@
   /* A key and its value, as the Settings pages lay out a list of facts. */
   --z-facts-columns: minmax(0, 11rem) minmax(0, 1fr);
 
+  /* The command centre. The ring is the one thing on the page read from
+     across a room, so it is sized for that and shrinks on a phone; its stroke
+     is thick enough to read as an arc at that distance. A runner tile is one
+     height whatever it holds, so a lane's grid never reflows when a runner
+     comes or goes: two lines, a bar and their padding. */
+  --z-command-ring: 9.25rem;
+  --z-command-ring-phone: calc(var(--z-command-ring) * 0.75);
+  --z-command-ring-stroke: 0.625rem;
+  --z-command-tile-height: 3.5rem;
+  /* The rail's width beside the deck. The deck is laid against it from
+     outside the rail's grid, so the two scroll apart, and both rules read it. */
+  --z-command-rail: 20rem;
+  --z-tour-pager: 3.5rem;
+
   /* The window, which on a phone is not the same thing as 100%. A mobile
      browser answers a page that overflows sideways by laying the whole thing
      out in a wider block and showing it smaller, and everything positioned
@@ -396,13 +410,10 @@
      because both sit in the bottom-right corner. */
   --z-eli-launcher: 3.5rem;
   /* The launcher's corner, reserved: its own width, the gap it sits in from the
-     window's edge, and a little air. An action bar ends its primary action
-     before this lane rather than underneath the button, which cannot be pressed
-     through and does not move out of the way. */
+     window's edge, and a little air. The command centre's ticker ends its last
+     words before this lane rather than underneath the button, which cannot be
+     pressed through and does not move out of the way. */
   --z-eli-lane: calc(var(--z-eli-launcher) + var(--z-space-5) + var(--z-space-2));
-  /* The same corner measured upwards: how far the button's top edge reaches
-     above the window's bottom, so a page's last line can end below it. */
-  --z-eli-clearance: calc(var(--z-eli-launcher) + var(--z-space-10) + var(--z-space-2));
 
   color-scheme: light;
 }

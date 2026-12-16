@@ -833,6 +833,65 @@ func TestRetiredRunnerIsReplaced(t *testing.T) {
 	}
 }
 
+// A draining runner holds its slot until it is gone and counts for nothing
+// else. Counted towards the minimum, it made every pass that ran during a drain
+// find the same surplus again: a warm pool was drained to nothing and rebuilt,
+// a retired runner's replacement was stopped the pass after it was made, and
+// making room for one job took every idle runner the pool had.
+func TestADrainingRunnerCountsOnlyAgainstTheMaximum(t *testing.T) {
+	draining := func(id string, p *store.Pool) *store.Runner {
+		r := testRunner(id, p, store.RunnerDraining, time.Minute)
+		since := ago(3 * time.Second)
+		r.DrainingSince = &since
+		return r
+	}
+	warm := func(min, max int) *store.Pool {
+		p := testPool("ci", "ci")
+		p.MinRunners, p.MaxRunners = min, max
+		return p
+	}
+	amd, arm := hostOn("host_a", "ubuntu", "24.04", "amd64", 8), hostOn("host_b", "ubuntu", "24.04", "arm64", 1)
+
+	tests := []struct {
+		name        string
+		pool        *store.Pool
+		runners     func(p *store.Pool) []*store.Runner
+		jobs        []*store.Job
+		wantCreates int
+	}{
+		{"three of five idle runners are draining and the minimum of two is kept", warm(2, 10),
+			func(p *store.Pool) []*store.Runner {
+				return []*store.Runner{draining("a", p), draining("b", p), draining("c", p),
+					idleRunner("d", p, 10*time.Minute), idleRunner("e", p, 10*time.Minute)}
+			}, nil, 0},
+		{"a retired runner's replacement outlives the retirement", warm(1, 10),
+			func(p *store.Pool) []*store.Runner {
+				return []*store.Runner{draining("old", p), testRunner("new", p, store.RunnerProvisioning, 3*time.Second)}
+			}, nil, 0},
+		{"and does so in a pool whose minimum is its maximum", warm(1, 1),
+			func(p *store.Pool) []*store.Runner {
+				return []*store.Runner{draining("old", p), testRunner("new", p, store.RunnerProvisioning, 3*time.Second)}
+			}, nil, 0},
+		{"room made for one job is not made twice", warm(0, 2),
+			func(p *store.Pool) []*store.Runner {
+				return []*store.Runner{draining("r1", p), idleRunner("r2", p, time.Second)}
+			}, []*store.Job{queued("arm", time.Minute, "arm64", "ci")}, 0},
+		{"a draining runner is not one of the minimum", warm(2, 10),
+			func(p *store.Pool) []*store.Runner { return []*store.Runner{draining("a", p), draining("b", p)} }, nil, 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pp := only(t, Decide(snap([]*store.Pool{tc.pool}, tc.runners(tc.pool), tc.jobs, []*store.Host{amd, arm})))
+			if got := runnerIDs(pp.Actions, ActionDrain); len(got) != 0 {
+				t.Errorf("drained %v, want nothing: the pool has no more than it wants (reason %q)", got, pp.Reason)
+			}
+			if n := countOf(pp.Actions, ActionCreate); n != tc.wantCreates {
+				t.Errorf("got %d creates, want %d (desired %d, current %d)", n, tc.wantCreates, pp.Desired, pp.Current)
+			}
+		})
+	}
+}
+
 func TestFailedRunnerDoesNotHoldThePoolShort(t *testing.T) {
 	p := testPool("linux-x64", "linux")
 	p.MinRunners = 1
@@ -1817,6 +1876,24 @@ func TestAPoolWithNoPlatformStillGoesAnywhere(t *testing.T) {
 	}
 }
 
+func TestHostIsPlatformAgreesWithMatchesForAPoolWithNoPlatform(t *testing.T) {
+	// HostIsPlatform answers a pool with no platform without asking the host
+	// for its own. That shortcut is only sound while Matches says the same,
+	// whatever the host reports, including fields it cannot normalise.
+	pool := testPool("any", "any")
+	hosts := []*store.Host{
+		testHost("host_blank", 2, 0),
+		hostOn("host_ubuntu", "ubuntu", "24.04", "arm64", 2),
+		hostOn("host_odd", " Plan9 ", "x", "mips", 2),
+	}
+	for _, h := range hosts {
+		want := pool.Platform.Matches(h.Platform())
+		if got := HostIsPlatform(h, pool); got != want || !got {
+			t.Errorf("%s: HostIsPlatform = %v, Matches = %v; a pool with no platform must match every host", h.ID, got, want)
+		}
+	}
+}
+
 func TestAPlatformMismatchExplainsItselfWithTheMachineToAdd(t *testing.T) {
 	pool := testPool("zoomies-4vcpu-ubuntu-2404-arm64", "zoomies-4vcpu-ubuntu-2404-arm64")
 	pool.Platform = store.Platform{OS: "ubuntu", OSVersion: "24.04", Arch: "arm64"}
@@ -1908,6 +1985,24 @@ func TestADrainStillFinishingItsJobIsNeverFailedForTakingTooLong(t *testing.T) {
 
 	if fails := actionsOf(plan.Actions, ActionFail); len(fails) != 0 {
 		t.Fatalf("a runner still running a job was failed for draining slowly: %+v", fails)
+	}
+}
+
+// A busy reusable runner that is drained is left to finish its job, which can
+// take far longer than the drain timeout, and its stop is issued only once the
+// job has ended and its registration is withdrawn. Until then nothing was lost:
+// the wait belongs to the controller's sweep, and failing the runner the moment
+// its long job ends would mark a clean drain as a fault, with a reason that says
+// a stop was never carried out when none was ever issued.
+func TestADrainWaitingOnItsJobIsNotFailedWhenTheJobEnds(t *testing.T) {
+	p := testPool("builders", "self-hosted")
+	r := drainingRunner("run_waited", p, 40*time.Minute)
+	r.DrainAfterJob = true
+
+	plan := Decide(snap([]*store.Pool{p}, []*store.Runner{r}, nil, []*store.Host{testHost("host_a", 4, 1)}))
+
+	if fails := actionsOf(plan.Actions, ActionFail); len(fails) != 0 {
+		t.Fatalf("a drain still waiting for its stop to be issued was failed: %+v", fails)
 	}
 }
 

@@ -163,12 +163,9 @@ test('the list shows both pools and names the risk the arm64 one carries', async
   // else -- rather than only appearing on hover.
   await expect(arm).toContainText('docker-in-docker');
   await expect(arm).toContainText('persistent runners');
-  await expect(arm).toContainText('Docker in Docker');
-  await expect(arm).toContainText('Reused');
 
   // The safe pool says so by having nothing to say.
   await expect(linux).not.toContainText('risk');
-  await expect(linux).toContainText('One job');
 
   // The row's own figures are the way into the runners they count: "n of m
   // busy" narrows the Runners page to this pool, which is one URL away and
@@ -583,6 +580,52 @@ test('the runner section names the image the chosen operating system will boot',
   // And an operating system nothing in the fleet runs is said to match nothing.
   await os.selectOption('fedora-42');
   await expect(page.getByText('No connected host matches')).toBeVisible();
+});
+
+test('the runner image is a dropdown that says what each choice holds and keeps an image of your own', async ({
+  page,
+}) => {
+  await goto(page, '/pools/new', 'Create a pool');
+  await openSection(page, 'runner');
+
+  // Nothing chosen is the standard image, and the words for it are on the page
+  // before anyone has to open anything.
+  const image = page.getByLabel('Runner image');
+  await expect(image).toHaveValue('standard');
+  const standard = page.getByRole('region', { name: 'About the Standard image' });
+  await expect(standard).toContainText('What is in it');
+  await expect(standard).toContainText('Docker client added');
+
+  // The toolchain image is the one that used to be reachable only by typing its
+  // name. The default operating system has it, and choosing it names it.
+  await image.selectOption('full');
+  const full = page.getByRole('region', { name: 'About the Full toolchains image' });
+  await expect(full).toContainText('Python, Node.js, Go, Java');
+  await expect(page.locator('p.platform-note')).toContainText(
+    'ghcr.io/eyupio/zoomies-runner-full:ubuntu-2404',
+  );
+
+  // It is published for Ubuntu only: moving to Debian says so and goes back to
+  // the standard image, and the option is not offered there at all.
+  await page.getByLabel('Operating system').selectOption('debian-12');
+  await expect(image).toHaveValue('standard');
+  await expect(page.getByText('The toolchain image is published for Ubuntu only')).toBeVisible();
+  await expect(image.locator('option[value="full"]')).toBeDisabled();
+
+  // An image of your own is the last choice and keeps its free-text field. It
+  // is only there when asked for, and what was typed survives a look at the
+  // other choices.
+  const field = page.getByRole('textbox', { name: 'Image', exact: true });
+  await expect(field).toHaveCount(0);
+  await image.selectOption('custom');
+  await field.fill('registry.example.invalid/ci/runner:1');
+  await expect(page.locator('p.platform-note')).toContainText(
+    'registry.example.invalid/ci/runner:1',
+  );
+  await image.selectOption('standard');
+  await expect(field).toHaveCount(0);
+  await image.selectOption('custom');
+  await expect(field).toHaveValue('registry.example.invalid/ci/runner:1');
 });
 
 test('the hosts section keeps a pool to an architecture and says which machines that is', async ({
@@ -1705,4 +1748,201 @@ test('the Providers section says how a provider comes to rent for the pool, and 
   await section(page, 'providers').getByLabel('Rule 1 key').fill('no-such-label');
   await expect(section(page, 'providers')).toContainText('provider selector leaves it out');
   await expect(section(page, 'providers')).toContainText(/Only providers where no-such-label/);
+});
+
+/*
+ * The list card. The Pools page is band, the size-class panel, the card and
+ * one fold under it: the card has the pools' tile, a count over its title,
+ * the search opposite, Enabled and Disabled as chips in place of the status
+ * menu, and the grid bare inside. The chips read and write the `status`
+ * parameter the menu did, one value at a time.
+ */
+const statusChips = (page: Page) => page.getByRole('group', { name: 'Filter by status' });
+
+test('the eyebrow counts the pools and how many are enabled, as the API lists them', async ({
+  page,
+  request,
+}) => {
+  const { items } = (await (await request.get('/api/v1/pools')).json()) as {
+    items: { enabled?: boolean }[];
+  };
+  const enabled = items.filter((pool) => pool.enabled !== false).length;
+  await goto(page, '/pools', 'Pools');
+  const card = page.locator('section.list-card');
+  await expect(card.getByRole('heading', { name: 'All pools' })).toBeVisible();
+  await expect(card.locator('.eyebrow')).toHaveText(
+    `${items.length} ${items.length === 1 ? 'pool' : 'pools'}, ${enabled} enabled`,
+  );
+  await expect(card.locator('.grid.bare')).toHaveCount(1);
+  await expect(
+    statusChips(page)
+      .getByRole('button', { name: /^Enabled/ })
+      .locator('.count'),
+  ).toHaveText(String(enabled));
+});
+
+test('a status chip is one value: Disabled narrows the rows, Enabled replaces it, and again clears it', async ({
+  page,
+}) => {
+  await goto(page, '/pools', 'Pools');
+  await expect(dataRows(grid(page, 'Pools')).first()).toBeVisible();
+  const chips = statusChips(page);
+  await expect(chips.getByRole('button', { name: /^All/ })).toHaveAttribute('aria-pressed', 'true');
+
+  await chips.getByRole('button', { name: /^Disabled/ }).click();
+  await expect(page).toHaveURL(/[?&]status=disabled(?:&|#|$)/);
+  await expect(chips.getByRole('button', { name: /^Disabled/ })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(
+    page.getByRole('button', { name: 'Remove the Status filter Disabled' }),
+  ).toBeVisible();
+
+  // The parameter holds one value, so the second chip replaces the first.
+  await chips.getByRole('button', { name: /^Enabled/ }).click();
+  await expect(page).toHaveURL(/[?&]status=enabled(?:&|#|$)/);
+  await expect(chips.getByRole('button', { name: /^Disabled/ })).toHaveAttribute(
+    'aria-pressed',
+    'false',
+  );
+  for (const row of await dataRows(grid(page, 'Pools')).all())
+    await expect(row).toContainText('Enabled');
+
+  await chips.getByRole('button', { name: /^Enabled/ }).click();
+  await expect(page).not.toHaveURL(/status=/);
+  await expect(chips.getByRole('button', { name: /^All/ })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('the configuration columns are a click away rather than on by default', async ({ page }) => {
+  // A phone draws every column in its cards and a desktop its wide ones; only
+  // the laptop widths between fold the wide columns away whatever Columns says.
+  const width = page.viewportSize()?.width ?? 1000;
+  test.skip(width >= 769 && width < 1181, 'a narrow window folds wide columns anyway');
+  await goto(page, '/pools', 'Pools');
+  const pools = grid(page, 'Pools');
+  await expect(dataRows(pools).first()).toBeVisible();
+  for (const name of ['Backend', 'Platform', 'Idle timeout', 'Lifetime', 'Docker'])
+    await expect(
+      pools.getByRole('columnheader', { name: new RegExp(`\\b${name}\\b`) }),
+    ).toHaveCount(0);
+  for (const name of ['Target', 'Queued', 'Status'])
+    await expect(
+      pools.getByRole('columnheader', { name: new RegExp(`\\b${name}\\b`) }),
+    ).toHaveCount(1);
+  await page.getByRole('button', { name: 'Columns' }).click();
+  const layout = page.getByRole('group', { name: 'Column layout' });
+  await layout.getByRole('checkbox', { name: 'Lifetime' }).check();
+  await layout.getByRole('checkbox', { name: 'Docker' }).check();
+  await page.keyboard.press('Escape');
+  // Restored, the columns say the settings the risk badge warned about, in
+  // words: the arm64 pool keeps its runners and runs Docker in Docker.
+  const arm = dataRows(pools).filter({ hasText: FIXTURE.armPool });
+  await expect(arm).toContainText('Reused');
+  await expect(arm).toContainText('Docker in Docker');
+  await expect(dataRows(pools).filter({ hasText: FIXTURE.linuxPool })).toContainText('One job');
+});
+
+/**
+ * The performance step in the Size section. The fixture fleet has no load
+ * history, so its own answer is "not enough measured" and the card stays away;
+ * these specs hand the page the answer a measured fleet would give, because what
+ * they protect is what the card does with it: say what changes, ask before it
+ * resizes other pools, write only the two fleet settings, and put the pool's
+ * maximum in the form rather than saving the pool behind anyone's back.
+ */
+const PERFORMANCE_RAISE = {
+  verdict: 'raise',
+  reason:
+    'Jobs spent 93% of their waiting for room for another runner, while a runner used about 0.9 cores.',
+  current: { cpus: 2, memory_mb: 4096 },
+  recommended: { cpus: 1.5, memory_mb: 3072 },
+  hosts: [
+    { host_id: 'host_a', host_name: 'big-box', before: 5, after: 7, limited_by: 'cpu' },
+    { host_id: 'host_b', host_name: 'small-box', before: 3, after: 4, limited_by: 'disk' },
+  ],
+  slots_before: 8,
+  slots_after: 11,
+  max_runners: 24,
+  measured: {
+    samples: 400,
+    cpu_per_runner: 0.9,
+    jobs: 300,
+    ceiling_share: 0.93,
+    waited_seconds: 1000,
+    oom_killed_jobs: 0,
+  },
+  cautions: [
+    'A runner keeps the size it was created with, so the new slots fill as the runners now running finish their jobs, not at once.',
+  ],
+  since: '2026-11-09T00:00:00Z',
+  until: '2026-11-10T00:00:00Z',
+  jobs_since: '2026-11-03T00:00:00Z',
+};
+
+test('the size section says how many more runners the hosts could hold, and applies it on a tick and a click', async ({
+  page,
+}) => {
+  await page.route('**/api/v1/pools/performance*', (route) =>
+    route.fulfill({
+      json: { ...PERFORMANCE_RAISE, followers: ['bare-metal'] },
+    }),
+  );
+  let written: Record<string, unknown> | null = null;
+  await page.route('**/api/v1/settings', async (route) => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    written = route.request().postDataJSON() as Record<string, unknown>;
+    return route.fulfill({ json: {} });
+  });
+  await goto(page, '/pools/new', 'Create a pool');
+  await nameField(page).fill('e2e-performance');
+  await addLabel(page, 'perf');
+  await openSection(page, 'size');
+
+  const card = page.getByRole('region', { name: 'Performance recommendation' });
+  await expect(card).toContainText('Your hosts could hold 11 runners, not 8');
+  await expect(card).toContainText('93% of their waiting');
+  await expect(card.getByRole('row', { name: /big-box 5 7/ })).toBeVisible();
+  await expect(card.getByRole('row', { name: /small-box 3 4/ })).toContainText('limited by disk');
+
+  // Other pools follow the fleet default, so nothing is written until that is
+  // agreed to: the button cannot be pressed past it.
+  const apply = card.getByRole('button', { name: 'Apply this size' });
+  await expect(apply).toBeDisabled();
+  await card.getByRole('checkbox', { name: /Resize 1 other pool too/ }).check();
+  await apply.click();
+
+  await expect(card).toContainText("The pool's maximum is now 24 in this form");
+  // Only the two fleet settings were written: the pool is saved by the form.
+  expect(written).toEqual({
+    'runners.default_cpus': 1.5,
+    'runners.default_memory_mb': 3072,
+  });
+  await openSection(page, 'scaling');
+  await expect(
+    section(page, 'scaling').getByRole('spinbutton', { name: 'Maximum runners' }),
+  ).toHaveValue('24');
+});
+
+test('the performance card is not shown where the fleet has nothing to recommend', async ({
+  page,
+}) => {
+  await page.route('**/api/v1/pools/performance*', (route) =>
+    route.fulfill({
+      json: {
+        ...PERFORMANCE_RAISE,
+        verdict: 'keep',
+        reason: 'Only 4% of the time jobs waited was for want of room.',
+        hosts: [],
+        recommended: PERFORMANCE_RAISE.current,
+        slots_after: PERFORMANCE_RAISE.slots_before,
+      },
+    }),
+  );
+  await goto(page, '/pools/new', 'Create a pool');
+  await nameField(page).fill('e2e-quiet');
+  await addLabel(page, 'quiet');
+  await openSection(page, 'size');
+  await expect(page.getByRole('radio', { name: 'One share of each host' })).toBeChecked();
+  await expect(page.getByRole('region', { name: 'Performance recommendation' })).toHaveCount(0);
 });

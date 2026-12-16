@@ -18,7 +18,7 @@
     resetUserTwoStep,
     updateUser,
   } from '$lib/api/client';
-  import type { Role, User } from '$lib/api/types';
+  import { atLeast, type Role, type User } from '$lib/api/types';
   import { MIN_PASSWORD_LENGTH } from '$lib/passwords';
   import { ROLE_OPTIONS, roleLabel } from '$lib/roles';
   import { accountStatus } from '$lib/status';
@@ -77,7 +77,10 @@
     return () => controller.abort();
   });
 
-  const admins = $derived(users.filter((u) => u.role === 'admin' && !u.disabled).length);
+  // The server counts platform as an administrator for this invariant: it
+  // outranks admin, so an instance held only by a platform account is still
+  // administered.
+  const admins = $derived(users.filter((u) => !u.disabled && atLeast(u.role, 'admin')).length);
 
   /**
    * The server's sentence for the last-administrator rule.
@@ -437,9 +440,16 @@
     {/snippet}
 
     {#snippet emptyState()}
+      <!--
+        With authentication off nobody signs in, so an empty list is what is
+        expected and "there should be at least one" was a warning about
+        nothing. It says instead what an account made now is for.
+      -->
       <EmptyState
         title="No accounts"
-        description="Every person who signs in has an account here. There should be at least one."
+        description={session.authDisabled
+          ? 'Authentication is off, so nobody signs in. An account added now is ready for when it is switched on.'
+          : 'Every person who signs in has an account here. There should be at least one.'}
       >
         <Button variant="primary" icon={Plus} onclick={openCreate}>Add an account</Button>
       </EmptyState>
@@ -524,11 +534,12 @@
   to see, in the words the form uses.
 -->
 <div class="foot">
-  {#if !loading && !error}
+  {#if !loading && !error && !(session.authDisabled && admins === 0)}
     <p class="admins">
       {admins === 1
-        ? 'One enabled administrator. Zoomies refuses any change that would leave none.'
-        : `${admins} enabled administrators. Zoomies refuses any change that would leave none.`}
+        ? 'One enabled account can administer this instance.'
+        : `${admins} enabled accounts can administer this instance.`}
+      Zoomies refuses any change that would leave none.
     </p>
   {/if}
   <dl class="roles">
@@ -818,11 +829,9 @@
     padding: var(--z-space-2) var(--z-space-5);
     border-bottom: var(--z-border-width) solid var(--z-border);
     color: var(--z-text-muted);
-    font-size: var(--z-text-2xs);
+    font-size: var(--z-text-xs);
     font-weight: var(--z-weight-medium);
     text-align: left;
-    text-transform: uppercase;
-    letter-spacing: var(--z-tracking-wide);
   }
   td {
     overflow: hidden;
@@ -915,10 +924,8 @@
       content: attr(data-label);
       flex: none;
       color: var(--z-text-muted);
-      font-size: var(--z-text-2xs);
+      font-size: var(--z-text-xs);
       font-weight: var(--z-weight-medium);
-      text-transform: uppercase;
-      letter-spacing: var(--z-tracking-wide);
       text-align: left;
     }
   }

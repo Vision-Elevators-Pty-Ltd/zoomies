@@ -1,20 +1,15 @@
 import { expect, test, type Page } from '@playwright/test';
-import {
-  closeColumnPanel,
-  goto,
-  openColumnPanel,
-  readThrough,
-  useClassic,
-} from './support/fixtures';
+import { goto, readThrough, useClassic, layoutChoice } from './support/fixtures';
 
-/** Whether the named layout is the one pressed, read where the choice now lives: the column panel. */
+/** Whether the named layout is the one pressed, read where the choice lives: the grid's toolbar. */
 async function expectLayout(page: Page, name: 'Cards' | 'Rows'): Promise<void> {
-  const panel = await openColumnPanel(page);
-  await expect(panel.getByRole('button', { name: new RegExp(`^${name}\\b`) })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  await closeColumnPanel(page);
+  const choice = layoutChoice(page, name);
+  // Brought up the screen, as pressing Columns did when the choice was in
+  // its panel (the press scrolled the button clear of the bottom bar): the
+  // tests after this measure the first record from the grid's toolbar down,
+  // not from the top of the page.
+  await choice.evaluate((node) => node.scrollIntoView({ block: 'center' }));
+  await expect(choice).toHaveAttribute('aria-pressed', 'true');
 }
 
 async function mission(page: Page, prefs?: Record<string, unknown>) {
@@ -123,14 +118,15 @@ test('saving vocabulary does not turn a fresh style default into an explicit glo
   await expectLayout(page, 'Cards');
 });
 
-test('Classic shares the current-work-first overview and retains its Rows fallback', async ({
+test('Classic shares the current-work-first overview, retains its Rows fallback and folds its filters on a phone', async ({
   page,
 }) => {
   await useClassic(page);
   await page.setViewportSize({ width: 375, height: 900 });
   await goto(page, '/jobs', 'Jobs');
   await expectLayout(page, 'Rows');
-  await expect(page.locator('details.advanced')).toHaveAttribute('open');
+  // The fold follows the viewport now, not the visual style.
+  await expect(page.locator('details.advanced')).not.toHaveAttribute('open');
   await goto(page, '/', 'Overview');
   const history = page.locator('#history > summary');
   const pools = page.getByRole('heading', { name: 'Pools', exact: true });
@@ -210,6 +206,9 @@ test.describe('touch phone', () => {
     const box = await inspect.boundingBox();
     expect(box!.height).toBeGreaterThanOrEqual(44);
     expect(box!.width).toBeGreaterThanOrEqual(44);
-    expect(box!.y + box!.height).toBeLessThan(900);
+    // A phone draws the slim band that carries the day by the hour (decision
+    // 0015's addendum), so the first row begins under it, within the second
+    // screen: one scroll away, not hidden under a long page.
+    expect(box!.y + box!.height).toBeLessThan(1300);
   });
 });

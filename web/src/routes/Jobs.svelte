@@ -24,7 +24,7 @@
   something here could have -- and the "Include other runners" switch widens it
   to everything GitHub has reported.
 
-  Status is the filter this page is opened for, so it is a row of buttons above
+  Status is the filter this page is opened for, so it is a row of chips over
   the grid rather than a menu to open, and a page nobody has asked anything of
   answers "what is running?" before being asked. That default holds for a bare
   visit only: a link that already carries a filter -- the problems panel's, the
@@ -45,7 +45,7 @@
   import { revealHash } from '$lib/bands/jump';
   import { jobsLine, windowPhrase } from '$lib/bands/lines';
   import Tooltip from '$lib/components/Tooltip.svelte';
-  import { Check } from '@lucide/svelte';
+  import { Check, Workflow } from '@lucide/svelte';
   import { readableJobText } from '$lib/jobs/name';
   import { visualStyle } from '$lib/state/ui-style.svelte';
   import { viewport } from '$lib/state/viewport.svelte';
@@ -111,12 +111,15 @@
   import RowActions from '$lib/components/RowActions.svelte';
   import type { RowAction } from '$lib/components/RowActions.svelte';
   import StateCell from '$lib/components/StateCell.svelte';
-  import { endOfMoment, startOfMoment } from '$lib/jobs/DateRange.svelte';
+  import { endOfMoment, localMoment, startOfMoment } from '$lib/jobs/DateRange.svelte';
+  import FleetPunchCard from '$lib/overview/FleetPunchCard.svelte';
   import GitHubLink from '$lib/jobs/GitHubLink.svelte';
   import JobDrawer from '$lib/jobs/JobDrawer.svelte';
   import JobFilters from '$lib/jobs/JobFilters.svelte';
   import JobLabels from '$lib/jobs/JobLabels.svelte';
-  import JobViewFilter from '$lib/jobs/JobViewFilter.svelte';
+  import FilterChips from '$lib/components/FilterChips.svelte';
+  import Panel from '$lib/components/Panel.svelte';
+  import { jobViewChips, pickView, viewSaid, viewSelection } from '$lib/jobs/view-chips';
   import SizeAdvice from '$lib/jobs/SizeAdvice.svelte';
   import { classCell } from '$lib/jobs/size';
   import { failureSummary } from '$lib/jobs/why';
@@ -132,7 +135,8 @@
    * --------------------------------------------------------------------- */
 
   const operational = $derived(visualStyle.choice === 'mission-control');
-  const compact = $derived(operational && viewport.phone);
+  // Classic has the same small screen: the viewport decides, not the style.
+  const compact = $derived(viewport.phone);
   let contextExpanded = $state(false);
   // The rows are what the page is for, on every screen: the tiles, outcomes and activity
   // history are one fold under them.
@@ -404,6 +408,8 @@
         cancelling: inHand ? false : undefined,
         since: startOfMoment(filters.since),
         until: endOfMoment(filters.until),
+        completed_since: startOfMoment(filters.completed_since),
+        completed_until: endOfMoment(filters.completed_until),
         unmatched: filters.unmatched ? true : undefined,
         hosted: filters.hosted === 'false' ? false : undefined,
         failed: filters.failed ? true : undefined,
@@ -417,7 +423,38 @@
       },
       signal,
     );
+    if (!signal.aborted) total = page.total;
     return { items: page.items ?? [], total: page.total };
+  }
+  // How many jobs the view and the filters leave, from the page the grid last
+  // fetched, for the card's eyebrow; absent until the first page has said.
+  let total = $state<number | undefined>();
+  /**
+   * Whether the chips may carry the band's figures. They are the fleet's, so a
+   * search, a facet, a window or a switch that narrows the rows would make
+   * them wrong for the list under them, and the chips say nothing instead.
+   */
+  const counted = $derived(
+    !narrowed &&
+      !filters.since &&
+      !filters.until &&
+      !filters.completed_since &&
+      !filters.completed_until &&
+      !filters.unmatched &&
+      filters.hosted === '' &&
+      !filters.all &&
+      // The Queued view's own default is the whole queue; a provisioning
+      // status chosen in the address narrows the rows to part of it.
+      router.paramList('provisioning').length === 0,
+  );
+  // A figure over an error would be the last filter's, read as this one's.
+  async function fetchCounted(query: GridQuery, signal: AbortSignal): Promise<GridPage<Job>> {
+    try {
+      return await fetchJobs(query, signal);
+    } catch (error) {
+      if (!signal.aborted) total = undefined;
+      throw error;
+    }
   }
 
   let selected = $state<Job | null>(null);
@@ -507,12 +544,23 @@
 
   // The sortable ids are the column names the store understands: queued_at,
   // started_at, completed_at, repo, workflow, state, duration and queue_wait.
+  // How a job failed is only a column where the question is a failure; on
+  // Running, Queued and Finished it was a column of dashes between the state
+  // and the repository, and one of the ones that squeezed every heading.
+  const failedAtColumn: GridColumn<Job> = {
+    id: 'failed_at',
+    header: 'Failed at',
+    priority: 'wide',
+    width: '6.75rem',
+    value: failureSummary,
+    cell: failedAtCell,
+  };
   const baseColumns = $derived<GridColumn<Job>[]>([
     {
       id: 'state',
       header: 'State',
       sortable: true,
-      width: '9.5rem',
+      width: '7rem',
       hideable: false,
       value: (job) => {
         const queue = queueStatus(job);
@@ -521,25 +569,40 @@
       },
       cell: stateCell,
     },
+    // Every view whose rows are all failures says how each one failed. "Our
+    // failures" is such a view: without the column an operator who came to see
+    // where the fleet broke jobs was shown that it had, and not how.
+    ...(filters.failed || filters.attention || filters.faulted ? [failedAtColumn] : []),
     {
-      id: 'failed_at',
-      header: 'Failed at',
-      priority: 'wide',
-      value: failureSummary,
-      cell: failedAtCell,
+      id: 'repo',
+      header: 'Repository',
+      sortable: true,
+      width: '8rem',
+      value: (job) => job.repo ?? '',
     },
-    { id: 'repo', header: 'Repository', sortable: true, value: (job) => job.repo ?? '' },
-    { id: 'workflow', header: 'Workflow', sortable: true, value: (job) => job.workflow ?? '' },
+    {
+      id: 'workflow',
+      header: 'Workflow',
+      sortable: true,
+      width: '7.5rem',
+      value: (job) => job.workflow ?? '',
+    },
     {
       id: 'job_name',
       header: 'Job',
+      width: '6rem',
       value: (job) => readableJobText(job.job_name),
       cell: jobNameCell,
     },
     {
+      // Labels are how an unmatched row is diagnosed, but every other row pays
+      // for them in heading width. The Unmatched state and the drawer say the
+      // same thing, so the column is a click away in Columns rather than a
+      // default.
       id: 'labels',
       header: 'Labels',
       priority: 'wide',
+      hiddenByDefault: true,
       value: (job) => (job.labels ?? []).join(' '),
       cell: labelsCell,
     },
@@ -547,6 +610,7 @@
       id: 'pool',
       header: 'Pool',
       priority: 'wide',
+      width: '6rem',
       value: (job) => job.pool_name ?? '',
       cell: poolCell,
     },
@@ -563,9 +627,13 @@
       value: (job) => classCell(job) || NO_VALUE,
     },
     {
+      // Where the job ran is in the drawer and on the runner's own page; the
+      // list answers what ran, and the column was one of the ones that made
+      // every heading on the page an ellipsis.
       id: 'runner',
       header: 'Runner',
       priority: 'wide',
+      hiddenByDefault: true,
       value: (job) => job.runner_name ?? '',
       cell: runnerCell,
     },
@@ -581,7 +649,7 @@
       header: 'Queue wait',
       sortable: true,
       align: 'end',
-      width: '8rem',
+      width: '8.25rem',
       value: (job) => formatDuration(job.queue_wait_ms),
       cell: queueWaitCell,
     },
@@ -590,7 +658,7 @@
       header: 'Duration',
       sortable: true,
       align: 'end',
-      width: '8rem',
+      width: '7rem',
       value: (job) => formatDuration(job.duration_ms),
       cell: durationCell,
     },
@@ -598,11 +666,11 @@
       id: 'queued_at',
       header: 'Queued',
       sortable: true,
-      width: '9rem',
+      width: '7rem',
       value: (job) => job.queued_at ?? '',
       cell: queuedCell,
     },
-    { id: 'link', header: 'Run', priority: 'wide', width: '5.5rem', align: 'end', cell: linkCell },
+    { id: 'link', header: 'Run', priority: 'wide', width: '5rem', align: 'end', cell: linkCell },
   ]);
   const preferred = ['job_name', 'repo', 'state', 'queue_wait', 'duration'];
   const shownColumns = $derived(
@@ -762,7 +830,27 @@
   onrefresh={refreshPage}
   ><Button href="/comparisons" variant="secondary">Compare runs</Button></PageHeader
 >
-<PageBand page="jobs" line={bandLine} />
+<PageBand page="jobs" line={bandLine}>
+  <!-- Today, by the hour: the punch card's bottom row alone. An hour pressed
+       narrows the list to the jobs that finished in it, across every status,
+       because that is the question its square answers: it counts a job in the
+       hour it finished, not the hour it was queued. -->
+  {#snippet aside()}
+    {#if fleet.loaded}<FleetPunchCard
+        days={1}
+        pickHint="Pick an hour to narrow the list to it."
+        onpick={(at) => {
+          setView('all');
+          patch({
+            since: '',
+            until: '',
+            completed_since: localMoment(at),
+            completed_until: localMoment(new Date(at.getTime() + 59 * 60_000)),
+          });
+        }}
+      />{/if}
+  {/snippet}
+</PageBand>
 
 {#each layoutSections as section (section)}
   {#if section === 'context'}
@@ -776,14 +864,11 @@
     </details>
   {:else}
     <div class="content">
-      <div class="toolbar">
-        <JobViewFilter value={view} onchange={setView} />
-        <LevelSwitch level="jobs" />
-      </div>
-
       <JobFilters
         {compact}
+        stateFacet={view === ''}
         statusChips={view === ''}
+        said={viewSaid(view, setView)}
         value={filters}
         {facets}
         pools={fleet.pools}
@@ -802,44 +887,74 @@
         <UnmatchedNote count={unmatchedOnPage} />
       {/if}
 
+      <!--
+        The list card: the workflows' tile (the sidebar's for the section Jobs
+        lives in), how many jobs the view leaves over the title, the level
+        switch opposite, and the status views as chips where the row of buttons
+        was, pressed one at a time. The grid is bare inside, so the page shows
+        one frame.
+      -->
       <div id="jobs-list" class="jump-target" tabindex="-1" use:revealHash>
-        <DataGrid
-          gridId="jobs"
-          label="Jobs"
-          {columns}
-          fetcher={fetchJobs}
-          {rowId}
-          {filters}
-          defaultSort="queued_at"
-          defaultOrder="desc"
-          noun="jobs"
-          {liveKey}
-          onopen={open}
-          onrows={takePage}
-          {emptyTitle}
-          {emptyDescription}
+        <Panel
+          title="All jobs"
+          icon={Workflow}
+          eyebrow={total ? pluralise(total, 'job') : undefined}
+          flush
+          class="list-card"
         >
-          {#snippet emptyAction()}
-            {#if narrowed}
-              <Button variant="secondary" onclick={clearFilters}>Clear filters</Button>
-            {:else if view !== '' && view !== 'all'}
-              <!--
+          {#snippet actions()}
+            <LevelSwitch level="jobs" />
+          {/snippet}
+          {#snippet toolbar()}
+            {@const pressed = viewSelection(view)}
+            <FilterChips
+              label="Filter jobs by status"
+              options={jobViewChips(bandStats ?? undefined, counted)}
+              selected={pressed.selected}
+              none={pressed.none}
+              onchange={(next) => setView(pickView(view, next))}
+            />
+          {/snippet}
+          <DataGrid
+            gridId="jobs"
+            label="Jobs"
+            {columns}
+            fetcher={fetchCounted}
+            {rowId}
+            {filters}
+            defaultSort="queued_at"
+            defaultOrder="desc"
+            noun="jobs"
+            bare
+            {liveKey}
+            onopen={open}
+            onrows={takePage}
+            {emptyTitle}
+            {emptyDescription}
+          >
+            {#snippet emptyAction()}
+              {#if narrowed}
+                <Button variant="secondary" onclick={clearFilters}>Clear filters</Button>
+              {:else if view !== '' && view !== 'all'}
+                <!--
           A narrowed status view that came back empty is the one case where the
           way out is not another filter but the same page without this one, so
           it is offered as a button rather than left to be found in the row.
         -->
-              <Button variant="secondary" onclick={() => setView('all')}>Show every status</Button>
-            {:else if !filters.unmatched}
-              {#if filters.all}
-                <Button variant="secondary" href="/installations">Check webhook delivery</Button>
-              {:else}
-                <Button variant="secondary" onclick={() => patch({ all: true })}>
-                  Include other runners
-                </Button>
+                <Button variant="secondary" onclick={() => setView('all')}>Show every status</Button
+                >
+              {:else if !filters.unmatched}
+                {#if filters.all}
+                  <Button variant="secondary" href="/installations">Check webhook delivery</Button>
+                {:else}
+                  <Button variant="secondary" onclick={() => patch({ all: true })}>
+                    Include other runners
+                  </Button>
+                {/if}
               {/if}
-            {/if}
-          {/snippet}
-        </DataGrid>
+            {/snippet}
+          </DataGrid>
+        </Panel>
       </div>
 
       {#if compact}{@render queuedCard()}{@render failingCard()}{/if}
@@ -1084,13 +1199,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--z-space-4);
-  }
-  .toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--z-space-3);
   }
   .state {
     display: inline-flex;

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -413,6 +414,89 @@ func TestCompletedJobReturnsAPersistentRunnerToIdle(t *testing.T) {
 	}
 }
 
+// liveRunnerOf brings one runner of the harness's only pool up the way a job's
+// arrival would, without giving it a job.
+func liveRunnerOf(t *testing.T, h *harness, hostID string, jobID int64, labels []string) *store.Runner {
+	t.Helper()
+	h.deliverJob(jobEvent{Action: "queued", JobID: jobID, Name: "test", Workflow: "CI", Labels: labels})
+	if err := h.c.Reconcile(h.ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	h.c.lifecycleCalls.Wait()
+	r := h.onlyRunner()
+	mustReport(t, h, hostID, r.ID, store.RunnerRegistering)
+	mustReportRunning(t, h, hostID, r.ID)
+	return h.runnerByID(t, r.ID)
+}
+
+// A delivery is verified with the webhook secret of the installation that
+// covers its repository, which says who sent it and nothing about whose runner
+// it names. Runner names are not secret (any viewer sees them, and they are in
+// the logs of a public repository), so the holder of one installation's secret
+// could sign a completed delivery naming another installation's idle runner and
+// have it removed.
+func TestADeliveryCannotMoveAnotherInstallationsRunner(t *testing.T) {
+	for _, action := range []string{"in_progress", "completed"} {
+		t.Run(action, func(t *testing.T) {
+			h := newHarness(t)
+			_, _, host := h.fleet()
+			labels := []string{"self-hosted", "linux", "x64", "demo"}
+			victim := liveRunnerOf(t, h, host.ID, 7000, labels)
+			h.installationOn("globex", store.TargetOrg)
+
+			h.deliverJob(jobEvent{Action: action, JobID: 7001, Repo: "globex/app", Name: "test", Workflow: "CI",
+				Labels: labels, RunnerName: victim.Name, Conclusion: "success"})
+
+			after := h.runnerByID(t, victim.ID)
+			// The runner may settle from registering to idle meanwhile, as the
+			// enrichment that runs with every delivery sees it registered; what a
+			// delivery for another installation must not do is give it a job or
+			// take it away.
+			if (after.State != store.RunnerRegistering && after.State != store.RunnerIdle) || after.CurrentJobID != "" || after.JobsHandled != 0 {
+				t.Fatalf("a %s delivery for globex moved acme's runner: state %q (was %q), current job %q, jobs %d",
+					action, after.State, victim.State, after.CurrentJobID, after.JobsHandled)
+			}
+			if h.hasTaskOfKind(host.ID, agent.TaskRemoveRunner) {
+				t.Fatalf("a %s delivery for globex queued the removal of acme's runner", action)
+			}
+			job, err := h.st.GetJobByGitHubID(h.ctx, 7001)
+			if err != nil {
+				t.Fatalf("the delivery's own job was not recorded: %v", err)
+			}
+			if job.RunnerID != "" {
+				t.Fatalf("the globex job was linked to acme's runner %s", job.RunnerID)
+			}
+		})
+	}
+}
+
+// The boundary is the installation that covers the repository, not the one that
+// happened to be picked. A repository can be covered twice, by an installation
+// of its own and by the organisation's, and the lookup prefers the repository's.
+// GitHub may still hand the job to an organisation runner, and that runner is
+// this fleet's own: it has to stay linked to the job it ran.
+func TestARunnerOfAnInstallationThatCoversTheRepositoryStaysLinked(t *testing.T) {
+	h := newHarness(t)
+	_, _, host := h.fleet()
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	runner := liveRunnerOf(t, h, host.ID, 7100, labels)
+	h.installationOn("acme/widgets", store.TargetRepo)
+
+	h.deliverJob(jobEvent{Action: "in_progress", JobID: 7101, Name: "test", Workflow: "CI",
+		Labels: labels, RunnerName: runner.Name})
+
+	job, err := h.st.GetJobByGitHubID(h.ctx, 7101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.RunnerID != runner.ID {
+		t.Fatalf("the job from acme/widgets is linked to %q; want acme's own runner %s, which covers the repository", job.RunnerID, runner.ID)
+	}
+	if got := h.runnerByID(t, runner.ID); got.State != store.RunnerBusy {
+		t.Fatalf("the runner is %q after taking the job; want busy", got.State)
+	}
+}
+
 // A delivery that verifies but is not a workflow_job event this controller can
 // read is not a failure on this side. It used to be answered with a 500, which
 // is the status that asks GitHub to redeliver, so a malformed body came back
@@ -727,5 +811,307 @@ func TestEveryJobOfARunKeepsTheRunsNumber(t *testing.T) {
 	}
 	if second.RunNumber != 1114 {
 		t.Fatalf("second job's stored run number = %d, want 1114 from its sibling", second.RunNumber)
+	}
+}
+
+// completeJobRowOnly records a job as completed the way a delivery does and
+// stops there, as one does when its context is cancelled between the job's
+// write and the runner's.
+func completeJobRowOnly(t *testing.T, h *harness, job *store.Job) {
+	t.Helper()
+	done := job.StartedAt.Add(10 * time.Second)
+	update := *job
+	update.State, update.Conclusion, update.CompletedAt = store.JobCompleted, "success", &done
+	if _, _, err := h.st.ApplyJob(h.ctx, &update); err != nil {
+		t.Fatalf("ApplyJob: %v", err)
+	}
+}
+
+// A completion whose runner release was lost left a reusable runner busy on a
+// job that was over, for good: every later start on it was refused because it
+// had a job, every later completion because it was not that job, and nothing
+// that checks jobs against GitHub looks at a completed one again. The recovery
+// sweep puts it back to idle, once.
+func TestARunnerHeldByACompletedJobIsReleasedByTheRecoverySweep(t *testing.T) {
+	h := newHarness(t)
+	_, pool, host := h.fleet()
+	pool.Ephemeral = false
+	if err := h.st.UpdatePool(h.ctx, pool); err != nil {
+		t.Fatalf("UpdatePool: %v", err)
+	}
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	job, runner := startJobOnRunner(t, h, host.ID, 6020, labels)
+	completeJobRowOnly(t, h, job)
+	if held := h.runnerByID(t, runner.ID); held.State != store.RunnerBusy || held.CurrentJobID != job.ID {
+		t.Fatalf("before the sweep the runner is %q on %q; the test needs it busy on %q", held.State, held.CurrentJobID, job.ID)
+	}
+
+	h.c.releaseRunnersOfCompletedJobs(h.ctx)
+	released := h.runnerByID(t, runner.ID)
+	if released.State != store.RunnerIdle || released.CurrentJobID != "" || released.JobsHandled != 1 {
+		t.Fatalf("after the sweep the runner is state %q, current job %q, jobs %d; want idle, none, 1",
+			released.State, released.CurrentJobID, released.JobsHandled)
+	}
+	if h.hasTaskOfKind(host.ID, agent.TaskRemoveRunner) {
+		t.Fatal("the sweep queued removal of a reusable runner")
+	}
+
+	// The next job starts on it as on any idle runner.
+	h.deliverJob(jobEvent{Action: "queued", JobID: 6021, Name: "test", Workflow: "CI", Labels: labels})
+	h.deliverJob(jobEvent{Action: "in_progress", JobID: 6021, Name: "test", Workflow: "CI", Labels: labels, RunnerName: runner.Name})
+	next, err := h.st.GetJobByGitHubID(h.ctx, 6021)
+	if err != nil {
+		t.Fatalf("GetJobByGitHubID: %v", err)
+	}
+	if busy := h.runnerByID(t, runner.ID); busy.State != store.RunnerBusy || busy.CurrentJobID != next.ID {
+		t.Fatalf("the next job did not take the runner: state %q, current job %q", busy.State, busy.CurrentJobID)
+	}
+
+	// A second sweep finds nothing to do.
+	h.c.releaseRunnersOfCompletedJobs(h.ctx)
+	if again := h.runnerByID(t, runner.ID); again.CurrentJobID != next.ID || again.JobsHandled != 1 {
+		t.Fatalf("a second sweep moved the runner: current job %q, jobs %d", again.CurrentJobID, again.JobsHandled)
+	}
+}
+
+// The runner held by a finished job went on taking jobs, and the start of the
+// one it is running was refused because it still had the finished one. The
+// sweep releases it and starts it on that job, as GitHub's start would have:
+// left idle, a runner at work could be handed another job or drained.
+func TestARunnerReleasedByTheRecoverySweepIsBusyOnTheJobItIsRunning(t *testing.T) {
+	h := newHarness(t)
+	_, pool, host := h.fleet()
+	pool.Ephemeral = false
+	if err := h.st.UpdatePool(h.ctx, pool); err != nil {
+		t.Fatalf("UpdatePool: %v", err)
+	}
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	job, runner := startJobOnRunner(t, h, host.ID, 6024, labels)
+	completeJobRowOnly(t, h, job)
+	h.deliverJob(jobEvent{Action: "queued", JobID: 6025, Name: "test", Workflow: "CI", Labels: labels})
+	h.deliverJob(jobEvent{Action: "in_progress", JobID: 6025, Name: "test", Workflow: "CI", Labels: labels, RunnerName: runner.Name})
+	next, err := h.st.GetJobByGitHubID(h.ctx, 6025)
+	if err != nil {
+		t.Fatalf("GetJobByGitHubID: %v", err)
+	}
+	if held := h.runnerByID(t, runner.ID); held.CurrentJobID != job.ID || next.State != store.JobInProgress || next.RunnerID != runner.ID {
+		t.Fatalf("before the sweep the runner is on %q and the next job %q on %q; the test needs the runner held by %q while the next job runs on it",
+			held.CurrentJobID, next.State, next.RunnerID, job.ID)
+	}
+
+	h.c.releaseRunnersOfCompletedJobs(h.ctx)
+	resumed := h.runnerByID(t, runner.ID)
+	if resumed.State != store.RunnerBusy || resumed.CurrentJobID != next.ID || resumed.JobsHandled != 1 {
+		t.Fatalf("after the sweep the runner is state %q, current job %q, jobs %d; want busy, %q, 1",
+			resumed.State, resumed.CurrentJobID, resumed.JobsHandled, next.ID)
+	}
+}
+
+// A runner runs one job at a time, so when it is released and more than one
+// in-progress row names it (the completion of the others was lost too), the
+// job that started last is the one it has now. Queue order says nothing about
+// start order: a job that waited longer for a runner was queued first and
+// started last, and picking by queue time would hand the runner a job that
+// had finished, which refuses the real job's completion until recovery settles it.
+func TestAReleasedRunnerIsStartedOnTheJobThatStartedLastNotTheOneQueuedLast(t *testing.T) {
+	h := newHarness(t)
+	_, pool, host := h.fleet()
+	pool.Ephemeral = false
+	if err := h.st.UpdatePool(h.ctx, pool); err != nil {
+		t.Fatalf("UpdatePool: %v", err)
+	}
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	held, runner := startJobOnRunner(t, h, host.ID, 6026, labels)
+	completeJobRowOnly(t, h, held)
+
+	// Both started after the held job did: a row that started before it is
+	// not one the runner can still be running, and is never resumed.
+	base := *held.StartedAt
+	for _, j := range []struct {
+		ghID            int64
+		name            string
+		queued, started time.Time
+	}{
+		{6027, "running", base.Add(-30 * time.Minute), base.Add(20 * time.Minute)},
+		{6028, "finished", base.Add(-20 * time.Minute), base.Add(time.Minute)},
+	} {
+		started := j.started
+		if _, _, err := h.st.ApplyJob(h.ctx, &store.Job{
+			GitHubJobID: j.ghID, Repo: held.Repo, Workflow: "CI", JobName: j.name, Labels: store.StringSlice(labels),
+			State: store.JobInProgress, QueuedAt: j.queued, StartedAt: &started, Matched: true, PoolID: pool.ID, RunnerID: runner.ID,
+		}); err != nil {
+			t.Fatalf("ApplyJob %s: %v", j.name, err)
+		}
+	}
+	running, err := h.st.GetJobByGitHubID(h.ctx, 6027)
+	if err != nil {
+		t.Fatalf("GetJobByGitHubID: %v", err)
+	}
+
+	h.c.releaseRunnersOfCompletedJobs(h.ctx)
+	got := h.runnerByID(t, runner.ID)
+	if got.State != store.RunnerBusy || got.CurrentJobID != running.ID {
+		t.Fatalf("after the sweep the runner is state %q on job %q; want busy on %q, the job that started last",
+			got.State, got.CurrentJobID, running.ID)
+	}
+}
+
+// A runner runs one job at a time, so an in-progress row that started before
+// the job the runner has just finished is not a job it is running: it ended
+// before that one began and its completion was lost. Started on it, an idle
+// runner read busy until job recovery settled the stale row with GitHub, and
+// the start of the next real job was refused in the meantime and never linked.
+func TestAReleasedRunnerIsNotStartedOnAJobThatStartedBeforeTheOneItFinished(t *testing.T) {
+	h := newHarness(t)
+	_, pool, host := h.fleet()
+	pool.Ephemeral = false
+	if err := h.st.UpdatePool(h.ctx, pool); err != nil {
+		t.Fatalf("UpdatePool: %v", err)
+	}
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	held, runner := startJobOnRunner(t, h, host.ID, 6040, labels)
+	completeJobRowOnly(t, h, held)
+	earlier := held.StartedAt.Add(-10 * time.Minute)
+	if _, _, err := h.st.ApplyJob(h.ctx, &store.Job{
+		GitHubJobID: 6041, Repo: held.Repo, Workflow: "CI", JobName: "lost", Labels: store.StringSlice(labels),
+		State: store.JobInProgress, QueuedAt: earlier.Add(-time.Minute), StartedAt: &earlier, Matched: true, PoolID: pool.ID, RunnerID: runner.ID,
+	}); err != nil {
+		t.Fatalf("ApplyJob: %v", err)
+	}
+
+	h.c.releaseRunnersOfCompletedJobs(h.ctx)
+	if got := h.runnerByID(t, runner.ID); got.State != store.RunnerIdle || got.CurrentJobID != "" {
+		t.Fatalf("after the sweep the runner is state %q on job %q; want idle, none: the only in-progress job started before the one it finished",
+			got.State, got.CurrentJobID)
+	}
+
+	h.deliverJob(jobEvent{Action: "queued", JobID: 6042, Name: "test", Workflow: "CI", Labels: labels})
+	h.deliverJob(jobEvent{Action: "in_progress", JobID: 6042, Name: "test", Workflow: "CI", Labels: labels, RunnerName: runner.Name})
+	next, err := h.st.GetJobByGitHubID(h.ctx, 6042)
+	if err != nil {
+		t.Fatalf("GetJobByGitHubID: %v", err)
+	}
+	if busy := h.runnerByID(t, runner.ID); busy.State != store.RunnerBusy || busy.CurrentJobID != next.ID {
+		t.Fatalf("the next job did not take the runner: state %q, current job %q", busy.State, busy.CurrentJobID)
+	}
+}
+
+// A row that started while the finished job ran is stale as well, and is
+// resumed all the same. The end of the finished job is too fine a line to rule
+// a job out on: the next one starts within a second or two of it, GitHub's
+// times are whole seconds, and a completion with no time in it carries this
+// controller's clock. Ruling a real job out calls a working runner idle, where
+// it can be drained under its job; resuming a stale one calls an idle runner
+// busy until job recovery settles the row. This holds the choice in place.
+func TestAReleasedRunnerIsStillStartedOnAJobThatStartedWhileTheFinishedOneRan(t *testing.T) {
+	h := newHarness(t)
+	_, pool, host := h.fleet()
+	pool.Ephemeral = false
+	if err := h.st.UpdatePool(h.ctx, pool); err != nil {
+		t.Fatalf("UpdatePool: %v", err)
+	}
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	held, runner := startJobOnRunner(t, h, host.ID, 6050, labels)
+	completeJobRowOnly(t, h, held) // ends it ten seconds in
+	during := held.StartedAt.Add(5 * time.Second)
+	if _, _, err := h.st.ApplyJob(h.ctx, &store.Job{
+		GitHubJobID: 6051, Repo: held.Repo, Workflow: "CI", JobName: "next", Labels: store.StringSlice(labels),
+		State: store.JobInProgress, QueuedAt: during.Add(-time.Minute), StartedAt: &during, Matched: true, PoolID: pool.ID, RunnerID: runner.ID,
+	}); err != nil {
+		t.Fatalf("ApplyJob: %v", err)
+	}
+	next, err := h.st.GetJobByGitHubID(h.ctx, 6051)
+	if err != nil {
+		t.Fatalf("GetJobByGitHubID: %v", err)
+	}
+
+	h.c.releaseRunnersOfCompletedJobs(h.ctx)
+	if got := h.runnerByID(t, runner.ID); got.State != store.RunnerBusy || got.CurrentJobID != next.ID {
+		t.Fatalf("after the sweep the runner is state %q on job %q; want busy on %q", got.State, got.CurrentJobID, next.ID)
+	}
+}
+
+// An ephemeral runner held the same way is finished and its workload removed,
+// as the completion would have done.
+func TestAnEphemeralRunnerHeldByACompletedJobIsRemovedByTheRecoverySweep(t *testing.T) {
+	h := newHarness(t)
+	_, _, host := h.fleet()
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	job, runner := startJobOnRunner(t, h, host.ID, 6022, labels)
+	completeJobRowOnly(t, h, job)
+
+	h.c.releaseRunnersOfCompletedJobs(h.ctx)
+	finished := h.runnerByID(t, runner.ID)
+	if finished.State != store.RunnerRemoved || finished.CurrentJobID != "" {
+		t.Fatalf("after the sweep the runner is state %q, current job %q; want removed, none", finished.State, finished.CurrentJobID)
+	}
+	if !h.hasTaskOfKind(host.ID, agent.TaskRemoveRunner) {
+		t.Fatal("the sweep did not queue removal of the ephemeral workload")
+	}
+}
+
+// GitHub hangs up on a delivery after ten seconds and the request's context is
+// cancelled with it. The job's row is written by then, so the runner's release
+// has to finish regardless, or the two rows disagree.
+func TestARunnerReleaseOutlivesTheDeliveryThatAskedForIt(t *testing.T) {
+	h := newHarness(t)
+	_, pool, host := h.fleet()
+	pool.Ephemeral = false
+	if err := h.st.UpdatePool(h.ctx, pool); err != nil {
+		t.Fatalf("UpdatePool: %v", err)
+	}
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	job, runner := startJobOnRunner(t, h, host.ID, 6023, labels)
+	completeJobRowOnly(t, h, job)
+
+	gone, cancel := context.WithCancel(h.ctx)
+	cancel()
+	h.c.releaseRunner(gone, runner.ID, job)
+	if released := h.runnerByID(t, runner.ID); released.State != store.RunnerIdle || released.CurrentJobID != "" {
+		t.Fatalf("a cancelled delivery left the runner state %q, current job %q; want idle, none", released.State, released.CurrentJobID)
+	}
+}
+
+// GitHub gives a delivery up after ten seconds, and the request is then
+// cancelled before the controller has checked its signature. That is the
+// controller or the path to it being slow, not a secret that does not match, so
+// it is recorded as a failure with a problem of its own: the rejected-delivery
+// problem sent an operator to compare a webhook secret that was right.
+func TestADeliveryCutOffBeforeItsSignatureWasCheckedIsAFailureNotARejection(t *testing.T) {
+	h := newHarness(t)
+	h.fleet()
+	body := jobEvent{Action: "queued", JobID: 77, Repo: fixtureRepo}.body()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(body)).WithContext(ctx)
+	req.Header.Set(github.EventTypeHeader, "workflow_job")
+	req.Header.Set(github.DeliveryIDHeader, "delivery-cut-off")
+	req.Header.Set(github.SignatureHeader, sign(testWebhookSecret, body))
+	rec := httptest.NewRecorder()
+	h.c.HandleWebhook(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d: the signature was never checked, so it is not a 401", rec.Code, http.StatusServiceUnavailable)
+	}
+	ds, err := h.st.ListDeliveries(h.ctx, "", 10)
+	if err != nil || len(ds) != 1 {
+		t.Fatalf("deliveries = %v, %v; want the one that was cut off", ds, err)
+	}
+	if ds[0].Status != "error" || !strings.Contains(ds[0].Error, "could not read the configured installations") {
+		t.Fatalf("delivery = %q %q, want an error saying the installations could not be read", ds[0].Status, ds[0].Error)
+	}
+	codes := h.problemCodes()
+	if !contains(codes, "webhook.failed") || contains(codes, "webhook.rejected") {
+		t.Fatalf("problems = %v, want webhook.failed and not webhook.rejected", codes)
+	}
+
+	// And a wrong signature is still a rejection, and only that.
+	h2 := newHarness(t)
+	h2.fleet()
+	h2.deliver("workflow_job", body, "not-the-secret")
+	codes = h2.problemCodes()
+	if !contains(codes, "webhook.rejected") || contains(codes, "webhook.failed") {
+		t.Fatalf("problems = %v, want webhook.rejected and not webhook.failed", codes)
 	}
 }

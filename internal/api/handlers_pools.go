@@ -550,10 +550,14 @@ func (in *poolInput) apply(p *store.Pool) []fieldError {
 // needs it: what to select, what to call it, and which architectures it can be
 // asked for.
 type platformOption struct {
-	OS        string   `json:"os"`
-	OSVersion string   `json:"os_version"`
-	Label     string   `json:"label"`
-	Image     string   `json:"image"`
+	OS        string `json:"os"`
+	OSVersion string `json:"os_version"`
+	Label     string `json:"label"`
+	Image     string `json:"image"`
+	// FullImage is the same operating system with the language toolchains
+	// already installed, or empty when none is published for it. The editor
+	// offers it as a choice only where it exists.
+	FullImage string   `json:"full_image,omitempty"`
 	Arches    []string `json:"arches"`
 	Default   bool     `json:"default"`
 }
@@ -626,6 +630,30 @@ func (s *Server) handlePoolDefaults(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// handlePoolPerformance answers GET /api/v1/pools/performance.
+//
+// It is the measured half of the pool wizard's performance step: what one
+// runner used, what jobs waited for, and the runner size that would give the
+// hosts more slots. Nothing is changed here; the operator applies it with the
+// ordinary settings and pool writes.
+func (s *Server) handlePoolPerformance(w http.ResponseWriter, r *http.Request) {
+	var pool *store.Pool
+	if id := r.URL.Query().Get("pool_id"); id != "" {
+		p, err := s.ctrl.Store().GetPool(r.Context(), id)
+		if err != nil {
+			s.fail(w, r, "reading the pool", err)
+			return
+		}
+		pool = p
+	}
+	view, err := s.ctrl.PoolPerformance(r.Context(), pool)
+	if err != nil {
+		s.fail(w, r, "working out the performance recommendation", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
 // handlePoolPlatforms answers GET /api/v1/pools/platforms.
 //
 // The catalogue is compiled into the binary, so this is a constant list. It is
@@ -641,6 +669,7 @@ func (s *Server) handlePoolPlatforms(w http.ResponseWriter, _ *http.Request) {
 			OSVersion: img.Version,
 			Label:     naming.PrettyOS(img.OS) + " " + img.Version,
 			Image:     img.Ref(),
+			FullImage: img.FullRef(),
 			Arches:    img.Arches,
 			Default:   img.Default,
 		})
@@ -706,21 +735,36 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 
 	if p.InstallationID == "" {
 		add("installation_id", "a pool has to belong to a GitHub App installation; connect one on the Installations page first")
-	} else if inst, err := s.ctrl.Store().GetInstallation(ctx, p.InstallationID); err == nil {
+	} else if inst, err := s.ctrl.Store().GetInstallation(ctx, p.InstallationID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			add("installation_id", fmt.Sprintf("there is no installation %s; it may have been removed since this form was opened", p.InstallationID))
+		} else {
+			add("installation_id", "the installation could not be read: "+err.Error())
+		}
+	} else {
 		for _, problem := range store.DevicePoolProblems(p, inst.TargetType) {
 			add("runner_settings.devices", problem)
 		}
 		if p.MapsDevices() && strings.EqualFold(strings.TrimSpace(p.RunnerGroup), controller.ManagedRunnerGroupName) {
 			add("runner_settings.devices", "a pool that maps devices cannot use "+controller.ManagedRunnerGroupName+", which every pool shares; name a group of its own, restricted on GitHub to the workflows that may use the device")
 		}
-	} else {
-		if errors.Is(err, store.ErrNotFound) {
-			add("installation_id", fmt.Sprintf("there is no installation %s; it may have been removed since this form was opened", p.InstallationID))
-		} else {
-			add("installation_id", "the installation could not be read: "+err.Error())
+		if inst.Personal() {
+			// GitHub registers a personal account's runner on one repository, and
+			// it takes that repository's jobs only. Both settings below promise a
+			// runner that waits for whichever job comes next, which no runner
+			// there can be, so they are refused here instead of accepted and
+			// quietly not honoured.
+			if p.MinRunners > 0 {
+				add("min_runners", inst.Target+" is a personal account, where GitHub registers each runner on the repository of the job it is for, "+
+					"so no runner can be kept warm before a job names its repository; set min_runners to 0")
+			}
+			if !p.Ephemeral {
+				add("ephemeral", inst.Target+" is a personal account, where GitHub registers each runner on one repository, "+
+					"so a runner kept between jobs would serve that repository alone; set ephemeral to true, or connect the repository on its own as owner/name")
+			}
 		}
-	}
 
+	}
 	switch {
 	case len(p.Labels) == 0:
 		add("labels", "a pool needs at least one label your workflows can ask for")
@@ -781,13 +825,13 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 	if p.MinRunners > p.MaxRunners {
 		add("min_runners", fmt.Sprintf("the minimum (%d) is above the maximum (%d); warm runners cannot exceed the cap", p.MinRunners, p.MaxRunners))
 	}
-	// GitHub adds self-hosted, the operating system and the architecture to
-	// every just-in-time runner itself; the generate-jitconfig request has no
-	// way to ask otherwise. Accepting the setting on an ephemeral pool would
-	// have the scheduler refuse jobs asking for self-hosted that GitHub then
-	// happily offers the runner -- a pool that says one thing and does another.
+	// An ephemeral runner's just-in-time configuration carries exactly the
+	// labels it is minted with, and the controller always mints it with
+	// self-hosted, the operating system and the architecture (jitLabels), since
+	// GitHub adds none of them itself. Ephemeral pools therefore keep the
+	// default labels.
 	if p.NoDefaultLabels && p.Ephemeral {
-		add("no_default_labels", "GitHub adds the self-hosted, operating-system and architecture labels to every ephemeral (just-in-time) runner, "+
+		add("no_default_labels", "Zoomies registers every ephemeral (just-in-time) runner with the self-hosted, operating-system and architecture labels, "+
 			"so only a non-ephemeral pool can leave them out; set ephemeral to false, or turn no_default_labels off")
 	}
 	if p.NoDefaultLabels && len(p.Labels) == 0 {
@@ -856,12 +900,27 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 			add(f.field, fmt.Sprintf("the daemon's share must be between %d and %d percent, or 0 for an even split; a container given less than a tenth of the slot is no limit in effect", store.MinDaemonSharePercent, store.MaxDaemonSharePercent))
 		}
 	}
+	// pair_size says what the typed size is, so it needs a pair to divide and a
+	// typed figure to be: without either it is a setting that looks like it does
+	// something and does not.
+	switch {
+	case !p.Resources.PairSize:
+	case p.DockerMode != store.DockerDinD:
+		add("resources.pair_size", "pair_size only means something for a pool with docker_mode dind, whose runner has a Docker daemon beside it to share the size with")
+	case p.Resources.CPUs <= 0 && p.Resources.MemoryMB <= 0:
+		add("resources.pair_size", "pair_size divides a typed size between the runner and its daemon, and this pool types none; set cpus or memory_mb, or turn pair_size off")
+	}
+	if p.DockerMode == store.DockerDinD {
+		validateTypedSplit(p, add)
+	}
 	// A shared limit is a parent cgroup over the runner and its daemon at the
 	// typed size, so it needs both a daemon and a typed size to mean anything.
 	// The memory valve raises one container's own limit, which the parent would
 	// cap: a loan the job could never use, charged to the host all the same.
 	if p.Resources.DinDSharedLimit {
 		switch {
+		case p.Resources.PairSize:
+			add("resources.dind_shared_limit", "choose either dind_shared_limit or pair_size, since only pair_size splits the typed limit")
 		case p.DockerMode != store.DockerDinD:
 			add("resources.dind_shared_limit", "a shared limit holds a runner and its Docker sidecar to one size between them, and only a pool with docker_mode dind has a sidecar; set docker_mode to dind or clear this")
 		case p.Resources.CPUs <= 0 && p.Resources.MemoryMB <= 0:
@@ -890,8 +949,8 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 	if p.SizeFromProfile && !p.Automatic() {
 		add("size_from_profile", "a pool that takes its size from its host cannot also state one; clear the CPU and memory limits, or turn off size_from_profile and keep the figures")
 	}
-	if p.CPUBurst.Observes() && !p.Automatic() {
-		add("cpu_burst.mode", "CPU elasticity currently requires automatic sizing, because the host share is its guaranteed base; clear the fixed CPU and memory size or turn elasticity off")
+	if p.CPUBurst.Observes() && !p.CPUFromHost() {
+		add("cpu_burst.mode", "CPU elasticity needs the host's CPU share as its guaranteed base, and this pool types its own cpus; clear cpus (a memory size can stay) or turn elasticity off")
 	}
 	if p.CPUBurst.Observes() && p.Backend != store.BackendDocker && p.Backend != store.BackendPodman {
 		add("cpu_burst.mode", "CPU elasticity needs the Docker or Podman backend, which can measure and move a live cgroup quota")
@@ -936,6 +995,14 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 		add("cache.tools", "a tool cache is kept with the pool cache and shared with the same runners; turn the cache on, or turn the tool cache off")
 	} else if p.Cache.Tools && p.Backend == store.BackendProcess {
 		add("cache.tools", "a process runner uses the host's own tool cache already; a kept tool cache is for container runners")
+	}
+	// The cache service keeps the Actions cache under the pool cache's scope, so
+	// it needs the cache to be on to have one, and it listens on the host's side
+	// of a container network, which a process runner is not on.
+	if p.Cache.Service && !p.Cache.Enabled {
+		add("cache.service", "the cache service is kept with the pool cache and shared with the same runners; turn the cache on, or turn the cache service off")
+	} else if p.Cache.Service && p.Backend == store.BackendProcess {
+		add("cache.service", "a process runner is not on a container network the cache service could listen on; the cache service is for container runners")
 	}
 	if p.Cache.Enabled {
 		if !p.Cache.Scope.Valid() {
@@ -1071,7 +1138,7 @@ func (s *Server) handleCreatePool(w http.ResponseWriter, r *http.Request) {
 	// connection probe. An omitted group means "use the Zoomies isolation
 	// boundary", while an explicit empty string still means GitHub Default.
 	if in.RunnerGroup == nil && p.InstallationID != "" {
-		if inst, err := s.ctrl.Store().GetInstallation(r.Context(), p.InstallationID); err == nil && inst.TargetType == store.TargetOrg {
+		if inst, err := s.ctrl.Store().GetInstallation(r.Context(), p.InstallationID); err == nil && inst.Organisation() {
 			p.RunnerGroup = controller.ManagedRunnerGroupName
 		}
 	}
@@ -1098,7 +1165,7 @@ func (s *Server) handleCreatePool(w http.ResponseWriter, r *http.Request) {
 	s.ctrl.PublishPool(r.Context(), events.KindPoolCreated, p)
 	// A new pool with a minimum above zero has runners to create; a new pool
 	// with none may still claim jobs that are queued right now.
-	s.ctrl.Nudge()
+	s.ctrl.NudgeOperator()
 	_, _ = s.ctrl.PrewarmPool(r.Context(), p)
 
 	view, err := s.ctrl.PoolRenderer(r.Context())
@@ -1401,7 +1468,7 @@ func (s *Server) applyPoolUpdate(w http.ResponseWriter, r *http.Request, id stri
 	s.ctrl.PublishPool(r.Context(), events.KindPoolUpdated, &updated)
 	// The pool's shape decides how many runners should exist, so the scheduler
 	// should look again rather than wait out its interval.
-	s.ctrl.Nudge()
+	s.ctrl.NudgeOperator()
 	// A daemon that comes or goes can change the image the runners are made
 	// from without changing the row -- a pool on the controller's default
 	// image has nothing in its own image field to differ -- so it counts as
@@ -1551,7 +1618,7 @@ func (s *Server) handleDeletePool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auth.Auditor().Deleted(r.Context(), Identity(r.Context()), "pool", id, poolForAudit(p))
-	s.ctrl.Nudge()
+	s.ctrl.NudgeOperator()
 	writeJSON(w, http.StatusOK, deletePoolResponse{RunnersAffected: affected})
 }
 
@@ -1594,7 +1661,7 @@ func (s *Server) setPoolEnabled(w http.ResponseWriter, r *http.Request, enabled 
 			"name": p.Name, "enabled": enabled, "was": before.Enabled,
 		})
 		s.ctrl.PublishPool(r.Context(), events.KindPoolUpdated, p)
-		s.ctrl.Nudge()
+		s.ctrl.NudgeOperator()
 	}
 
 	view, verr := s.ctrl.PoolRenderer(r.Context())
@@ -1662,6 +1729,49 @@ func validateMemoryBurst(p *store.Pool, add func(field, msg string)) {
 	}
 	if mb.Observes() && p.Backend != store.BackendDocker && p.Backend != store.BackendPodman {
 		add("memory_burst.mode", "the memory valve needs the Docker or Podman backend, which can measure and raise a live container's memory limit")
+	}
+}
+
+// validateTypedSplit holds a typed size that pair_size makes a docker-in-docker
+// pair's, divided by the daemon's share, to what each half needs to be a runner. Such a figure is
+// the pair's, not each container's (store.Resources.SplitsTypedCPU), so the floor
+// a typed figure is held to above is not enough: 1 CPU with the daemon given 80%
+// leaves the runner 0.2 of a core. The pool's minimum is a pair's figure too, and
+// is held to the same line. A share out of range is refused on its own and not
+// judged again here.
+func validateTypedSplit(p *store.Pool, add func(field, msg string)) {
+	inRange := func(s int) bool { return s >= store.MinDaemonSharePercent && s <= store.MaxDaemonSharePercent }
+	cpuShare, memoryShare := p.Resources.DaemonCPUPercent(), p.Resources.DaemonMemoryPercent()
+	thinner := func(r store.Resources) (float64, int64) {
+		runner, daemon := r.SplitWithDaemonShares(cpuShare, memoryShare)
+		return min(runner.CPUs, daemon.CPUs), min(runner.MemoryMB, daemon.MemoryMB)
+	}
+	if p.Resources.SplitsTypedCPU() && inRange(cpuShare) {
+		half := min(cpuShare, 100-cpuShare)
+		if cpus, _ := thinner(store.Resources{CPUs: p.Resources.CPUs}); cpus+1e-9 < store.MinRunnerCPUs {
+			add("resources.cpus", fmt.Sprintf("with pair_size, %g cores is the size of the runner and its Docker daemon together, and the %d%% half of it is %g, under the quarter of a core a container needs; type at least %g, or give the daemon a share nearer even",
+				p.Resources.CPUs, half, cpus, store.MinRunnerCPUs*100/float64(half)))
+		}
+		if m := p.Resources.MinCPUs; m > 0 && m <= p.Resources.CPUs {
+			if cpus, _ := thinner(store.Resources{CPUs: m}); cpus+1e-9 < store.MinRunnerCPUs {
+				add("resources.min_cpus", fmt.Sprintf("with pair_size, the minimum (%g cores) is the runner and its Docker daemon together, and its %d%% half is %g, under the quarter of a core a container needs; raise it to at least %g",
+					m, half, cpus, store.MinRunnerCPUs*100/float64(half)))
+			}
+		}
+	}
+	if p.Resources.SplitsTypedMemory() && inRange(memoryShare) {
+		half := int64(min(memoryShare, 100-memoryShare))
+		least := (store.MinRunnerMemoryMB*100 + half - 1) / half
+		if _, mb := thinner(store.Resources{MemoryMB: p.Resources.MemoryMB}); mb < store.MinRunnerMemoryMB {
+			add("resources.memory_mb", fmt.Sprintf("with pair_size, %d MB is the size of the runner and its Docker daemon together, and the %d%% half of it is %d MB, under the 512 MB a container needs; type at least %d MB, or give the daemon a share nearer even",
+				p.Resources.MemoryMB, half, mb, least))
+		}
+		if m := p.Resources.MinMemoryMB; m > 0 && m <= p.Resources.MemoryMB {
+			if _, mb := thinner(store.Resources{MemoryMB: m}); mb < store.MinRunnerMemoryMB {
+				add("resources.min_memory_mb", fmt.Sprintf("with pair_size, the minimum (%d MB) is the runner and its Docker daemon together, and its %d%% half is %d MB, under the 512 MB a container needs; raise it to at least %d MB",
+					m, half, mb, least))
+			}
+		}
 	}
 }
 

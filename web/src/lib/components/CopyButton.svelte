@@ -113,7 +113,8 @@
     align-items: center;
     justify-content: center;
     border: 0;
-    border-radius: var(--z-radius-sm);
+    /* Copy remains a control even when it sits inside a value. */
+    border-radius: var(--z-radius-md);
     background: transparent;
     color: var(--z-text-subtle);
     cursor: pointer;

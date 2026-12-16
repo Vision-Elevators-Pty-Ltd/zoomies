@@ -10,9 +10,9 @@ description: >-
 
 Eli is the assistant built into Zoomies. The name stands for **Extremely Lively
 Intelligence**, which is what a dog is for a few minutes after a bath, and what a
-fleet is meant to be. Eli is a chat in the corner of every page. You ask in plain
-words, and Eli answers about Zoomies, about GitHub Actions and, if you allow it,
-about your own fleet.
+fleet is meant to be. Eli is one button away in the top bar of the console, and
+in the command centre's own chrome. You ask in plain words, and Eli answers
+about Zoomies, about GitHub Actions and, if you allow it, about your own fleet.
 
 Eli talks to a model **you** choose and pay for: one on your own machine such as
 Ollama, or a hosted one such as Ollama Cloud, OpenCode Zen, OpenCode Go, Anthropic or OpenAI, or your own
@@ -31,6 +31,7 @@ access enabled for your provider, start from **Ask Eli** on the relevant page:
 | Choose a runner size | “Does the measured CPU and memory use support a different size for this workflow?” |
 | Investigate a slow build | “Separate queue wait, startup and execution time before suggesting an optimisation.” |
 | Understand a fleet problem | “Explain this problem code, the affected resources and the proposed remedy.” |
+| Find out whether a busy controller machine is Zoomies | “The machine the controller runs on is busy: how much of that is the controller, and which of its loops takes the time?” |
 | Follow a PR repair, in the same account | “Why is my latest repair on this pull request stuck?” or “Did Eli start a repair on the PR I asked about?” |
 
 The answer shows which tools Eli used. It can advise from job history, failure
@@ -66,7 +67,7 @@ and watch GitHub's checks. It never merges the PR. Prefer your own assistant?
 authorised AI Context source reads to a connected client.
 
 **Try it without credentials:** [start the local demo](quickstart.md#just-looking),
-open **Settings → Eli AI Assistant**, edit the demo provider and enable
+open **Settings → Eli assistant**, edit the demo provider and enable
 **Let Eli read this fleet through this provider**. Then open Eli and ask about
 “the fleet”: the built-in fixture provider reads the demo data and presents a
 formatted fleet summary with a next step. With the switch off it echoes your question without reading the
@@ -75,10 +76,11 @@ own instance.
 
 ## Setting it up
 
-Under **Settings, Eli AI Assistant**, add a provider, choose its model from the list the
-provider gives, test it, and make it the default. Eli then appears in the corner of
-every page for signed-in users with a personal provider. Press <kbd>E</kbd> from anywhere that is not a box
-to type in, or press **Ask Eli**. <kbd>Esc</kbd> puts the panel away.
+Under **Settings, Eli assistant**, add a provider, choose its model from the list the
+provider gives, test it, and make it the default. Eli then appears in the top
+bar, or in the command centre's own bar, for signed-in users with a personal
+provider. Press <kbd>E</kbd> from anywhere that is not a box to type in, or press
+**Ask Eli**. <kbd>Esc</kbd> puts the panel away.
 
 The Ask Eli button opens setup guidance until you have an enabled personal provider; your default answers, or, with none ticked, the first usable one you own. Installation providers remain separate and do not pay for personal chat.
 
@@ -130,8 +132,16 @@ Things to know before you add one:
   not run. For both, whatever their tools did is ignored: it is not shown and Eli
   does nothing on the strength of it, but ignoring what a tool did is not the same as
   the tool not having done it. Only the person who added the provider can ask it
-  anything, and nothing about your fleet is put in the question, so what could lead
-  one to read a file is the person's own words.
+  anything, and in a chat nothing about your fleet is put in the question, so what
+  could lead one to read a file is the person's own words.
+* **Codex and Copilot do not answer repairs.** A repair's question is not only your
+  words: it holds the pull request's text, its diff and its failing job's log, which
+  whoever opened the pull request wrote, and what the model answers is committed to
+  that pull request. A line in a log could ask one of these tools to read a file on
+  the controller's machine and put it in the fix. So a repair through either is
+  refused, in the answer to the request or in a comment on the pull request, and
+  says what to use: an API provider (Anthropic, OpenAI or OpenAI-compatible) or
+  Claude Code, which has no tool to read with.
 * **Copilot's question is a command line argument.** Anyone who can list processes on
   the controller's machine can read it while the answer is being made.
 * **They follow the programs' releases.** The options Zoomies uses are the
@@ -222,7 +232,7 @@ and one line more: how many hosts, pools, runners and jobs there are, and how
 many problems of each severity with their codes. Through a provider that may not,
 it is only the section of the UI ("the hosts page"), and nothing of the fleet.
 How much Eli says, and for whom, is your choice, under *How Eli answers* in
-Settings, Eli AI Assistant, My providers. The default is short: the answer
+Settings, Eli assistant, My providers. The default is short: the answer
 first, at most one short list, under about two hundred words, no headings and
 no recap of what it was told. Medium adds the reasons and the evidence; long is
 the full picture, including what Eli ruled out. The voice is plain (terms
@@ -237,7 +247,7 @@ read a repository's source. It reads as the person asking, through the same rout
 and the same permissions, so it can see nothing that person could not.
 
 Those two repair reads are the feature's whole presence in the toolbox. Asking
-again costs an attempt from the repository's and your own budget and pushes to
+again pushes to
 the pull request with your provider behind it, so starting a repair, accepting
 an offer, clearing the history and setting a repository's policy are not tools:
 they are the presses a person makes at the repairs page, and a model asked for
@@ -532,7 +542,7 @@ verdict to break the build on.
 
 ## If it is not there
 
-* **No answer.** Add an enabled personal provider in **Settings, Eli AI Assistant**, and tick the one you want as your default when you have several.
+* **No answer.** Add an enabled personal provider in **Settings, Eli assistant**, and tick the one you want as your default when you have several.
 * **"Eli cannot see this fleet through ..."** The provider's fleet switch is off.
 * **"already linked to" on Verify and link.** The same GitHub account is linked
   to another Zoomies user, the usual state after an instance move or a
@@ -547,13 +557,13 @@ verdict to break the build on.
   any that does not.
 
 The demo model that ships with the demo fleet can be asked about "the fleet"
-after you enable its fleet-read switch in Settings, Eli AI Assistant. It then
+after you enable its fleet-read switch in Settings, Eli assistant. It then
 reads the demo data and presents a readable summary, so the lookup loop can be seen
 with no account and no key. With the switch off it only echoes the question.
 
 ## Personal conversations and PR repairs
 
-Eli uses your configured model provider. In Settings, Eli AI Assistant, add a personal
+Eli uses your configured model provider. In Settings, Eli assistant, add a personal
 provider, test it and make it your default. Its key is encrypted at rest and
 never returned to the browser. Each account has its own providers and default.
 Administrators manage installation providers separately. Existing API providers remain installation-owned after an upgrade; existing subscription providers retain their owner.
@@ -642,13 +652,13 @@ without invoking a model. A run this fleet did not run, so it has nothing
 recorded of, is named as GitHub reports it: `Fix with Eli` works for a job that
 never touched this fleet's runners, and the error output is read from GitHub when
 the job is opened. **Can Eli act on this?** appears only when something is
-blocked, showing the blocked rows first with **Show all 9 checks** for the rest.
+blocked, showing the blocked rows first with **Show all 8 checks** for the rest.
 A person decides to spend an attempt once they can see what it would be spent
 on, so **Fix with Eli** is on that page, immediately under the case.
 Missing account or repository setup opens the missing setup inline, under the
 decision that needs it. It reuses existing settings; an administrator can link
-their own GitHub account and enable manual repairs in one save, with five
-attempts per day and workflow edits disabled for a new policy. A personal
+their own GitHub account and enable manual repairs in one save, with workflow
+edits disabled for a new policy. A personal
 provider is still required. Setup checks the same run again before offering the
 repair. Runs without an eligible open PR explain why they cannot be repaired.
 
@@ -673,25 +683,34 @@ The wizard below uses a sample failure; no real PR was changed.
 
 ![Eli repair setup for a sample failed run, with the repository's installation preselected and a single save action](screenshots/eli-failure-setup-dark.png){ .zoomies-shot }
 
-For advanced setup across repositories:
+For repository automation:
 
 1. Open **Eli repairs** from the navigation and choose **Repair settings**, or
    use **Fix with Eli** beside a failed job. **Fix a failed check** lists recent
    failures and checks readiness without invoking a model; **Paste a pull request
    link** is the fallback.
-2. On the settings page, in **Repairs in these repositories**, choose a GitHub
-   installation, search its repositories and select the ones to enable together.
-   Owner and installation details come from discovery. Each selected repository
-   reports its own save result.
-3. Choose **Ask me first**, **Manual only** or **Automatic**. New setup recommends
-   Ask me first; existing policies retain their behaviour. The enable switch turns
-   a policy off. Only Automatic requires an installation provider.
-   The settings page has its own **On this page** navigation for the account, the
-   repositories and the people.
-4. Set the try budget, from 1 to 50 per rolling 24 hours, under **Advanced**.
-   Explicit and automatic tries share this repository budget. Each personal
-   account also has a limit of 10 explicit tries per rolling 24 hours.
-5. An administrator verifies account ownership, selects the Zoomies user and a
+2. Under **Choose repositories**, search and select a few repositories or use
+   **Select all matching repositories** across discovery pages. With one GitHub
+   connection it is already selected; with several, choose the connection first.
+   Discovery is bounded to 500 repositories and says when it is capped. Selection
+   alone enables nothing, and a failed discovery page leaves the selection intact.
+3. Choose **Fix failed checks automatically**, **Offer a fix for failed checks**
+   or **Manual requests only**. Automatic repairs use an enabled installation
+   provider, with the saved default or sole provider preselected. The page explains
+   a missing provider. Personal GitHub linking is not needed for automation.
+   Save reports each repository's result; partial or failed saves offer a retry
+   for only the failed repositories, using the settings from that save.
+   **Configured repositories** shows the saved behaviour and **Pause** or
+   **Resume**. Pausing does not need a working model provider. Existing policies
+   keep their settings, and workflow edits remain under **Advanced**.
+   Filter configured repositories by name to find their controls. The list shows
+   enabled and paused totals. **Edit** moves focus to that repository's settings;
+   **Add repositories instead** starts a fresh selection with workflow edits off.
+
+For individual requests using a personal provider, open **Personal repair
+requests**. These are separate from repository automation:
+
+1. An administrator verifies account ownership, selects the Zoomies user and a
    discovered repository where their GitHub account has write permission, then
    links the account once. Each requester confirms **Allow this GitHub account to
    request repairs using my provider** and adds an enabled personal provider.
@@ -706,10 +725,10 @@ For advanced setup across repositories:
    use again, and the move is written to the audit log with the account it was
    taken from. History the old account asked for stays with that account; a
    move is a link, not a takeover of its record.
-6. Return to the original PR and check readiness again. Review the payer, model,
-   workflow permission and remaining allowance before choosing **Fix with Eli**.
+2. Return to the original PR and check readiness again. Review the payer, model
+   and workflow permission before choosing **Fix with Eli**.
 
-Ask me first groups failed jobs into one persistent offer per PR head. The
+Offer a fix for failed checks (the Ask me first policy) groups failed jobs into one persistent offer per PR head. The
 Overview shows available offers; **Needs you** on the Eli repairs page lets you
 review or dismiss them, and says for each which pull request it is about, its
 branch, when it failed and which jobs stopped at which step. Offers do not invoke
@@ -719,12 +738,30 @@ recent failed jobs, including failures that predate setup. Access and the pinned
 head are checked again before acceptance. Existing closed, superseded or now-green
 PR offers are retired during reconciliation. External notifications are not sent.
 
+**Needs you** also shows the latest failed, blocked, interrupted or unverified
+attempt for each PR. A newer attempt, including one cleared from history,
+supersedes an older failure. The same five-minute reconciliation asks GitHub
+about each of them, and an attempt whose PR was closed or merged, has a newer
+commit than the one the attempt was about, or now passes its checks leaves
+**Needs you** and reads **No longer needed** in the history, with the reason
+ahead of what Eli said when it stopped. Between those reads the inbox is a
+record of repairs needing review, not a fresh claim about GitHub's current PR
+head. An unavailable read never produces an all-clear. The attempt page keeps **What Eli changed**, its changed
+paths and its commit separately from the subsequent check outcome. **Review fix**
+opens the published commit's diff, so it can be reviewed even if checks later fail.
+
 The GitHub App needs **Contents: write**, **Pull requests: write**,
 **Issues: write**, **Actions: read**, **Checks: read** and **Commit statuses: read**
 for the relevant repositories. Subscribe to **Issue comment** alongside
 **Workflow job**. Existing installations may need to approve new App
 permissions. Editing `.github/workflows` also requires the appropriate GitHub
 App workflow permission, and a separate opt-in on the Zoomies policy.
+
+An App created before Zoomies asked for Issues access cannot subscribe to **Issue comment**:
+GitHub delivers that event only to an App with Issues access. In the App's settings, add
+**Issues** (read is enough for the webhook; Eli's 👀 acknowledgement needs write), have the
+installation's owner approve the permission change, then tick **Issue comment** under
+**Subscribe to events**.
 
 On a pull request, a linked maintainer can comment:
 
@@ -749,11 +786,9 @@ A command from someone with write access that Eli cannot act on is answered, not
 dropped: Eli puts a confused face on the comment and replies on the PR with the
 reason. The reason is one of these: repairs are not enabled for this repository
 and installation; the GitHub account is not linked to a Zoomies user, or its
-owner has not allowed it; the Zoomies account is disabled; or the
-repository's attempt budget or the person's own limit is used up. A command from
+owner has not allowed it; or the Zoomies account is disabled. A command from
 anyone without write access is ignored without a word, so a stranger's comment
-never makes the App post. The repository budget is shared with automatic repairs,
-which on a repository whose CI fails often can use it up before anyone asks.
+never makes the App post.
 The App's own GitHub handle (for example `@zoomies-eyupio2`, the name GitHub
 autocompletes) works too, once Zoomies has learned the App's slug. Recognition
 uses the comment text and does not require GitHub mention notification routing.
@@ -775,22 +810,15 @@ come first:
 * **Who pays, and whether they can.** A provider that was deleted (which leaves
   the policy with none), is disabled or belongs to a person cannot pay for an
   unattended repair, and the row says so in a sentence with a link to the policy
-  in setup. A failed check there is not queued at all, so it spends none of the
-  allowance and leaves no comment on the pull request.
-* **The allowance.** How many attempts the last 24 hours have used out of the
-  daily limit. It is the repository's, shared by repairs people ask for and by the
-  automation, and a repair cleared from the history still counts. When every
-  attempt is used the row says when a place frees, which after a lowered limit
-  is later than the oldest attempt leaving. Until then no
-  automatic repair starts there, and a repair started by hand is refused for the
-  same reason.
+  in setup. A failed check there is not queued at all, so it spends nothing
+  and leaves no comment on the pull request.
 * **The latest automatic repair** still in the history, which opens, and how many
   are running now.
 
 **Stop automatic repairs** (and **Stop all**, with two or more repositories) asks
 what should happen instead. **Ask me first** hands the decision back: when checks
 fail Eli offers a repair under *Needs you* and waits, and the repository keeps its
-provider, allowance and workflow setting. **Turn repairs off** clears the policy's
+provider and workflow setting. **Turn repairs off** clears the policy's
 enable switch and nothing else, so Eli neither offers nor starts a repair there
 and nobody can request one until the switch is turned back on in repair settings,
 which resumes Automatic as it was. Either way, a repair already queued is blocked
@@ -810,8 +838,8 @@ GitHub's report that a job failed, so a failure reported before Automatic was
 switched on, or whose report never arrived, is not picked up on its own. Anyone
 else who opens that page sees one sentence saying the repository repairs itself.
 
-![An automatic repair that did not fix its failure: Started automatically, the outcome and next steps, and the Automatic repairs card with who pays, the allowance used, Stop automatic repairs and a link to its policy](screenshots/eli-repair-automatic-dark.webp#only-dark){ .zoomies-shot }
-![An automatic repair that did not fix its failure: Started automatically, the outcome and next steps, and the Automatic repairs card with who pays, the allowance used, Stop automatic repairs and a link to its policy](screenshots/eli-repair-automatic-light.webp#only-light){ .zoomies-shot }
+![An automatic repair that did not fix its failure: Started automatically, the outcome and next steps, and the Automatic repairs card with who pays, Stop automatic repairs and a link to its policy](screenshots/eli-repair-automatic-dark.webp#only-dark){ .zoomies-shot }
+![An automatic repair that did not fix its failure: Started automatically, the outcome and next steps, and the Automatic repairs card with who pays, Stop automatic repairs and a link to its policy](screenshots/eli-repair-automatic-light.webp#only-light){ .zoomies-shot }
 
 The panel reads `GET /api/v1/assistant/repairs/automatic` and the stop is
 `POST /api/v1/assistant/repairs/automatic/stop`, both for administrators; the
@@ -819,8 +847,13 @@ The panel reads `GET /api/v1/assistant/repairs/automatic` and the stop is
 
 ## What a repair does
 
-The durable queue deduplicates webhook retries and charges attempts at
-admission. The worker reads the PR's pinned commit, changed text files, repository
+The durable queue deduplicates webhook retries and records each attempt at
+admission. Repair generation runs one attempt at a time. Published repair commits
+have their checks observed separately, so a slow model does not delay their
+outcomes. Pausing repository automation still allows published commits to finish
+being checked. This does not enable continuous PR watching or additional fixes.
+
+The worker reads the PR's pinned commit, changed text files, repository
 inventory and bounded failed-job evidence. It asks the selected model for a
 strict JSON plan, with at most twelve model turns and eight changed files. Each
 turn tells the model how many replies remain and asks it to batch related reads,
@@ -907,6 +940,11 @@ hour without complete results. Reported checks are not a guarantee that every
 branch-protection requirement is satisfied. Automatic repair will not start
 another attempt on an Eli commit. A maintainer can request another attempt.
 
+Check reads include up to ten pages of 100 check runs. Incomplete coverage stays
+pending and cannot certify success; a confirmed failure remains a failure even
+if a later page cannot be read. Closing or merging the PR stops verification
+promptly and preserves the published fix on record.
+
 Queued work survives restart. A repair interrupted during publication has an
 uncertain outcome, so it is marked interrupted and never replayed automatically.
 Inspect the PR before asking again. The Eli repairs page shows repair history,
@@ -924,8 +962,7 @@ shown. Once every repair on the
 page is chosen and more match, **Select all** takes everything the filters match,
 up to 500 at a time, and says so when there are more than that. **Clear from
 history** asks first, saying how many repairs it will clear, and then hides them
-from this list and does nothing else. A cleared repair is kept: it still counts
-towards each repository's and each person's daily limit, it still stops Eli
+from this list and does nothing else. A cleared repair is kept: it still stops Eli
 repairing its own commit, and it still stops Eli answering the same webhook
 delivery twice. It cannot be restored from the page, but asking again for it,
 from the page or by accepting an offer, brings it back into the history; a

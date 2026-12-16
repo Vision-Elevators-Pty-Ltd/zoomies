@@ -1,3 +1,5 @@
+-- Only for the legacy Vision 1.4.1 series. These scripts cannot undo the
+-- upstream 1.4.7 migrations. Restore the pre-upgrade database for that rollback.
 -- Takes a database back from 1.4.1-vision.11 to the schema 1.4.1-vision.10 can
 -- open: removes what migration 0136 added (jobs.working_set_final and the
 -- workflow_run_paths table) and its row in the migration ledger. A build

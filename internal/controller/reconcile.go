@@ -14,6 +14,7 @@ import (
 	"github.com/eyupio/zoomies/internal/config"
 	"github.com/eyupio/zoomies/internal/events"
 	"github.com/eyupio/zoomies/internal/github"
+	"github.com/eyupio/zoomies/internal/naming"
 	"github.com/eyupio/zoomies/internal/scheduler"
 	"github.com/eyupio/zoomies/internal/store"
 )
@@ -40,19 +41,19 @@ func (c *Controller) reconcileLoop(ctx context.Context) {
 
 	// One pass at startup so a controller that was down while jobs queued
 	// starts creating runners without waiting out the interval.
-	c.reconcileNow(ctx)
+	c.reconcileNow(ctx, triggerStartup)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			c.reconcileNow(ctx)
+			c.reconcileNow(ctx, triggerTimer)
 		case <-c.nudges:
 			// Every nudge that arrived while the previous pass ran has already
 			// collapsed into the single token we just took, so this is one
 			// pass for the whole burst.
-			c.reconcileNow(ctx)
+			c.reconcileNow(ctx, triggerNudge)
 		}
 		// The interval is a runtime setting, and UpdateConfig nudges this
 		// loop, so a change is in force from the pass after it was accepted.
@@ -65,8 +66,8 @@ func (c *Controller) reconcileLoop(ctx context.Context) {
 
 // reconcileNow runs one pass and logs a failure rather than propagating it: a
 // transient database or GitHub error must not stop the loop.
-func (c *Controller) reconcileNow(ctx context.Context) {
-	if err := c.Reconcile(ctx); err != nil && ctx.Err() == nil {
+func (c *Controller) reconcileNow(ctx context.Context, trigger string) {
+	if err := c.reconcile(ctx, trigger); err != nil && ctx.Err() == nil {
 		c.metrics.reconcileErrors.Inc()
 		c.log.Error("reconcile pass failed; the next pass will try again", "error", err)
 	}
@@ -76,6 +77,15 @@ func (c *Controller) reconcileNow(ctx context.Context) {
 // apply. It is exported so that tests and the API can force a pass and know it
 // has finished, which Nudge deliberately cannot promise.
 func (c *Controller) Reconcile(ctx context.Context) error {
+	return c.reconcile(ctx, triggerRequest)
+}
+
+// reconcile is a pass and the count of what started it. The count is taken
+// when the pass starts and not when it succeeds, so a pass that fails is still
+// a pass the loop ran: zoomies_reconcile_errors_total is the part of them that
+// did not work.
+func (c *Controller) reconcile(ctx context.Context, trigger string) error {
+	c.metrics.reconcilePasses.WithLabelValues(trigger).Inc()
 	started, err := c.reconcileLocked(ctx)
 	if err != nil {
 		return err
@@ -87,7 +97,7 @@ func (c *Controller) Reconcile(ctx context.Context) error {
 	// that lock to enqueue its task, so holding it here made every create wait for a
 	// list nobody had asked for. It is safe without it -- the housekeeping tick
 	// already publishes with no lock held.
-	c.publishDerived(ctx)
+	c.publishDerivedPaced(ctx)
 	c.passes.Add(1)
 	c.metrics.reconcileDuration.Observe(time.Since(started).Seconds())
 	return nil
@@ -104,14 +114,22 @@ func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 	// pass either gets those creations through or holds them back again, and
 	// the problems list should describe now rather than then.
 	c.resetDeferredMints()
-	if err := c.recoverHostCleanup(ctx); err != nil {
+	done := c.stepTimer(loopReconcile, stepHostCleanup)
+	err := c.recoverHostCleanup(ctx)
+	done()
+	if err != nil {
 		return started, fmt.Errorf("recovering unfinished host cleanup: %w", err)
 	}
 	placementVersion := c.placementVersion.Load()
+	done = c.stepTimer(loopReconcile, stepSnapshot)
 	snap, err := c.snapshot(ctx)
+	done()
 	if err != nil {
 		return started, err
 	}
+	// Decide is the pure half, so it is where a slow pass is slow because the
+	// fleet is large, as against slow because the database or GitHub is.
+	done = c.stepTimer(loopReconcile, stepDecide)
 	plan := scheduler.Decide(snap)
 	if c.cfg().Scheduler.PlacementMode == "shadow" {
 		candidate := snap
@@ -119,6 +137,7 @@ func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 		alternative := scheduler.Decide(candidate)
 		c.log.Debug("compared host placement policies", "current", plan.Pools, "readiness", alternative.Pools)
 	}
+	done()
 	for _, pp := range plan.Pools {
 		if pp.History != "" {
 			c.log.Debug("job history placement", "pool", pp.PoolName, "mode", snap.HistorySizing, "decision", pp.History)
@@ -127,13 +146,20 @@ func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 	c.rememberPlacement(snap, plan, placementVersion)
 	c.setLastPlan(plan)
 	c.setReserved(snap)
+	done = c.stepTimer(loopReconcile, stepApply)
 	c.apply(ctx, snap, plan)
+	done()
 	c.noteHolds(ctx, snap, plan)
 	if !c.transferDraining.Load() {
+		done = c.stepTimer(loopReconcile, stepFallbacks)
 		c.routeFallbacks(ctx, snap, plan)
 		c.publishCapacitySignals(ctx, snap, plan)
+		done()
 	}
-	if err := c.finishTransferDrain(ctx); err != nil {
+	done = c.stepTimer(loopReconcile, stepDrain)
+	err = c.finishTransferDrain(ctx)
+	done()
+	if err != nil {
 		return started, err
 	}
 	return started, nil
@@ -255,9 +281,12 @@ func (c *Controller) snapshot(ctx context.Context) (scheduler.Snapshot, error) {
 		}
 	}
 	return scheduler.Snapshot{
-		JobHistory: history, HistorySizing: mode, Booking: booking,
-		HostOrder: c.cfg().Scheduler.HostOrder,
-		Readiness: readiness, PreferReadiness: c.cfg().Scheduler.PlacementMode == "readiness",
+		JobHistory: history, HistorySizing: mode,
+		HistoryPercentile:  c.cfg().Scheduler.HistoryPercentile,
+		HistoryMaxMultiple: c.cfg().Scheduler.HistoryMaxMultiple,
+		HostOrder:          c.cfg().Scheduler.HostOrder,
+		Readiness:          readiness, PreferReadiness: c.cfg().Scheduler.PlacementMode == "readiness",
+		Booking:            booking,
 		LastProvisioned:    lastProvisioned,
 		StartCharges:       c.startChargesAt(now),
 		Now:                now,
@@ -384,7 +413,10 @@ func (c *Controller) apply(ctx context.Context, snap scheduler.Snapshot, plan sc
 	// next pass, from a snapshot that has caught up.
 	withdrawals := 0
 	counts := make(map[string]*changes, len(plan.Pools))
-	for _, a := range plan.Actions {
+	// Pools admission turned away every create of this pass, and those it
+	// admitted one of: a pool is turned away only if it got none through.
+	deferredPools, admittedPools := map[string]bool{}, map[string]bool{}
+	for _, a := range turnedAwayFirst(plan.Actions, c.turnedAway) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -411,11 +443,14 @@ func (c *Controller) apply(ctx context.Context, snap scheduler.Snapshot, plan sc
 				continue
 			}
 			if err := c.createRunner(ctx, pool, hosts[a.HostID], a, queuedSince[pool.ID]); err != nil {
-				if !errors.Is(err, errRegistrationDeferred) {
+				if errors.Is(err, errRegistrationDeferred) {
+					deferredPools[a.PoolID] = true
+				} else {
 					c.log.Error("could not create a runner", "pool", pool.Name, "host", a.HostID, "reason", a.Reason, "error", err)
 				}
 				continue
 			}
+			admittedPools[a.PoolID] = true
 			n.created++
 		case scheduler.ActionDrain:
 			if c.queues.get(runnerHosts[a.RunnerID]).outstanding(agent.Task{Kind: agent.TaskStopIdleRunner, RunnerID: a.RunnerID}) {
@@ -455,6 +490,17 @@ func (c *Controller) apply(ctx context.Context, snap scheduler.Snapshot, plan sc
 			}
 		}
 	}
+	// A pool admission turned away and let nothing through is served first on
+	// the next pass, the longest turned away first; a pool let through, or with
+	// nothing to create, starts again. Rebuilt every pass rather than kept, so a
+	// pool that stops wanting runners is forgotten.
+	turned := make(map[string]int, len(deferredPools))
+	for id := range deferredPools {
+		if !admittedPools[id] {
+			turned[id] = c.turnedAway[id] + 1
+		}
+	}
+	c.turnedAway = turned
 	// Every pool's observation goes in together, after the loop: the fleet's
 	// size would otherwise be the number of writes a pass makes, each taking the
 	// writer for a transaction of its own (a quarter of a quiet pass at a
@@ -557,6 +603,14 @@ func (c *Controller) createRunner(ctx context.Context, pool *store.Pool, host *s
 			pool.Name, pool.InstallationID, err)
 	}
 
+	if inst.Personal() && a.Repo == "" {
+		// The pass that planned this create read the installation before the
+		// probe learned it was a personal account, where a runner has to be
+		// registered on the repository of its job. The next pass plans it with
+		// one; registering this one would only fail and count against the pool.
+		return nil
+	}
+
 	if !c.admitCredentialMint(inst.ID) {
 		return errRegistrationDeferred
 	}
@@ -590,6 +644,7 @@ func (c *Controller) createRunner(ctx context.Context, pool *store.Pool, host *s
 		PoolID:            pool.ID,
 		HostID:            a.HostID,
 		Name:              name,
+		Repo:              a.Repo,
 		State:             store.RunnerProvisioning,
 		Ephemeral:         pool.Ephemeral,
 		Labels:            pool.Labels,
@@ -600,6 +655,10 @@ func (c *Controller) createRunner(ctx context.Context, pool *store.Pool, host *s
 		AllocatedMemoryMB: resources.MemoryMB,
 		AllocationSource:  source,
 		SizedForCPUs:      buildSizedCPUs(pool, host, resources.CPUs),
+		// Whether the typed size is divided between the pair: what the pool asks
+		// for, where the host's agent does it. An agent too old to divide gives
+		// each container the whole figure, and the row says what the runner holds.
+		PairSized: pool.DockerMode == store.DockerDinD && pool.Resources.PairSize && host.Supports(agent.FeaturePairSize),
 	}
 	if err := c.st.CreateRunner(ctx, r); err != nil {
 		return fmt.Errorf("creating the runner row for %s: %w", name, err)
@@ -637,9 +696,23 @@ func (c *Controller) createRunner(ctx context.Context, pool *store.Pool, host *s
 // GitHub answers. It runs apart from the pass that wrote the row -- see
 // createRunner -- so its own errors end here rather than back in apply().
 func (c *Controller) finishCreateRunner(ctx context.Context, inst *store.Installation, pool *store.Pool, r *store.Runner, a scheduler.Action, name string, resources store.Resources, source string) {
-	creds, ghID, err := c.mintCredentials(ctx, inst, pool, name)
+	// The host decides the operating system and architecture labels of a
+	// pool that leaves them open (jitLabels). One that cannot be read leaves
+	// the runner with what the pool itself says, as before.
+	host, herr := c.st.GetHost(ctx, a.HostID)
+	if herr != nil {
+		c.log.Warn("could not read the host to label the runner by its platform; using the pool's platform alone",
+			"pool", pool.Name, "host", a.HostID, "error", herr)
+		host = nil
+	}
+	creds, ghID, err := c.mintCredentials(ctx, inst, pool, host, name, r.Repo)
 	if err != nil {
 		msg := fmt.Sprintf("GitHub would not register %s: %v", name, err)
+		if refusedBeforeGitHub(err) {
+			// Refused here, before GitHub was asked: saying GitHub refused it
+			// would send an operator looking in the wrong place.
+			msg = fmt.Sprintf("did not register %s: %v", name, err)
+		}
 		if failed, ferr := c.st.FailRunner(ctx, r.ID, msg, store.FaultRegistration); ferr == nil {
 			c.publishRunner(ctx, events.KindRunnerUpdated, failed)
 			if !errors.Is(err, github.ErrRateLimited) {
@@ -682,7 +755,10 @@ func (c *Controller) finishCreateRunner(ctx context.Context, inst *store.Install
 		DaemonSharePercent:       pool.Resources.DaemonSharePercent,
 		DaemonCPUSharePercent:    pool.Resources.DaemonCPUSharePercent,
 		DaemonMemorySharePercent: pool.Resources.DaemonMemorySharePercent,
-		DinDSharedLimit:          pool.DockerMode == store.DockerDinD && pool.Resources.DinDSharedLimit,
+		// What the row records: the pool's setting where this host's agent
+		// divides by it, so the pair holds what its host is charged for.
+		PairSize:        r.PairSized,
+		DinDSharedLimit: pool.DockerMode == store.DockerDinD && pool.Resources.DinDSharedLimit,
 		// An organisation installation's target is the organisation, which is
 		// no repository at all; a pool under one names its cache's repository
 		// itself, and that is the identity the runner should carry.
@@ -813,7 +889,11 @@ func wireSource(source string, pool *store.Pool) string {
 // cannot be replayed, and expires quickly, which is what makes it safe to hand
 // to a container through its environment. Non-ephemeral pools have to run
 // config.sh, so they get a registration token instead.
-func (c *Controller) mintCredentials(ctx context.Context, inst *store.Installation, pool *store.Pool, name string) (creds backend.Credentials, id int64, err error) {
+//
+// repo is the repository the runner is registered on when the installation is a
+// personal account, which has nowhere else to put one; it is empty otherwise.
+// host is where the runner will start, nil when it is not known.
+func (c *Controller) mintCredentials(ctx context.Context, inst *store.Installation, pool *store.Pool, host *store.Host, name, repo string) (creds backend.Credentials, id int64, err error) {
 	if c.githubHeld(inst.ID, c.Now()) {
 		return backend.Credentials{}, 0, errRegistrationHeld
 	}
@@ -828,6 +908,10 @@ func (c *Controller) mintCredentials(ctx context.Context, inst *store.Installati
 	}
 
 	if pool.Ephemeral {
+		labels, err := jitLabels(pool, host)
+		if err != nil {
+			return backend.Credentials{}, 0, err
+		}
 		group, unresolved, publicBlocked := c.clients.runnerGroupID(ctx, inst, client, pool.RunnerGroup)
 		c.noteRunnerGroup(pool, pool.RunnerGroup, unresolved, publicBlocked)
 		if c.githubHeld(inst.ID, c.Now()) {
@@ -848,8 +932,9 @@ func (c *Controller) mintCredentials(ctx context.Context, inst *store.Installati
 		}
 		jit, err := client.CreateJITConfig(ctx, github.JITRequest{
 			Name:          name,
-			Labels:        pool.Labels,
+			Labels:        labels,
 			RunnerGroupID: group,
+			Repo:          repo,
 		})
 		c.observeGitHub(inst.ID, err)
 		if err != nil {
@@ -871,6 +956,116 @@ func (c *Controller) mintCredentials(ctx context.Context, inst *store.Installati
 		Labels:            pool.Labels,
 		NoDefaultLabels:   pool.NoDefaultLabels,
 	}, 0, nil
+}
+
+// jitLabels is what an ephemeral runner registers with.
+//
+// A JIT configuration carries exactly the labels it is minted with. GitHub
+// adds none of the self-hosted, OS and architecture labels that config.sh
+// gives a runner it registers, so a runner minted with the pool's labels alone
+// is never offered a job whose runs-on lists self-hosted, linux or x64. The
+// scheduler treats those labels as implicit (store.ImplicitLabels) and keeps
+// starting runners for such a job, which then sit idle beside it. Unless the
+// pool opts out with no_default_labels, the runner is minted with the implicit
+// set of the platform it will really be (runnerPlatform).
+//
+// Two things are refused here, before GitHub is asked, each with a message
+// naming the pool: a pool whose platform contradicts what the runner will
+// actually run as on this host (a macos pool whose Docker runtime runs Linux
+// containers would otherwise be offered macOS jobs), and a pool whose labels
+// come to more than GitHub accepts for one runner (github.MaxJITLabels).
+func jitLabels(pool *store.Pool, host *store.Host) ([]string, error) {
+	labels := pool.Labels
+	if !pool.NoDefaultLabels {
+		os, arch, err := runnerPlatform(pool, host)
+		if err != nil {
+			return nil, err
+		}
+		labels = append([]string{"self-hosted"}, pool.Labels...)
+		if k := scheduler.RunnerKernel(os); k != "" {
+			labels = append(labels, k)
+		} else {
+			// A runner with no operating system anyone could name is a
+			// Linux container: the backends that run anything else (a process
+			// runner on Windows or macOS, a Windows container) say so.
+			labels = append(labels, "linux")
+		}
+		if a := naming.ArchLabel(arch); a != "" {
+			labels = append(labels, a)
+		}
+	}
+	labels = store.NormalizeLabels(labels)
+	if len(labels) > github.MaxJITLabels {
+		return nil, fmt.Errorf("%w: pool %s: its runners would register with %d labels, and GitHub accepts at most %d for a just-in-time runner; "+
+			"remove at least %d of the pool's labels", errJITLabelLimit, pool.Name, len(labels), github.MaxJITLabels, len(labels)-github.MaxJITLabels)
+	}
+	return labels, nil
+}
+
+// errJITLabelLimit marks a runner jitLabels refused because its pool has more
+// labels than GitHub accepts for one just-in-time runner.
+var errJITLabelLimit = errors.New("too many labels")
+
+// errJITPlatformMismatch marks a runner jitLabels refused because the pool's
+// platform names an operating system or architecture the runner would not run
+// as on the host it was placed on.
+var errJITPlatformMismatch = errors.New("platform mismatch")
+
+// refusedBeforeGitHub reports whether a mint failed on a check Zoomies made
+// itself, so the runner's failure does not say GitHub refused it.
+func refusedBeforeGitHub(err error) bool {
+	return errors.Is(err, errJITLabelLimit) || errors.Is(err, errJITPlatformMismatch)
+}
+
+// runnerPlatform is the operating system and architecture a pool's runner on
+// host registers as. What the pool states is used, unless the host says the
+// runner will run as something else (scheduler.ExecutionPlatform), which is refused:
+// the labels would promise jobs a platform the runner does not have. What the
+// pool leaves open is filled from the execution platform, and an architecture
+// still unknown (an agent too old to report its container runtime's) from the
+// host's own. With no host, or nothing reported, only the pool speaks, as
+// before the execution platform was known.
+func runnerPlatform(pool *store.Pool, host *store.Host) (os, arch string, err error) {
+	os, arch = pool.Platform.OS, pool.Platform.Arch
+	if host == nil {
+		return os, arch, nil
+	}
+	execOS, execArch := scheduler.ExecutionPlatform(pool, host)
+	declaredKernel, execKernel := scheduler.RunnerKernel(os), scheduler.RunnerKernel(execOS)
+	declaredArch, knownArch := naming.NormalizeArch(arch), naming.NormalizeArch(execArch)
+	if (declaredKernel != "" && execKernel != "" && declaredKernel != execKernel) ||
+		(declaredArch != "" && knownArch != "" && declaredArch != knownArch) {
+		return "", "", fmt.Errorf("%w: pool %s declares %s, but its runner on host %s would run as %s; "+
+			"change the pool's platform, or keep it off hosts that run %s",
+			errJITPlatformMismatch, pool.Name, describePlatform(os, arch), host.Name,
+			describePlatform(execOS, execArch), describePlatform(execOS, execArch))
+	}
+	if declaredKernel == "" {
+		os = execOS
+	}
+	if declaredArch == "" {
+		arch = execArch
+		if knownArch == "" && pool.Backend != store.BackendProcess {
+			arch = host.Arch
+		}
+	}
+	return os, arch, nil
+}
+
+// describePlatform names a platform for a message as os/arch, leaving out a
+// part that is not known.
+func describePlatform(os, arch string) string {
+	var parts []string
+	if o := scheduler.RunnerKernel(os); o != "" {
+		parts = append(parts, o)
+	}
+	if a := naming.NormalizeArch(arch); a != "" {
+		parts = append(parts, a)
+	}
+	if len(parts) == 0 {
+		return "any platform"
+	}
+	return strings.Join(parts, "/")
 }
 
 // RunnerImage returns the image a pool's runners use.
@@ -931,7 +1126,7 @@ func (c *Controller) DrainRunner(ctx context.Context, runnerID, reason string, c
 		return nil, fmt.Errorf("%w: runner %s is already %s", store.ErrInvalidTransition, runnerID, r.State)
 	}
 	if r.State == store.RunnerBusy && !confirmed {
-		return nil, fmt.Errorf("%w: runner %s has five minutes to finish and is then stopped", ErrConfirmationRequired, r.Name)
+		return nil, fmt.Errorf("%w: runner %s has scheduler.drain_grace to finish its job and is then stopped", ErrConfirmationRequired, r.Name)
 	}
 	if reason == "" {
 		reason = "drained by an operator"
@@ -953,7 +1148,7 @@ func (c *Controller) RemoveRunner(ctx context.Context, runnerID, reason string, 
 	}
 	if !force && r.State == store.RunnerBusy {
 		if !confirmed {
-			return nil, fmt.Errorf("%w: runner %s has five minutes to finish and is then stopped", ErrConfirmationRequired, r.Name)
+			return nil, fmt.Errorf("%w: runner %s has scheduler.drain_grace to finish its job and is then stopped", ErrConfirmationRequired, r.Name)
 		}
 		return c.drainRunner(ctx, r, reason+" (draining first so the running job finishes)", nil, false)
 	}
@@ -986,6 +1181,12 @@ func (c *Controller) drainRunner(ctx context.Context, r *store.Runner, reason st
 	if !c.mayAct() {
 		return nil, errors.New("controller authority is paused; retry after recovery or lease renewal")
 	}
+	// Ephemeral runners too: a stop's SIGINT cancels the job, whichever kind holds it.
+	if !unlessBusy && r.State == store.RunnerBusy {
+		if updated, ok := c.drainAfterJob(ctx, r, reason, pool); ok {
+			return updated, nil
+		}
+	}
 	guardIdle := unlessBusy && r.State == store.RunnerIdle
 	if err := c.idleStopUnguarded(ctx, r, unlessBusy); err != nil {
 		return nil, err
@@ -1017,6 +1218,133 @@ func (c *Controller) drainRunner(ctx context.Context, r *store.Runner, reason st
 	})
 	c.log.Info("draining a runner", "runner", r.ID, "name", r.Name, "reason", reason)
 	return updated, nil
+}
+
+// drainAfterJob drains a busy runner without cutting its job.
+//
+// A stop cannot do it: the runner answers SIGINT by cancelling the job it is
+// running, and has no signal for "finish this job, then exit". GitHub will not
+// delete a registration that is running a job either. What it does is assign a
+// job only to a runner whose labels match it, so taking the runner's custom
+// labels off leaves it to finish the job it has and to be given no other. The
+// runner is marked to wait (store.Runner.DrainAfterJob), and
+// finishDrainsAfterJobs withdraws the registration and stops the container
+// once the job has ended, the way a drain of an idle runner does at once, or
+// stops it with its job once scheduler.drain_grace has passed.
+//
+// It reports false, having changed nothing, when the labels cannot be taken
+// off; the caller then drains the way it always has.
+func (c *Controller) drainAfterJob(ctx context.Context, r *store.Runner, reason string, pool *store.Pool) (*store.Runner, bool) {
+	if r.GitHubRunnerID == 0 {
+		return nil, false
+	}
+	if pool == nil {
+		p, err := c.st.GetPool(ctx, r.PoolID)
+		if err != nil {
+			return nil, false
+		}
+		pool = p
+	}
+	if IsDemoID(pool.InstallationID) || c.githubHeld(pool.InstallationID, c.Now()) {
+		return nil, false
+	}
+	inst, err := c.st.GetInstallation(ctx, pool.InstallationID)
+	if err != nil {
+		return nil, false
+	}
+	client, err := c.clients.get(ctx, inst)
+	if err != nil {
+		return nil, false
+	}
+	callCtx, cancel := context.WithTimeout(ctx, withdrawTimeout)
+	err = client.RemoveRunnerLabels(callCtx, r.GitHubRunnerID)
+	cancel()
+	c.observeGitHub(inst.ID, err)
+	if err != nil {
+		c.log.Warn("could not take a busy runner off GitHub's assignment; draining it the usual way",
+			"runner", r.ID, "name", r.Name, "error", err)
+		return nil, false
+	}
+	updated, err := c.st.TransitionRunner(ctx, r.ID, store.RunnerDraining, reason+"; it takes no new job, and stops when this one ends or the drain grace runs out")
+	if err != nil {
+		c.log.Warn("could not mark a runner draining after taking it off GitHub's assignment",
+			"runner", r.ID, "error", err)
+		return nil, false
+	}
+	if err := c.st.SetRunnerDrainAfterJob(ctx, r.ID, true); err != nil {
+		c.log.Warn("could not record that a draining runner waits for its job; draining it the usual way",
+			"runner", r.ID, "error", err)
+		c.enqueueLifecycle(ctx, r.HostID, agent.Task{
+			Kind: agent.TaskStopRunner, RunnerID: r.ID,
+			Backend: c.backendKind(ctx, r, pool), StopTimeout: agent.DefaultStopTimeout,
+		})
+		return updated, true
+	}
+	updated.DrainAfterJob = true
+	c.publishRunner(ctx, events.KindRunnerUpdated, updated)
+	c.log.Info("draining a runner once its job ends", "runner", r.ID, "name", r.Name, "reason", reason)
+	return updated, true
+}
+
+// finishDrainsAfterJobs stops the runners drainAfterJob left to finish their
+// job, once it has ended. Each has its registration withdrawn first, which
+// GitHub refuses while the runner is running a job; a refusal leaves it for the
+// next sweep. A job still running when the drain is as old as
+// scheduler.drain_grace is stopped with its runner, as every drain's job was
+// after five minutes: the bound is what lets a drained host empty rather than
+// wait on the longest job somebody started, and what changes is that the job
+// has that time to itself. A grace of zero waits for the job.
+func (c *Controller) finishDrainsAfterJobs(ctx context.Context) {
+	runners, err := c.st.RunnersDrainingAfterJob(ctx)
+	if err != nil {
+		c.log.Warn("could not list the runners draining after their job", "error", err)
+		return
+	}
+	for _, r := range runners {
+		if ctx.Err() != nil {
+			return
+		}
+		if r.CurrentJobID != "" {
+			grace := c.cfg().Scheduler.DrainGrace
+			if grace <= 0 || r.DrainingSince == nil {
+				continue
+			}
+			// GitHub can still hand the runner a job asking only for the default
+			// labels before its registration is withdrawn; that job gets a grace
+			// of its own rather than the old one's remainder.
+			since := *r.DrainingSince
+			if j, err := c.st.GetJob(ctx, r.CurrentJobID); err == nil && j.StartedAt != nil && j.StartedAt.After(since) {
+				since = *j.StartedAt
+			}
+			if c.Now().Sub(since) < grace {
+				continue
+			}
+			if err := c.st.SetRunnerDrainAfterJob(ctx, r.ID, false); err != nil {
+				c.log.Warn("could not record that a drained runner's wait is over", "runner", r.ID, "error", err)
+				continue
+			}
+			c.enqueueLifecycle(ctx, r.HostID, agent.Task{
+				Kind: agent.TaskStopRunner, RunnerID: r.ID,
+				Backend: c.backendKind(ctx, r, nil), StopTimeout: agent.DefaultStopTimeout,
+			})
+			c.log.Info("stopping a drained runner whose job outlasted the drain grace", "runner", r.ID, "name", r.Name, "grace", grace)
+			continue
+		}
+		if err := c.withdrawRegistration(ctx, r, nil); err != nil {
+			c.log.Debug("a drained runner's registration is not withdrawn yet; trying again on the next sweep",
+				"runner", r.ID, "error", err)
+			continue
+		}
+		if err := c.st.SetRunnerDrainAfterJob(ctx, r.ID, false); err != nil {
+			c.log.Warn("could not record that a drained runner's job has ended", "runner", r.ID, "error", err)
+			continue
+		}
+		c.enqueueLifecycle(ctx, r.HostID, agent.Task{
+			Kind: agent.TaskStopRunner, RunnerID: r.ID,
+			Backend: c.backendKind(ctx, r, nil), StopTimeout: agent.DefaultStopTimeout,
+		})
+		c.log.Info("stopping a drained runner whose job has ended", "runner", r.ID, "name", r.Name)
+	}
 }
 
 // idleStopUnguarded refuses a scheduler idle stop for a runner whose host's

@@ -27,11 +27,12 @@ Two things are deliberately **not** here, and both were close calls, see
 | `golang.org/x/oauth2` | OIDC's authorisation-code flow. |
 | `github.com/coreos/go-oidc/v3` | OIDC discovery and ID-token verification, including JWKS rotation: single sign-on, and the GitHub Actions tokens Zoomies-only AI Context uploads carry. Optional features, well-maintained library. |
 | `github.com/prometheus/client_golang` | The metrics endpoint. The exposition format has enough edge cases that hand-writing it is a false economy. |
-| `github.com/prometheus/client_model` | The metric type a test reads a value back out of (`dto.Metric`), so a timing can be asserted on without parsing the text format. Only a test imports it, and `client_golang` already requires it, so it adds nothing to the build. |
+| `github.com/prometheus/client_model` | The metric type a value is read back out of (`dto.Metric`), so a timing can be asserted on, and the controller's load view can report its own timings, without parsing the text format. `client_golang` already requires it and links it, so it adds nothing to the build. |
 | `gopkg.in/yaml.v3` | `zoomies.yaml`. Strict decoding turns a misspelled key into an error naming the line. |
-| `github.com/charmbracelet/huh` | The installer's prompts, select, input, confirm, with validation. It is what makes `zoomies init` feel like a product rather than a script. It brings Bubble Tea v1 with it as its runtime, which is why that module still appears in `go.mod`. |
-| `charm.land/bubbletea/v2` | The dashboard's runtime: the model/update/view loop behind `zoomies tui`, which repaints from the controller's event stream without a browser. It is the maintained v2 module path, so it coexists with the v1 that `huh` still carries until `huh` moves. |
-| `github.com/charmbracelet/lipgloss` | Styling for the installer and the CLI's table output. |
+| `charm.land/huh/v2` | The installer's prompts, select, input, confirm, with validation. It is what makes `zoomies init` feel like a product rather than a script. It runs on the same Bubble Tea v2 the CLI's home uses, so the binary carries one runtime; it styles itself with Lip Gloss v2, which is why that module sits in `go.mod` beside the v1 our own output still uses. |
+| `charm.land/bubbletea/v2` | The CLI's interactive home and task progress use its model/update/view loop, keeping input, work and rendering separate. It is the maintained v2 module path, and the runtime `huh` runs on too. |
+| `github.com/charmbracelet/x/ansi` | Clip and measure terminal text by display cells, preserving colour escapes and wide characters when a window is resized. Already required by Bubble Tea; using it directly adds no module to the dependency graph. |
+| `github.com/charmbracelet/lipgloss` | Styling and responsive card layouts for the CLI home, plus the installer and table output. |
 | `golang.org/x/term` | Terminal detection, so the CLI and installer degrade to plain output when piped. |
 | `golang.org/x/sys` | The Windows half of the agent: the service control dispatcher a process started by the service manager must answer, the job object that lets killing a runner kill what it started, and the process and disk queries POSIX answers with a signal and a `statfs`. It was already in the tree as a transitive dependency; making it direct added no module. |
 
@@ -87,7 +88,9 @@ build [zoomies.sh](https://zoomies.sh) and nothing else.
 | `mkdocs` | Turns `docs/` into the site, so the website is the repository's own documentation rather than a second copy of it. Pinned below 2.0 deliberately; the reason is in `docs/requirements.txt`. |
 | `mkdocs-material` | The theme. It carries the search, the light/dark palettes, the tabbed blocks the quick start uses, and the Mermaid integration below. |
 | `pymdown-extensions` | The fenced-block, tabbed and admonition syntax the pages are written in, including the custom `mermaid` fence. |
-| Mermaid | Diagrams. Material fetches it from a CDN in the reader's browser, only on a page that has one, and colours it from the palette above, so a diagram lives in the Markdown beside what it explains, renders on GitHub as well, and there is no exported image to go stale. |
+| Mermaid | Renders the diagrams written in the Markdown, themed by Material. The pinned browser bundle in `docs/vendor/mermaid/` loads only on a page with a diagram; a slow or blocked third-party CDN cannot leave the reader with source code in its place. |
+| Fraunces, IBM Plex Sans and IBM Plex Mono | Self-hosted display, body and code fonts for the showcase and documentation. The Latin subsets and their SIL Open Font Licence live in `docs/stylesheets/fonts/showcase/`. |
+| Playwright | Browser checks for the generated docs reuse the version already locked in `web/package-lock.json`; search, themes and mobile navigation need to work in a returning reader’s browser. |
 | `pillow` | Encodes the screenshots in `docs/screenshots/` as lossless WebP, at under half the size of the PNGs Playwright takes. Only `make screenshots` needs it, so it is not in `docs/requirements.txt` and the site builds without it; the browser can write lossless WebP itself but compresses it six times worse. |
 
 ## Coverage reporting

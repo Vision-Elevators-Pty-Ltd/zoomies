@@ -60,6 +60,7 @@
     hostStatus({ healthy: true, cordoned: false }),
     hostStatus({ healthy: false, cordoned: false }),
     hostStatus({ healthy: true, cordoned: true }),
+    hostStatus({ healthy: true, cordoned: false }, true),
     machineStatus('creating'),
     machineStatus('ready'),
     machineStatus('ready', true),
@@ -283,9 +284,7 @@
   h3 {
     margin: 0;
     font-size: var(--z-text-xs);
-    font-weight: var(--z-weight-semibold);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-weight: var(--z-weight-medium);
     color: var(--z-text-muted);
   }
   .card {

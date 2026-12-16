@@ -19,15 +19,35 @@ import (
 	"github.com/eyupio/zoomies/internal/store"
 )
 
+// repairPolicy finds one repository's policy without letting a differently
+// cased row decide for another. An exact name wins, including when it is the
+// disabled row: otherwise an enabled "ACME/REPO" would keep repairing after
+// somebody paused "acme/repo". A case-insensitive fallback is only safe when it
+// names exactly one policy, and an ambiguous list is refused rather than guessed.
 func (c *Controller) repairPolicy(ctx context.Context, repo, installation string) (*store.EliRepairPolicy, error) {
 	policies, err := c.st.EliRepairPolicies(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range policies {
-		if p.Repo == repo && p.InstallationID == installation && p.Enabled {
-			return &p, nil
+	var folded *store.EliRepairPolicy
+	foldedCount := 0
+	for i := range policies {
+		p := &policies[i]
+		if p.InstallationID != installation {
+			continue
 		}
+		if p.Repo == repo {
+			if p.Enabled {
+				return p, nil
+			}
+			return nil, store.ErrNotFound
+		}
+		if strings.EqualFold(p.Repo, repo) {
+			folded, foldedCount = p, foldedCount+1
+		}
+	}
+	if foldedCount == 1 && folded.Enabled {
+		return folded, nil
 	}
 	return nil, store.ErrNotFound
 }
@@ -243,14 +263,7 @@ func (c *Controller) enqueueRepairWebhook(ctx context.Context, inst *store.Insta
 	default:
 		return nil
 	}
-	added, err := c.st.EnqueueEliRepair(ctx, r, policy.DailyLimit)
-	if errors.Is(err, store.ErrConflict) {
-		c.log.Info("Eli repair budget reached", "repo", r.Repo, "trigger", r.Trigger)
-		if refuse != nil {
-			refuse(repairBudgetReason(err, policy.DailyLimit))
-		}
-		return nil
-	}
+	added, err := c.st.EnqueueEliRepair(ctx, r)
 	if err == nil && added && acknowledge != nil {
 		// The worker can be busy with another repair for several minutes. Say
 		// the request arrived before waiting for it to reach the front of the queue.
@@ -280,30 +293,19 @@ func (c *Controller) refuseRepairCommand(ctx context.Context, client github.Repa
 
 // The reasons below are written for the person who typed the command, and each
 // names what they or an administrator can do, because "no" with nothing to try
-// is the silence this replaces. Where the setup lives is the Eli AI Assistant
+// is the silence this replaces. Where the setup lives is the Eli assistant
 // page, under Eli repairs.
 
 func repairNotLinkedReason(login string) string {
-	return fmt.Sprintf("Your GitHub account `@%s` is not linked to a Zoomies user, so Eli cannot tell whose provider and limits this request would use. Ask a Zoomies administrator to link it on the Eli AI Assistant page, under Eli repairs; you then allow the link there yourself, and can ask again.", login)
+	return fmt.Sprintf("Your GitHub account `@%s` is not linked to a Zoomies user, so Eli cannot tell whose provider and limits this request would use. Ask a Zoomies administrator to link it on the Eli assistant page, under Eli repairs; you then allow the link there yourself, and can ask again.", login)
 }
 
 func repairNotAllowedReason(login string) string {
-	return fmt.Sprintf("Your GitHub account `@%s` is linked to a Zoomies user, but they have not allowed it to request repairs. They can turn on **Allow this GitHub account to request repairs using my provider** on the Eli AI Assistant page, under Eli repairs. An administrator cannot do that for them.", login)
+	return fmt.Sprintf("Your GitHub account `@%s` is linked to a Zoomies user, but they have not allowed it to request repairs. They can turn on **Allow this GitHub account to request repairs using my provider** on the Eli assistant page, under Eli repairs. An administrator cannot do that for them.", login)
 }
 
 func repairDisabledReason(login string) string {
 	return fmt.Sprintf("The Zoomies account linked to `@%s` is disabled or no longer exists, so Eli cannot act for it. Ask a Zoomies administrator to enable it or to link your GitHub account to another.", login)
-}
-
-// repairBudgetReason says which of the two limits refused the request. The
-// repository's is shared with automatic repairs, which on a repository whose CI
-// fails often can use it up before anyone asks, so it says so, and says who can
-// raise it.
-func repairBudgetReason(err error, repoLimit int) string {
-	if errors.Is(err, store.ErrEliPersonBudget) {
-		return fmt.Sprintf("You have already asked for %s in the last 24 hours, which is the limit for each person. Ask again when your oldest request is more than 24 hours old.", plural(store.EliPersonDailyLimit, "repair"))
-	}
-	return fmt.Sprintf("This repository has used its %s for the last 24 hours. Explicit requests and automatic repairs share that limit, and an attempt frees its place when it is more than 24 hours old. An administrator can raise the limit, up to 50, under Repository repair policies on the Eli AI Assistant page.", plural(repoLimit, "repair attempt"))
 }
 
 // repairOutputTokens is the room a repair asks a model for when its provider
@@ -613,6 +615,38 @@ func repairToolNames(calls []assistant.ToolCall) string {
 	return strings.Join(names, ", ")
 }
 
+func (c *Controller) startRepairLoops(ctx context.Context) {
+	// A watch is a person's durable decision, so a restart must not lose it or
+	// leave it leased to a process that no longer exists. Observation is
+	// read-only, so replaying an interrupted observation is safe; an uncertain
+	// publication is recovered separately by InterruptEliRepairs.
+	if err := c.st.RecoverEliRepairWatches(ctx, c.Now()); err != nil {
+		c.log.Error("could not recover Eli repair watches", "error", err)
+	}
+	c.spawn("eli-repairs", ctx, c.repairLoop)
+	c.spawn("eli-repair-checks", ctx, c.repairCheckLoop)
+	c.spawn("eli-repair-watches", ctx, c.repairWatchLoop)
+	c.spawn("eli-repair-watch-discovery", ctx, c.repairWatchDiscoveryLoop)
+}
+
+// A slow model must not hold up verification of commits already published.
+// Each loop is guarded, restarted and joined by the controller independently.
+func (c *Controller) repairCheckLoop(ctx context.Context) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		c.checkEliRepairs(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func (c *Controller) repairLoop(ctx context.Context) {
 	if err := c.st.InterruptEliRepairs(ctx); err != nil {
 		c.log.Error("could not recover Eli repairs", "error", err)
@@ -629,7 +663,6 @@ func (c *Controller) repairLoop(ctx context.Context) {
 			if row, err := c.st.NextEliRepair(ctx); err == nil {
 				c.runEliRepair(ctx, row)
 			}
-			c.checkEliRepairs(ctx)
 			if time.Now().After(nextOffers) {
 				c.reconcileEliOpportunities(ctx)
 				nextOffers = time.Now().Add(5 * time.Minute)
@@ -684,6 +717,13 @@ func (c *Controller) repairNotice(ctx context.Context, client github.RepairClien
 	if r.PullNumber <= 0 {
 		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	current, err := c.st.GetEliRepair(ctx, r.ID, "", false)
+	if err != nil || current.State != r.State {
+		return
+	}
+	r.CommentID = current.CommentID
 	text = repairHeading(r.State) + "\n\n" + text + "\n\n<sub>Repair `" + r.ID + "`. 🐾 Zoomies. Eli fetches fixes but never merges: that part stays with you. Ask again with `/eli fix`.</sub>\n<!-- zoomies-eli-repair:" + r.ID + " -->"
 	id, err := client.RepairComment(ctx, r.Repo, r.PullNumber, r.CommentID, text)
 	if err != nil {
@@ -691,7 +731,9 @@ func (c *Controller) repairNotice(ctx context.Context, client github.RepairClien
 		return
 	}
 	r.CommentID = id
-	_ = c.st.SaveEliRepair(ctx, r)
+	if err := c.st.SetEliRepairComment(ctx, r.ID, id); err != nil {
+		c.log.Warn("could not record Eli's PR comment", "repair", r.ID)
+	}
 }
 
 // Model deadlines stop work, but must not prevent recording its terminal outcome.
@@ -704,6 +746,10 @@ func (c *Controller) persistEliRepair(ctx context.Context, r *store.EliRepair) e
 func (c *Controller) runEliRepair(parent context.Context, r *store.EliRepair) {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
 	defer cancel()
+	// The stage says where the repair is, and so where it stopped when it does
+	// not get further. A repair blocked before it reads anything is still at
+	// the queue, not at a stage it never reached.
+	r.Details.Stage = "queued"
 	policy, err := c.repairPolicy(ctx, r.Repo, r.InstallationID)
 	if err != nil || r.Trigger == "automatic" && !policy.Automatic {
 		r.State = "blocked"
@@ -712,6 +758,12 @@ func (c *Controller) runEliRepair(parent context.Context, r *store.EliRepair) {
 			// Ask me first leaves repairs on, so "disabled" would contradict the page.
 			r.Message = "Automatic repairs were stopped for this repository before this one ran."
 		}
+		_ = c.persistEliRepair(ctx, r)
+		return
+	}
+	if !c.repairWatchEnabled(ctx, r) {
+		r.State = "blocked"
+		r.Message = "Watching was paused or stopped for this pull request before the repair ran."
 		_ = c.persistEliRepair(ctx, r)
 		return
 	}
@@ -731,6 +783,7 @@ func (c *Controller) runEliRepair(parent context.Context, r *store.EliRepair) {
 		return
 	}
 	r.State = "working"
+	r.Details.Stage = "evidence"
 	r.Message = "Reading the PR and failed-job evidence."
 	if err := c.persistEliRepair(ctx, r); err != nil {
 		return
@@ -758,7 +811,7 @@ func (c *Controller) runEliRepair(parent context.Context, r *store.EliRepair) {
 		c.repairNotice(ctx, client, r, r.Message)
 	}
 	var pull github.RepairPull
-	if r.Trigger == "automatic" {
+	if r.Trigger == "automatic" && r.RunID > 0 {
 		pull, err = client.RepairPullForRun(ctx, r.Repo, r.RunID)
 	} else {
 		pull, err = client.RepairPull(ctx, r.Repo, r.PullNumber)
@@ -837,13 +890,16 @@ func (c *Controller) runEliRepair(parent context.Context, r *store.EliRepair) {
 			return
 		}
 	}
+	if refusal := repairKindRefusal(provider.Kind); refusal != "" {
+		fail(refusal)
+		return
+	}
 	if (strings.HasPrefix(r.DedupKey, "ui:") || strings.HasPrefix(r.DedupKey, "offer:")) && assistant.Subscription(assistant.Kind(provider.Kind)) && !r.RequesterAdmin {
 		fail("The requesting credential needs administrator permission to run subscription tools.")
 		return
 	}
 	r.ProviderID = provider.ID
 	r.Details.Model = provider.Model
-	r.Details.Stage = "evidence"
 	_ = c.persistEliRepair(ctx, r)
 	// An eyes reaction is the quickest thing to show on the comment that asked,
 	// and it is best effort: a repair never fails because GitHub refused one.
@@ -912,6 +968,10 @@ func (c *Controller) runEliRepair(parent context.Context, r *store.EliRepair) {
 		fail("Automatic repair was disabled or its provider changed.")
 		return
 	}
+	if !c.repairWatchEnabled(ctx, r) {
+		fail("Watching was paused or stopped before Eli published. No branch was changed.")
+		return
+	}
 	if r.Trigger == "mention" {
 		actor, e := client.RepairActor(ctx, r.Repo, r.GitHubLogin)
 		user, u := c.st.GetUser(ctx, r.UserID)
@@ -942,6 +1002,11 @@ func (c *Controller) runEliRepair(parent context.Context, r *store.EliRepair) {
 		return
 	}
 	r.CommitSHA = sha
+	r.Details.Summary, _ = redact.Text(plan.Summary)
+	r.Details.ChangedFiles = make([]string, 0, len(plan.Files))
+	for _, file := range plan.Files {
+		r.Details.ChangedFiles = append(r.Details.ChangedFiles, file.Path)
+	}
 	published := c.Now()
 	r.PublishedAt = &published
 	r.State = "checking"
@@ -952,6 +1017,28 @@ func (c *Controller) runEliRepair(parent context.Context, r *store.EliRepair) {
 		return
 	}
 	c.repairNotice(ctx, client, r, "Pushed commit `"+sha+"`. "+plan.Summary+"\n\nWaiting for checks on this commit. No local tests were run by Eli.")
+}
+
+// repairKindRefusal says why a provider of this kind may not answer a repair, or
+// nothing when it may. A repair's question holds what the pull request's author
+// wrote (its text, its diff, its failing log) and its answer is committed, and
+// Codex and Copilot keep tools that can read the controller's files, so a line
+// in a log could carry one of those files out through the pull request.
+func repairKindRefusal(kind string) string {
+	switch assistant.Kind(kind) {
+	case assistant.KindCodex, assistant.KindCopilot:
+		return "Eli repairs cannot use Codex or GitHub Copilot: a repair sends the pull request's own text to the model, and those tools can read files on the controller's machine. Make an API provider (Anthropic, OpenAI or OpenAI-compatible) or Claude Code your default provider in Zoomies, Settings, Assistant, then ask again."
+	}
+	return ""
+}
+
+// repairKindRefused is that refusal as a request's error. It matches the
+// subscription refusal because that is the one the API answers in its own words.
+type repairKindRefused struct{ message string }
+
+func (e *repairKindRefused) Error() string { return e.message }
+func (e *repairKindRefused) Is(target error) bool {
+	return target == ErrAssistantSubscriptionRestricted
 }
 
 // readRepairFailures reads the failed job's evidence. A job that never started,
@@ -978,6 +1065,9 @@ func (c *Controller) checkEliRepairs(ctx context.Context) {
 		return
 	}
 	for _, r := range rows {
+		if ctx.Err() != nil || !c.mayAct() || c.transferDraining.Load() {
+			return
+		}
 		if r.State != "checking" {
 			continue
 		}
@@ -990,8 +1080,13 @@ func (c *Controller) checkEliRepairs(ctx context.Context) {
 		if c.Now().Sub(r.UpdatedAt) < 30*time.Second {
 			continue
 		}
-		raw, e := c.ClientFor(ctx, r.InstallationID)
+		checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		raw, e := c.ClientFor(checkCtx, r.InstallationID)
 		if e != nil {
+			cancel()
+			if ctx.Err() != nil || !c.mayAct() || c.transferDraining.Load() {
+				return
+			}
 			if c.Now().Sub(checkStarted) >= time.Hour {
 				r.State = "unverified"
 				r.Message = "The GitHub installation is unavailable. Check the PR's CI results before accepting the repair."
@@ -1001,21 +1096,31 @@ func (c *Controller) checkEliRepairs(ctx context.Context) {
 		}
 		client, ok := raw.(github.RepairClient)
 		if !ok {
+			cancel()
 			continue
 		}
-		checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		p, e := client.RepairPull(checkCtx, r.Repo, r.PullNumber)
 		state := "waiting"
-		if e == nil && p.HeadSHA != r.CommitSHA {
+		var changed *github.RepairTargetChanged
+		if errors.As(e, &changed) && changed.Code == "closed" {
+			state, e = "closed", nil
+		} else if e == nil && p.HeadSHA != r.CommitSHA {
 			state = "superseded"
 		} else if e == nil {
 			state, e = client.RepairChecks(checkCtx, r.Repo, r.CommitSHA)
 		}
 		cancel()
+		if ctx.Err() != nil || !c.mayAct() || c.transferDraining.Load() {
+			return
+		}
 		if e != nil && c.Now().Sub(checkStarted) < time.Hour {
 			continue
 		}
 		switch state {
+		case "closed":
+			r.State = "superseded"
+			r.Details.FailureCode = "closed"
+			r.Message = "The pull request was closed or merged. Eli stopped watching its checks. The repair commit remains on record."
 		case "passed":
 			r.State = "succeeded"
 			r.Message = "The reported checks on Eli's commit passed. Normal PR review still applies."
@@ -1059,8 +1164,7 @@ func (c *Controller) requestPinnedEliRepair(ctx context.Context, userID, repo st
 	if err != nil {
 		return nil, err
 	}
-	policy, err := c.repairPolicy(ctx, repo, inst.ID)
-	if err != nil {
+	if _, err := c.repairPolicy(ctx, repo, inst.ID); err != nil {
 		return nil, err
 	}
 	identities, err := c.st.EliIdentities(ctx)
@@ -1114,6 +1218,9 @@ func (c *Controller) requestPinnedEliRepair(ctx context.Context, userID, repo st
 	if err != nil {
 		return nil, err
 	}
+	if refusal := repairKindRefusal(provider.Kind); refusal != "" {
+		return nil, &repairKindRefused{refusal}
+	}
 	if assistant.Subscription(assistant.Kind(provider.Kind)) && !requesterAdmin {
 		return nil, ErrAssistantSubscriptionRestricted
 	}
@@ -1125,7 +1232,7 @@ func (c *Controller) requestPinnedEliRepair(ctx context.Context, userID, repo st
 	if dedup != "" {
 		row.DedupKey = dedup
 	}
-	_, err = c.st.EnqueueEliRepair(ctx, row, policy.DailyLimit)
+	_, err = c.st.EnqueueEliRepair(ctx, row)
 	return row, err
 }
 

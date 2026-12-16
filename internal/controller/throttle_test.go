@@ -65,15 +65,14 @@ func (f *throttleFixture) audits(t *testing.T, action string) int {
 	return len(rows)
 }
 
-// A host whose load average has run past twice its cores, with its CPU busy,
-// is a host being pushed harder than it can go (with its CPU idle the load is
-// tasks waiting on disk, which fewer slots would not help; see
-// scheduler.LoadPerCPUOverwhelmed), and the pressure holds alone would only
-// bounce it in and out of admission. The ladder takes a quarter of its slots
-// and tells its agent to run the jobs at three quarters of their quota, and
-// every surface an operator reads -- the row, the view, the problems drawer,
-// the audit trail, the metrics -- says the same thing about it.
-func TestASustainedLoadAverageThrottlesAHost(t *testing.T) {
+// A host whose load average has run past twice its cores while its CPU is
+// busy is a host being pushed harder than it can go, and the pressure holds
+// alone would only bounce it in and out of admission. The ladder takes a
+// quarter of its slots and tells its agent to run the jobs at three quarters
+// of their quota, and every surface an operator reads -- the row, the view,
+// the problems drawer, the audit trail, the metrics -- says the same thing
+// about it.
+func TestALoadAverageWithTheCPUBusyThrottlesAHost(t *testing.T) {
 	f := newThrottleFixture(t)
 	h := f.h
 	f.cpu, f.load = 90, 20
@@ -269,7 +268,7 @@ func TestThrottlingOffDecidesNothingAndLiftsWhatStands(t *testing.T) {
 	f := newThrottleFixture(t)
 	h := f.h
 	h.c.UpdateConfig(func(cfg *config.Config) { cfg.Scheduler.HostThrottling = false })
-	f.cpu, f.load = 90, 20
+	f.load = 20
 	resp, host := f.beat(t)
 	if host.Throttle.Active() || resp.Throttle == nil || resp.Throttle.Level != 0 || resp.Throttle.CPUFactor != 1 {
 		t.Fatalf("with throttling off: row %+v, answer %+v; want no rung and the agent still told so", host.Throttle, resp.Throttle)

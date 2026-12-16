@@ -185,6 +185,12 @@
     await load();
   }
 
+  export function reviewNeedsAction(): void {
+    showFilterFields = true;
+    refilter({ group: 'needs_action', repo: '', trigger: 'any' });
+    repoText = '';
+  }
+
   /** Any change to what is listed starts again from the first page. */
   function refilter(change: Partial<RepairFilters>): void {
     clearTimeout(pause);
@@ -406,6 +412,7 @@
             options={[
               { value: 'all', label: 'All repairs' },
               { value: 'attention', label: 'Needs attention' },
+              { value: 'needs_action', label: 'Latest repair needs review' },
               { value: 'active', label: 'In progress' },
               { value: 'passed', label: 'Checks passed' },
             ]}
@@ -645,9 +652,7 @@
     background: var(--z-surface-sunken);
     color: var(--z-text-muted);
     font-size: var(--z-text-xs);
-    font-weight: var(--z-weight-semibold);
-    letter-spacing: var(--z-tracking-wider);
-    text-transform: uppercase;
+    font-weight: var(--z-weight-medium);
   }
   .head.selecting {
     grid-template-columns:

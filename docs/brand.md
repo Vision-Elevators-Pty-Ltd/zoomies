@@ -47,8 +47,9 @@ They are available in `brand/brand-tokens.json` and as CSS custom properties
 **Runner Blue is darkened for interactive use.** `#2F80ED` is 3.87:1 on white.
 That is fine for a large shape but fails WCAG AA for 13px text, and it fails for
 white text on a button. So `--z-accent` is a darkened Runner Blue (`#1A63D8`,
-5.5:1) and the pure brand blue is kept for illustrative fills where 3:1 is the
-bar. The dark theme lifts it the other way, to `#78B4FF` at 9.2:1.
+5.5:1) for links and text, and the pure brand blue is kept for illustrative
+fills where 3:1 is the bar and for the filled button, which carries Zoomies
+Black on it (7.3:1) rather than white. The dark theme lifts it the other way, to `#78B4FF` at 9.2:1.
 
 **Fast Cyan is spent on one thing.** The brand guide says to use the accent
 sparingly. In an operations dashboard the single most valuable "look here"
@@ -272,6 +273,12 @@ are self-hosted as woff2 so an air-gapped install makes no third-party font
 request. The wordmark in the artwork is custom-rendered and is not Inter, do
 not try to set it in type.
 
+The documentation site uses **Fraunces** for its editorial headings, **IBM
+Plex Sans** for body text and **IBM Plex Mono** for commands and small labels.
+These self-hosted faces give the showcase and field guide their own reading
+rhythm. The product interface keeps Inter and JetBrains Mono, and the drawn
+Zoomies wordmark stays the original artwork in both places.
+
 ## Naming
 
 | | |
@@ -281,7 +288,7 @@ not try to set it in type.
 | CLI | `zoomies` |
 | Service | `zoomies` (controller), `zoomies-agent` (agent) |
 | Config directory | `/etc/zoomies` as root, `~/.config/zoomies` otherwise; see [Where things live](configuration.md#where-things-live) |
-| Container images | `ghcr.io/eyupio/zoomies`, `ghcr.io/eyupio/zoomies-agent`, `ghcr.io/eyupio/zoomies-runner`, `ghcr.io/eyupio/zoomies-runner-docker` |
+| Container images | `ghcr.io/eyupio/zoomies`, `ghcr.io/eyupio/zoomies-agent`, `ghcr.io/eyupio/zoomies-git`, `ghcr.io/eyupio/zoomies-runner`, `ghcr.io/eyupio/zoomies-runner-docker` |
 | Runner names | `zoomies-4vcpu-ubuntu-2404-fido-a3f9qz2m`; the brand, the pool's shape, the host and a token |
 | Pool names | `zoomies-truffle-docker-linux`; a name given without the prefix gains one |
 | Pool labels | `zoomies-linux-x64`, `zoomies-gpu`; every pool also answers to `zoomies` |

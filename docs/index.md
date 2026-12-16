@@ -1,4 +1,5 @@
 ---
+layout: home
 icon: material/home
 title: Zoomies
 social_title: "Zoomies: open-source self-hosted GitHub Actions runners"
@@ -42,6 +43,11 @@ curl -fsSL https://zoomies.sh/install.sh | sh
 <p class="popular" markdown="span">[Meet Eli and MCP](#ask-your-fleet-understand-your-builds) [Documentation](start-here.md) [What it costs](costs.md)</p>
 
 </div>
+
+Prefer a hosted controller? [Zoomies Cloud](cloud.md) keeps the controller
+upgraded and backed up for you. It is an optional paid service; your jobs still
+run on machines you supply. The open-source controller remains free to
+self-host.
 
 ## Choose your next step
 
@@ -141,7 +147,7 @@ fleet or repository.
 <span id="a-live-web-ui"></span>
 <span id="actually-observable"></span>
 
-Fourteen pages, one job each: live jobs, runner logs, host health, queue waits
+Fifteen pages, one job each: live jobs, runner logs, host health, queue waits
 and scheduler reasons. [Tour the UI](ui.md) or [diagnose a queued job](queued-job.md).
 </div>
 
@@ -235,6 +241,17 @@ forwarding, Tailscale account or separate tunnel installation. Choose
 **Private connection · Tailcat** in **Hosts → Add a host**, then run the
 command on that machine.
 
+<div class="pack-map-mermaid" markdown>
+
+```mermaid
+flowchart BT
+    cloud["Cloud host"] --> controller["Zoomies controller"]
+    office["Office host"] --> controller
+    home["Home-lab host · Tailcat"] --> controller
+```
+
+</div>
+
 [Connect a private host :material-arrow-right:](private-hosts.md){ .md-button }
 [Plan a home-lab fleet](home-lab.md){ .md-button }
 
@@ -314,11 +331,14 @@ capacity, patching, network access and recovery.
 | You already operate Kubernetes and want runners in that cluster | [Compared with ARC](actions-runner-controller.md) |
 | You want CI capacity without maintaining machines | [Compared with runner services](hosted-runner-services.md) |
 | You are choosing among VM-based controllers | [Alternatives](alternatives/index.md) |
+| You are weighing a move away from GitHub Actions itself | [GitHub Actions alternatives: change the runner](github-actions-alternatives.md) |
 | You are unsure the savings justify the work | [Should you self-host?](should-i-self-host.md) and [costs](costs.md) |
 
-Zoomies charges no platform fee. Machines, storage, electricity and operator
-time still count; [costs](costs.md) records the pricing assumptions and links
-to GitHub's current billing guidance.
+The software is free, and Zoomies charges no per-runner, per-minute or per-job
+fee. The optional [Zoomies Cloud](cloud.md) subscription, which hosts the
+controller for you, is per controller. Machines, storage, electricity and
+operator time still count; [costs](costs.md) records the pricing assumptions
+and links to GitHub's current billing guidance.
 
 ## A word about self-hosted runners
 

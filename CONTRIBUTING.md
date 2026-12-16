@@ -14,6 +14,11 @@ By participating, you agree to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 - For a substantial feature, architectural change, new dependency, or breaking
   configuration change, open an issue first so the approach can be agreed
   before a lot of work is done.
+- To list a hosting provider, a platform or service that deploys a controller or
+  hosts runners, open a [provider proposal](https://github.com/eyupio/zoomies/issues/new?template=provider.yml)
+  first. Once the approach is agreed, open the pull request with the provider
+  template by adding `template=provider.md` to the compare URL; the form says
+  how. A provider is a third party, so a guide page is not an endorsement.
 - Report vulnerabilities privately as described in
   [SECURITY.md](SECURITY.md). Do not open a public issue for a security problem.
 
@@ -27,7 +32,7 @@ and failure-mode review.
 The core binary is written in Go. The web UI is built with Svelte and embedded
 in that binary.
 
-- Go 1.27.1 or later (the floor in `go.mod`; CI builds and releases with 1.27.2)
+- Go 1.27.4 or later (the floor in `go.mod`; CI builds and releases with 1.27.4)
 - A C compiler (`gcc` or `clang`), because `make test` runs under the race
   detector and Go refuses `-race` without cgo
 - Node.js 22 or later and npm, when changing or rebuilding the UI. `make lint`
@@ -165,6 +170,38 @@ and the header must name the latest release, `hooks/source.py` asks the GitHub
 API for it at build time, so set `GITHUB_TOKEN` if the anonymous rate limit is
 in the way. These checks catch broken links and missing published assets before
 a PR is merged.
+
+The showcase and article layouts live in `overrides/partials/`. The existing
+Markdown files keep their URLs, metadata and machine-readable copies;
+`hooks/showcase.py` adds reading times and the field-guide cards. Add an
+existing page to `extra.field_guides` in `mkdocs.yml` to include it in the guide
+library. Its title and description remain the page's search metadata.
+
+The public site serves Fraunces and IBM Plex locally. The original Zoomies
+artwork stays monochrome; the display type and blue accents belong to the
+surrounding layout. Update `showcase.css` for that visual system and
+`showcase-material.css` for its integration with Material. The build gives
+stylesheets and scripts content-versioned filenames so returning browsers
+cannot combine new markup with stale styles.
+
+After the strict build, check the rendered site and its browser behaviour:
+
+```sh
+cp install.sh install.ps1 connect-proxmox.sh site/
+python3 hooks/tests/check_site.py
+npm ci --prefix web --ignore-scripts --no-audit --no-fund
+cd web
+npx --no-install playwright install chromium
+cd ..
+node hooks/tests/browser.mjs
+```
+
+`check_site.py --baseline /path/to/previous/site` also checks that an existing
+build's URLs, titles, descriptions, robots directives, sharing metadata and
+content anchors survive. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to use an
+installed Chromium, and `DOCS_SCREENSHOTS` to capture the responsive layouts.
+Mermaid stays in the Markdown; its pinned browser bundle is served locally
+only when a page needs it. Its source and licence are in `docs/vendor/mermaid/`.
 
 For web UI changes, also run:
 

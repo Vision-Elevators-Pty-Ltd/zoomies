@@ -33,8 +33,8 @@ func insertRepair(t *testing.T, s *Store, r EliRepair) string {
 	if r.UpdatedAt.IsZero() {
 		r.UpdatedAt = r.CreatedAt
 	}
-	_, err := s.exec(context.Background(), `INSERT INTO eli_repairs (`+eliRepairCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.ID, r.DedupKey, r.InstallationID, r.Repo, r.PullNumber, r.JobID, r.RunID, r.HeadSHA, r.CommitSHA, r.UserID, r.GitHubUserID, r.GitHubLogin, r.ProviderID, r.Trigger, boolInt(r.RequesterAdmin), r.Instruction, r.State, r.Message, r.CommentID, msp(r.PublishedAt), ms(r.CreatedAt), ms(r.UpdatedAt), repairDetailsJSON(r.Details))
+	_, err := s.exec(context.Background(), `INSERT INTO eli_repairs (`+eliRepairCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.ID, r.DedupKey, r.InstallationID, r.Repo, r.PullNumber, r.JobID, r.RunID, r.HeadSHA, r.CommitSHA, r.UserID, r.GitHubUserID, r.GitHubLogin, r.ProviderID, r.Trigger, boolInt(r.RequesterAdmin), r.Instruction, r.State, r.Message, r.CommentID, msp(r.PublishedAt), ms(r.CreatedAt), ms(r.UpdatedAt), repairDetailsJSON(r.Details), r.WatchID)
 	if err != nil {
 		t.Fatalf("insert repair %s: %v", r.ID, err)
 	}
@@ -47,6 +47,48 @@ func repairIDs(rows []*EliRepair) []string {
 		ids = append(ids, r.ID)
 	}
 	return ids
+}
+
+func TestNeedsActionContainsOnlyTheLatestUnsettledRepairForEachPR(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	base := s.Now().Add(-time.Hour)
+	var wanted []string
+	for i, row := range []struct {
+		pull  int
+		state string
+		repo  string
+	}{
+		{1, "failed", "acme/repo"}, {1, "succeeded", "acme/repo"},
+		{2, "failed", "acme/repo"}, {2, "working", "acme/repo"},
+		{3, "checks_failed", "acme/repo"},
+		{4, "interrupted", "acme/repo"}, {4, "unverified", "acme/repo"},
+		{5, "superseded", "acme/repo"},
+		{6, "failed", "acme/repo"}, {6, "succeeded", "Acme/Repo"},
+	} {
+		id := insertRepair(t, s, EliRepair{Repo: row.repo, PullNumber: row.pull, State: row.state, CreatedAt: base.Add(time.Duration(i) * time.Minute)})
+		if row.state == "checks_failed" || row.state == "unverified" {
+			wanted = append(wanted, id)
+		}
+		if i == 9 {
+			// Hiding a successful retry must not resurrect its earlier failure.
+			if _, err := s.exec(ctx, `UPDATE eli_repairs SET cleared_at=? WHERE id=?`, ms(s.Now()), id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rows, total, err := s.ListEliRepairsPage(ctx, EliRepairFilter{Group: "needs_action", Limit: 1})
+	if err != nil || total != 2 || len(rows) != 1 || rows[0].ID != wanted[1] {
+		t.Fatalf("first page=%v total=%d error=%v", repairIDs(rows), total, err)
+	}
+	rows, _, err = s.ListEliRepairsPage(ctx, EliRepairFilter{Group: "needs_action", Limit: 1, Offset: 1})
+	if err != nil || len(rows) != 1 || rows[0].ID != wanted[0] {
+		t.Fatalf("second page=%v error=%v", repairIDs(rows), err)
+	}
+	rows, total, err = s.ListEliRepairsPage(ctx, EliRepairFilter{Group: "needs_action", OwnerID: "someone-else", Scoped: true})
+	if err != nil || len(rows) != 0 || total != 0 {
+		t.Fatalf("attention escaped owner scope: %v %d %v", rows, total, err)
+	}
 }
 
 func TestTheRepairHistoryIsPagedFilteredAndCounted(t *testing.T) {
@@ -194,7 +236,7 @@ func TestClearingARepairHidesItFromTheHistoryAndNothingElse(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	row := &EliRepair{Repo: "acme/site", UserID: "owner", DedupKey: "comment:1", CommitSHA: "fixsha"}
-	if _, err := s.EnqueueEliRepair(ctx, row, 1); err != nil {
+	if _, err := s.EnqueueEliRepair(ctx, row); err != nil {
 		t.Fatal(err)
 	}
 	row.State = "succeeded"
@@ -222,18 +264,10 @@ func TestClearingARepairHidesItFromTheHistoryAndNothingElse(t *testing.T) {
 		t.Errorf("clearing changed updated_at from %d to %d (%v)", updated, after, err)
 	}
 
-	// The history is the only reader that forgets it. The budget, the loop
-	// guard and the deduplication all go on counting the row.
-	_, err = s.EnqueueEliRepair(ctx, &EliRepair{Repo: "acme/site", UserID: "owner", DedupKey: "comment:2"}, 1)
-	if !errors.Is(err, ErrConflict) {
-		t.Errorf("clearing reset the daily limit: %v", err)
-	}
+	// The history is the only reader that forgets it. The loop guard and the
+	// deduplication go on counting the row.
 	if own, err := s.IsEliRepairCommit(ctx, "acme/site", "fixsha"); err != nil || !own {
 		t.Errorf("clearing let Eli forget its own commit: %v %v", own, err)
-	}
-	repoUse, personUse, err := s.EliRepairBudget(ctx, "acme/site", "owner")
-	if err != nil || repoUse.Used != 1 || personUse.Used != 1 {
-		t.Errorf("the budget stopped counting a cleared repair: repo %d person %d, %v", repoUse.Used, personUse.Used, err)
 	}
 }
 
@@ -304,7 +338,7 @@ func TestARequestForAClearedRepairBringsItBackIntoView(t *testing.T) {
 	}
 
 	again := &EliRepair{Repo: "acme/site", UserID: "owner", DedupKey: "ui:acme/site:7"}
-	added, err := s.EnqueueEliRepair(ctx, again, 5)
+	added, err := s.EnqueueEliRepair(ctx, again)
 	if err != nil || added || again.ID != id {
 		t.Fatalf("the same request must answer with the saved row: added %v id %s (want %s), %v", added, again.ID, id, err)
 	}
@@ -339,7 +373,7 @@ func TestOnlyAPersonAskingAgainBringsAClearedRepairBack(t *testing.T) {
 			}
 
 			again := &EliRepair{Repo: "acme/site", UserID: "owner", DedupKey: tc.key}
-			added, err := s.EnqueueEliRepair(ctx, again, 5)
+			added, err := s.EnqueueEliRepair(ctx, again)
 			if err != nil || added || again.ID != id {
 				t.Fatalf("a repeat of %q must deduplicate onto the saved row: added %v id %s (want %s), %v", tc.key, added, again.ID, id, err)
 			}
@@ -349,10 +383,6 @@ func TestOnlyAPersonAskingAgainBringsAClearedRepairBack(t *testing.T) {
 			}
 			if back := total == 1; back != tc.back {
 				t.Errorf("after a repeat of %q the repair is back in the history: %v, want %v (total %d)", tc.key, back, tc.back, total)
-			}
-			// Hidden or not, the row is still the ledger entry for the budget.
-			if repoUse, _, err := s.EliRepairBudget(ctx, "acme/site", "owner"); err != nil || repoUse.Used != 1 {
-				t.Errorf("the budget stopped counting the repair: repo %d, %v", repoUse.Used, err)
 			}
 		})
 	}
@@ -369,7 +399,7 @@ func TestAnotherPersonsOfferCannotBringAClearedRepairBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := s.EnqueueEliRepair(ctx, &EliRepair{Repo: "acme/site", UserID: "someone-else", DedupKey: "offer:opp_9"}, 5)
+	_, err := s.EnqueueEliRepair(ctx, &EliRepair{Repo: "acme/site", UserID: "someone-else", DedupKey: "offer:opp_9"})
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("another person using the offer's key: %v, want a conflict", err)
 	}
@@ -495,5 +525,64 @@ func TestTheClearedColumnMigrationKeepsExistingRepairsInTheHistory(t *testing.T)
 	rows, total, err := s.ListEliRepairsPage(ctx, EliRepairFilter{})
 	if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != "erf_old" {
 		t.Fatalf("an existing repair left the history on upgrade: %v total %d, %v", repairIDs(rows), total, err)
+	}
+}
+
+// Settling is decided from what GitHub said a moment ago, and a person can ask
+// for the repair again in that moment: the row goes back to queued under the
+// same id. The write must lose that race, or it would mark a repair that is
+// about to run as no longer needed and take it out of the queue.
+func TestSettlingAnEliRepairLeavesOneThatHasMovedOnAlone(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	clock := now
+	s := newTestStoreAt(t, func() time.Time { return clock })
+	ctx := context.Background()
+	r := &EliRepair{DedupKey: "ui:1", Repo: "acme/repo", PullNumber: 7, HeadSHA: "old", UserID: "usr_1", Trigger: "mention"}
+	if added, err := s.EnqueueEliRepair(ctx, r); err != nil || !added {
+		t.Fatalf("EnqueueEliRepair = %v, %v", added, err)
+	}
+	r.State, r.Message, r.Details.FailureCode = "failed", "Eli could not find a fix.", "no_fix"
+	if err := s.SaveEliRepair(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	seen, err := s.GetEliRepair(ctx, r.ID, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The person asks again while GitHub is being read.
+	clock = now.Add(time.Second)
+	r.State = "queued"
+	if err := s.SaveEliRepair(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := s.SettleEliRepair(ctx, seen, "closed", "The pull request was closed."); err != nil || settled {
+		t.Fatalf("SettleEliRepair on a requeued repair = %v, %v; want it left alone", settled, err)
+	}
+	if got, _ := s.GetEliRepair(ctx, r.ID, "", false); got.State != "queued" {
+		t.Fatalf("a requeued repair became %q", got.State)
+	}
+
+	r.State = "failed"
+	if err := s.SaveEliRepair(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	seen, _ = s.GetEliRepair(ctx, r.ID, "", false)
+	clock = now.Add(time.Minute)
+	if settled, err := s.SettleEliRepair(ctx, seen, "closed", "The pull request was closed."); err != nil || !settled {
+		t.Fatalf("SettleEliRepair = %v, %v; want it settled", settled, err)
+	}
+	got, err := s.GetEliRepair(ctx, r.ID, "", false)
+	if err != nil || got.State != "superseded" || got.Details.FailureCode != "closed" || got.Message != "The pull request was closed." || !got.UpdatedAt.Equal(clock) {
+		t.Fatalf("settled repair = %+v (err %v)", got, err)
+	}
+	if _, total, err := s.ListEliRepairsPage(ctx, EliRepairFilter{Group: "needs_action"}); err != nil || total != 0 {
+		t.Fatalf("needs_action total = %d (err %v), want the settled repair gone", total, err)
+	}
+	if _, total, err := s.ListEliRepairsPage(ctx, EliRepairFilter{}); err != nil || total != 1 {
+		t.Fatalf("history total = %d (err %v), want the repair kept", total, err)
+	}
+	if settled, err := s.SettleEliRepair(ctx, &EliRepair{ID: "erf_missing"}, "closed", "x"); err != nil || settled {
+		t.Fatalf("settling a repair that does not exist = %v, %v", settled, err)
 	}
 }

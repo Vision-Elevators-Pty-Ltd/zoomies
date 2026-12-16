@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"runtime/pprof"
 	"slices"
 	"strconv"
 	"strings"
@@ -193,9 +194,22 @@ type Controller struct {
 	// the questions a delivery asks.
 	findInstallation func(ctx context.Context, repo string) (*store.Installation, error)
 	queues           *taskQueues
+	// merge is the repositories prepared for conflict repair, held until the
+	// agent that merges one answers or their deadline passes.
+	merge *mergeSession
+	// conflictClaims holds the conflict incidents a worker or the model is
+	// still carrying, so another observation does not start one twice.
+	conflictMu     sync.Mutex
+	conflictClaims map[string]time.Time
+	// conflictPublishFailures counts failed publications by incident, under
+	// conflictMu, so that a resolution GitHub keeps refusing is held for a
+	// person and not retried at every observation.
+	conflictPublishFailures map[string]publishFailures
 	// hostChecks is the last request to each host to check itself; see host_check.go.
-	hostChecks hostChecks
-	relay      *logRelay
+	hostChecks              hostChecks
+	hostImageHousekeepingMu sync.Mutex
+	hostImageHousekeeping   map[string]hostImageHousekeeping
+	relay                   *logRelay
 	// toolchains is the latest workflow toolchain scan; see toolchains.go.
 	toolchains toolchainScans
 	// providers is what this build can build, and machines is everything the
@@ -278,8 +292,18 @@ type Controller struct {
 	// somebody wonders why it is slow.
 	pollingOnly atomic.Bool
 
+	// profiling is set while a CPU profile is being taken. The runtime has one
+	// profiler, so this is what lets a second request be refused rather than
+	// fail inside it; see cpu_profile.go.
+	profiling atomic.Bool
+	// machine is the controller's own machine, sampled on the housekeeping tick:
+	// see machine_self.go.
+	machine machineProbe
+
 	// backups is the scheduled-backup loop's own state; see backups.go.
 	backups backupState
+	// maintenance is the loop that tidies the controller's own state directory.
+	maintenance maintenanceState
 	// restart is closed by RequestRestart, once, and restartReason says why.
 	// The command that runs the controller waits on it: a staged restore is
 	// applied by the next process to start, and this is how the page asks for
@@ -302,27 +326,25 @@ type Controller struct {
 	// on a fleet whose webhooks are also broken the difference is every job.
 	lastPollAt    atomic.Int64
 	jobPollOffset atomic.Int64
-	// startChecksMu guards startChecks and startChecked, which the poller
-	// writes and the job-recovery loop reads: two goroutines on two timers.
-	startChecksMu sync.Mutex
-	// startChecks are the jobs held here as queued that the last sweep did not
-	// find queued on GitHub, by job row ID, with when a sweep first noticed.
-	// Without webhooks a job that started (above all one that started and
-	// finished between two sweeps) simply drops out of the listing, and
-	// nothing else says so until reconcileKnownJobs reaches it on its two-minute
-	// rotation. Until then it counts as demand and the scheduler starts runners
-	// for it. The job-recovery loop checks these first, inside its own bounded
-	// batch; see reconcileKnownJobs.
-	startChecks map[string]time.Time
-	// startChecked is when each job was last checked from startChecks, so a job
-	// GitHub still has queued (one the listing left out because its bounded
-	// sweep did not reach that run) is not checked again on every pass.
-	startChecked map[string]time.Time
+	// runningOffset rotates the check of jobs in progress, apart from
+	// jobPollOffset's rotation through every unfinished job.
+	runningOffset atomic.Int64
+	// idleQueuedOffset rotates the check of queued jobs that idle runners wait
+	// on, apart from the other two rotations.
+	idleQueuedOffset atomic.Int64
+	// lossyDiscoveryAt is when the poller last listed the queue of
+	// installations with fresh deliveries because some were being lost, as
+	// UnixNano; see discoverJobs.
+	lossyDiscoveryAt atomic.Int64
 	// fence is the recovery fence, read from the database at start and kept
 	// here so that a decision made ten times a minute is not ten database
 	// reads. It is a pointer so the zero value -- no fence -- costs nothing to
 	// express and a lift is one atomic store.
 	fence atomic.Pointer[store.RecoveryFence]
+	// eliSettleOffset is where the walk over the finished Eli repairs that ask
+	// for a person has got to. Only the repair loop touches it.
+	eliSettleOffset int
+
 	// githubMu guards githubPaused, which is a map rather than one deadline
 	// because GitHub's quota is per installation: one organisation spending
 	// its hour must not stop the fleet polling another's, which is the whole
@@ -346,6 +368,10 @@ type Controller struct {
 	// is whether this is happening now, not whether it once did.
 	deferredMints map[string]int
 	deferredSince map[string]time.Time
+	// turnedAway is, per pool, how many passes in a row admission turned away
+	// every create it had and admitted none, so the next pass serves it first
+	// (turnedAwayFirst). Only apply reads or writes it, under reconcileMu.
+	turnedAway map[string]int
 	// holdNotes is, by job ID, the oldest-first sentence last written on each
 	// queued job's timeline, so a job waiting through many passes gets one
 	// entry per change rather than one per pass. Read and written only under
@@ -398,6 +424,27 @@ type Controller struct {
 	// rewrites it.
 	memoryMu    sync.Mutex
 	memoryHosts map[string]*memoryHostState
+	// cacheHosts is what each host's cache services last said they had done,
+	// for the metrics endpoint alone. It is kept apart from the host row and the
+	// views on purpose: the counters move with every cache request, so writing
+	// them anywhere that is saved or published would be a write per heartbeat
+	// for a figure nobody reads between scrapes. Memory only, and a restart
+	// forgets it until the next heartbeat repeats it.
+	cacheMu    sync.Mutex
+	cacheHosts map[string][]backend.CacheStats
+	// mirrorHosts is what each host's agent last said about its registry mirror:
+	// that it is on, what it has done, and what is wrong with it. Memory only, as
+	// the cache figures are, because it is what the agent says now and the next
+	// heartbeat repeats it; it is what host.registry_mirror_degraded and
+	// pool.registry_mirror_unused are raised from.
+	mirrorMu    sync.Mutex
+	mirrorHosts map[string]backend.RegistryMirrorReport
+	// diskPauses is what each host's agent last said about its disk reserve
+	// holding new runners back, for host.disk_reserve. Memory only, as the mirror
+	// figures are: it is what the agent says now, the next heartbeat repeats it,
+	// and an agent that says nothing has recovered.
+	diskMu     sync.Mutex
+	diskPauses map[string]agent.DiskPause
 	// pairs is what each docker-in-docker pool's runners have recently used of
 	// the two halves of their slot -- see pairWindow. Memory only, on purpose:
 	// it is evidence for advice, and forgetting it on a restart costs the advice
@@ -442,6 +489,14 @@ type Controller struct {
 	// moving dev channel. Release checks deliberately cannot order that build,
 	// so it needs its own comparison.
 	development *developmentState
+	// channel is what the last read of the dev release's notes said it holds, and
+	// channelAsked when that read was last made, which paces the next one.
+	channel      *channelState
+	channelAsked time.Time
+	// cpuDemand is what each busy runner's job was last read to need, so elastic
+	// CPU reads a job's history once for the job and not at every heartbeat.
+	cpuDemand   map[string]cpuDemandEntry
+	cpuDemandMu sync.Mutex
 	embedded    *agent.Agent
 	// embeddedCancel stops the in-process agent, which may have been started
 	// with a context the controller does not otherwise control.
@@ -462,11 +517,17 @@ type Controller struct {
 	// payloads, which the reconcile loop and the housekeeping loop both
 	// compare against, and of each host, which every publisher records so the
 	// pass's diff does not send a frame that has just gone out.
-	derivedMu    sync.Mutex
+	derivedMu sync.Mutex
+	// derivedPace is when the figures were last worked out and what it cost, which
+	// is what the scheduling pass and the housekeeping tick are paced by. It is
+	// guarded by derivedMu with the rest.
+	derivedPace  derivedPacing
 	lastStats    []byte
 	lastProblems []byte
 	// lastKennel is the Overview's document as it was last sent.
 	lastKennel []byte
+	// lastMachine is the controller's own machine as it was last sent.
+	lastMachine []byte
 	// lastUpdates is the update status as it was last sent.
 	lastUpdates []byte
 	// lastTransfer is the transfer preparation as it was last sent.
@@ -589,6 +650,8 @@ func New(opts Options) (*Controller, error) {
 		restart:                 make(chan struct{}),
 		backups:                 backupState{ship: make(chan struct{}, 1)},
 		hostHealthy:             map[string]bool{},
+		conflictClaims:          map[string]time.Time{},
+		conflictPublishFailures: map[string]publishFailures{},
 		removing:                map[string]struct{}{},
 		// Generous next to what GitHub sends and mean next to what a probe
 		// wants: a real delivery never reaches this limiter, and a prober gets
@@ -618,6 +681,7 @@ func New(opts Options) (*Controller, error) {
 	})
 	c.clients = newClientCache(c)
 	c.queues = newTaskQueues()
+	c.merge = newMergeSession(newMergeAttempts(clock, mergeLease, 8))
 	c.relay = newLogRelay(c)
 	c.machines = newMachineRuntime()
 	return c, nil
@@ -702,7 +766,8 @@ func (c *Controller) Start(ctx context.Context) error {
 	c.spawn("background", loopCtx, c.backgroundLoop)
 	c.spawn("enrichment", loopCtx, c.enrichmentLoop)
 	c.spawn("ai-context", loopCtx, c.aiContextLoop)
-	c.spawn("eli-repairs", loopCtx, c.repairLoop)
+	c.startRepairLoops(loopCtx)
+	c.spawn("conflict-repairs", loopCtx, c.conflictRepairLoop)
 	c.spawn("job-attention", loopCtx, c.jobAttentionLoop)
 	// Its own loop, for the reason the AI Context loop has one: a pass of reads
 	// from GitHub is slow, and reconcileMu is held for a whole scheduling pass.
@@ -712,6 +777,10 @@ func (c *Controller) Start(ctx context.Context) error {
 	// Its own loop, because a copy of a large database takes as long as it
 	// takes and the housekeeping pass should not wait for it.
 	c.spawn("backups", loopCtx, c.backupLoop)
+	// Its own loop for the same reason: a pass over a large directory should
+	// never delay housekeeping. It also prunes the copies taken before a
+	// migration once, here, as soon as the configuration is loaded.
+	c.spawn("maintenance", loopCtx, c.maintenanceLoop)
 	// Its own loop, not a step of the reconcile pass. A clone takes minutes
 	// and reconcileMu is held for a whole scheduling pass, so a machine step
 	// inside it would stop the fleet placing runners for as long as a
@@ -752,7 +821,14 @@ func (c *Controller) spawn(name string, ctx context.Context, fn func(context.Con
 		defer c.wg.Done()
 		delay := c.loopRestartDelay
 		for {
-			value, stack := runGuarded(ctx, fn)
+			// Labelled so that a CPU profile can be read by loop: the loops
+			// share the store and the views, and a profile that only names the
+			// shared function cannot say which of them was calling it. The
+			// label is inherited by every goroutine the loop starts, and it
+			// costs nothing while no profile is being taken.
+			value, stack := runGuarded(ctx, func(ctx context.Context) {
+				pprof.Do(ctx, pprof.Labels("loop", name), fn)
+			})
 			if value == nil || ctx.Err() != nil {
 				return
 			}
@@ -995,6 +1071,9 @@ func (c *Controller) Stop(ctx context.Context) error {
 		c.log.Debug("could not write a final fleet sample", "error", err)
 	}
 	c.relay.closeAll()
+	if removed := c.merge.close(); removed > 0 {
+		c.log.Info("removed prepared merge repositories at shutdown", "count", removed)
+	}
 	c.log.Info("controller stopped; runners on every host are still running")
 	return nil
 }
@@ -1011,6 +1090,20 @@ func (c *Controller) Config() *config.Config { return c.live.Load() }
 // cfg is Config for the controller's own code, kept short because it is read
 // on every pass.
 func (c *Controller) cfg() *config.Config { return c.live.Load() }
+
+// cpuThresholds is the set of CPU figures the scheduler settings give, stamped
+// on every host measurement so that what reads the hold later judges by the
+// same figures the hold was decided on.
+func (c *Controller) cpuThresholds() store.CPUThresholds {
+	s := c.cfg().Scheduler
+	return store.CPUThresholds{
+		HoldPercent:        s.CPUHoldPercent,
+		HoldWindow:         s.CPUHoldWindow,
+		ReleasePercent:     s.CPUReleasePercent,
+		PacedPercent:       s.CPUPacedPercent,
+		ElasticBusyPercent: s.ElasticCPUBusyPercent,
+	}.OrDefault()
+}
 
 // UpdateConfig changes the running configuration.
 //
@@ -1037,8 +1130,11 @@ func (c *Controller) UpdateConfig(fn func(*config.Config)) *config.Config {
 		c.KickKennel()
 	}
 	// The scheduler tunables change what the next pass decides, and a new
-	// interval takes effect once a pass has run and reset the timer.
-	c.Nudge()
+	// interval takes effect once a pass has run and reset the timer. A saved
+	// setting also changes what the figures worked out for the stream say (the
+	// update status, Kennel Club's overview, the findings in the problems list),
+	// and whoever saved it is looking at the page.
+	c.NudgeOperator()
 	// The jobs already waiting were classed under the old mode, or not at all,
 	// and the mode is only read as a job arrives: they are put through it again
 	// so that turning routing on reaches the queue and turning it off leaves no
@@ -1084,10 +1180,27 @@ func (c *Controller) Now() time.Time { return c.clock().UTC() }
 // It never blocks and never queues: the channel holds a single token, so a
 // burst of webhooks costs one reconcile pass rather than one per delivery.
 func (c *Controller) Nudge() {
+	// Counted before the select, so that the ones the full channel turns away
+	// are counted too: the gap between this and the passes a nudge started is
+	// how much one wake-up absorbed.
+	c.metrics.nudges.Inc()
 	select {
 	case c.nudges <- struct{}{}:
 	default:
 	}
+}
+
+// NudgeOperator is Nudge for what an operator has just done, such as an edit to a
+// pool or a host or a saved setting. The pass it starts works the figures for the
+// event stream out whatever the gap the pacing leaves after the last run (see
+// demandDerived), because somebody is looking at the page for the change, and a
+// bell or a tile that stood still for the rest of the gap would look like the
+// change had not been made. What comes in by itself, a heartbeat or a webhook,
+// calls Nudge and is paced.
+func (c *Controller) NudgeOperator() {
+	// Set before the nudge, so that the pass it starts finds it.
+	c.demandDerived()
+	c.Nudge()
 }
 
 // PollingOnly reports whether scaling is running on the fallback poller
@@ -1109,13 +1222,17 @@ func (c *Controller) LastPollAt() time.Time {
 	return time.Unix(0, ns)
 }
 
+// fallbackSchedulerInterval is the reconcile period used when the configuration
+// carries no positive value. It matches the shipped default.
+const fallbackSchedulerInterval = 10 * time.Second
+
 // schedulerInterval is the reconcile period, with a floor so that a
 // misconfigured zero does not spin the loop.
 func (c *Controller) schedulerInterval() time.Duration {
 	if d := c.cfg().Scheduler.Interval; d > 0 {
 		return d
 	}
-	return 10 * time.Second
+	return fallbackSchedulerInterval
 }
 
 // policy converts the configured tunables into the scheduler's Policy.
@@ -1132,6 +1249,7 @@ func (c *Controller) policy() scheduler.Policy {
 		MemoryAdmission:              c.cfg().Scheduler.MemoryAdmission,
 		MachineLabel:                 c.cfg().Scheduler.MachineLabel,
 		HistoryRaise:                 c.cfg().Scheduler.HistoryRaise,
+		HistoryRaiseMaxFactor:        c.cfg().Scheduler.HistoryRaiseMaxFactor,
 		OldestFirst:                  c.cfg().Scheduler.OldestFirst,
 		MaxRunnerLifetime:            c.cfg().Scheduler.MaxRunnerLifetime,
 		ProvisionTimeout:             c.cfg().Scheduler.ProvisionTimeout,
@@ -1139,6 +1257,7 @@ func (c *Controller) policy() scheduler.Policy {
 		MaxCreatesPerTick:            c.cfg().Scheduler.MaxCreatesPerTick,
 		MaxRunners:                   c.cfg().Limits.Runners,
 		Interval:                     c.schedulerInterval(),
+		StartsUnderPressure:          c.cfg().Scheduler.StartsUnderPressure,
 	}
 }
 
@@ -1346,6 +1465,9 @@ func (c *Controller) DeleteHostForgettingMachine(ctx context.Context, id, machin
 	}
 	c.queues.forget(id)
 	c.hostChecks.forget(id)
+	c.hostImageHousekeepingMu.Lock()
+	delete(c.hostImageHousekeeping, id)
+	c.hostImageHousekeepingMu.Unlock()
 	c.forgetHostUpdates(id)
 	c.dropMemoryState(id)
 	// The delete cancelled the host's open update, and a rollout that was
@@ -1606,10 +1728,11 @@ func (c *Controller) historyNeeds() map[string]int64 {
 // setting is read again here, so turning it off stops every grant at the next
 // heartbeat rather than at the next pass.
 func (c *Controller) historyGrant(p *store.Pool, h *store.Host, r *store.Runner) (scheduler.HistoryGrant, bool) {
-	if r == nil || c.cfg().Scheduler.HistoryRaise != scheduler.HistoryRaiseOn {
+	s := c.cfg().Scheduler
+	if r == nil || s.HistoryRaise != scheduler.HistoryRaiseOn {
 		return scheduler.HistoryGrant{}, false
 	}
-	return scheduler.HistoryGrantFor(p, h, r, c.runnerNeed(r.ID))
+	return scheduler.HistoryGrantFor(p, h, r, c.runnerNeed(r.ID), s.HistoryRaiseMaxFactor)
 }
 
 // bookingOn is how the last pass booked a host's memory, nil where memory is

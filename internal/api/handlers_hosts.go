@@ -320,7 +320,7 @@ func (s *Server) applyHostUpdate(w http.ResponseWriter, r *http.Request, id stri
 	s.auditHostUpdate(r, id, &before, h, cleared)
 	s.ctrl.PublishHost(h)
 	// Capacity, labels and the reserve all decide where runners may be placed.
-	s.ctrl.Nudge()
+	s.ctrl.NudgeOperator()
 	writeJSON(w, http.StatusOK, s.ctrl.HostView(h).For(isPlatform(r)))
 }
 
@@ -410,7 +410,7 @@ func (s *Server) handleCordonHost(w http.ResponseWriter, r *http.Request) {
 			"name": h.Name, "cordoned": req.Cordoned, "active_runners": h.ActiveRunners,
 		})
 		s.ctrl.PublishHost(h)
-		s.ctrl.Nudge()
+		s.ctrl.NudgeOperator()
 	}
 	writeJSON(w, http.StatusOK, s.ctrl.HostView(h).For(isPlatform(r)))
 }
@@ -500,6 +500,24 @@ func (s *Server) handleRequestHostUpdate(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusAccepted, view.For(isPlatform(r)))
 }
 
+func (s *Server) handleImageHousekeeping(w http.ResponseWriter, r *http.Request) {
+	id := chiURLParam(r, "id")
+	h, queued, err := s.ctrl.RequestImageHousekeeping(r.Context(), id)
+	if err != nil {
+		var refused *controller.HostCheckError
+		if errors.As(err, &refused) {
+			conflict(w, refused.Message)
+		} else {
+			s.fail(w, r, "requesting image housekeeping", err)
+		}
+		return
+	}
+	if queued {
+		s.auth.Auditor().Act(context.WithoutCancel(r.Context()), Identity(r.Context()), "host.image_housekeeping_requested", "host", id, nil)
+	}
+	writeJSON(w, http.StatusAccepted, s.ctrl.HostView(h).For(isPlatform(r)))
+}
+
 // handleDeleteHost removes a host.
 //
 // It refuses while the host still has live runners unless forced, because
@@ -580,7 +598,7 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	s.auth.Auditor().Deleted(r.Context(), Identity(r.Context()), "host", id, h)
-	s.ctrl.Nudge()
+	s.ctrl.NudgeOperator()
 	noContent(w)
 }
 

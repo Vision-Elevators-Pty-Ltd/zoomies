@@ -156,7 +156,10 @@ use `--dry-run` when you want to see the upgrade itself before agreeing to it.
 `--version vX.Y.Z` targets a specific release, and `--no-download` applies the
 executable already installed. Before it changes anything, an upgrade takes and
 verifies a copy of the controller's database through the same backup package
-the schedule uses, and prints the copy's name and the command that restores it;
+the schedule uses, and prints the copy's name and the command that restores it.
+Run as root, the copy is given to the account that owns the backup directory, so
+the service can list, prune and ship it like any other; if that cannot be done
+the upgrade says so, with the `chown` to run, and carries on.
 `--no-backup` goes without it for an operator who keeps their own copies or
 whose database is elsewhere. A remote agent's card provides the command
 pinned to its controller's release.
@@ -473,6 +476,17 @@ held to the ten minutes alone, because two updates through it are two updates
 and not two failures; a host that follows a controller built from `main` is
 taken through it each time that controller moves.
 
+The channel cannot be asked for a commit, so a host sent to it before CI has
+published the controller's build would restart onto the build the channel still
+holds, and the attempt would fail. The controller therefore waits. CI writes a
+`Build: main-sha-...` line into the dev release's notes once its last file is
+uploaded, the controller reads it (again every five minutes until it names the
+controller's own build, and not at all once it does), and in `auto` no host is
+asked while the channel holds another build. The status says what it is waiting
+for, and a waiting host spends no attempt. A release whose notes name no build,
+or a read that fails, holds nothing back, so a controller that cannot reach
+GitHub behaves as it did before.
+
 Otherwise it runs the upgrade you would run, unattended, as
 `zoomies upgrade --version <tag> --non-interactive`, and never with `--yes`.
 That downloads the release's binary, checks it against the release's
@@ -619,7 +633,11 @@ the installed binary, the service restarts on it, and the upgrade reports that
 it failed and the previous release is running again. A migration is the one
 thing that stops this, because migrations are one-way ([there is no
 downgrade](#there-is-no-downgrade)): a release that migrated the database is
-left in place, and the upgrade names the pre-migration copy to restore. A
+left in place, and the upgrade names the pre-migration copy to restore. Only
+the binary that upgrade itself replaced is put back: an upgrade that replaced
+nothing (`install.sh --upgrade`, `--no-download`, or "already on the latest
+build") is not rolled back, because the `zoomies.previous` left beside the binary
+is from an earlier upgrade and the database may have moved past it. A
 container deployment's service is its image, which an upgrade does not keep the
 one before, so it is not rolled back by itself. What an update leaves makes the
 rest possible by hand:
@@ -831,7 +849,7 @@ it *tags*, and list beside them the ones the controller works out from the
 machine, `os` and `arch`;
 what a pool's host selector matches is unchanged. And the Overview's feed gains an
 **Automatic changes** kind, on by default and empty until a switch is set, which
-**Settings → Events** turns off.
+**Settings → Event feed** turns off.
 
 ## Kennel Club arrives off
 
@@ -1100,7 +1118,10 @@ So the rollback plan is a copy of the database from before the upgrade, and
 pending on an existing database, it copies the database to
 `pre-migration/zoomies-<timestamp>/` beside it before applying anything, and
 keeps the last two. It is the same layout `zoomies restore` takes, so putting
-one back is one command.
+one back is one command. A start that finds the newest copy was taken when the
+database was at the migrations it has now, which is what a restart after a failed
+migration finds, keeps that copy rather than taking another, so a migration that
+cannot apply does not fill the disk with one copy a start.
 
 Take your own as well before an upgrade you are unsure about: the automatic one
 is beside the database, and a disk that fails takes both.
@@ -1122,6 +1143,7 @@ than only how new it is.
 ```text
 ghcr.io/eyupio/zoomies                 the controller
 ghcr.io/eyupio/zoomies-agent           an agent, for a host that runs one in a container
+ghcr.io/eyupio/zoomies-git             the bounded Git worker for merge-conflict repair
 ghcr.io/eyupio/zoomies-runner          the runners a pool starts
 ghcr.io/eyupio/zoomies-runner-docker   the same, with a Docker client
 ```

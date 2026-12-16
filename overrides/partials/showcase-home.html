@@ -1,0 +1,332 @@
+{% from "partials/icons-zoomies.html" import icon %}
+{% set price = config.extra.cloud_price %}
+<section class="fork" aria-label="Choose how to run Zoomies">
+<div class="fork-grid" data-fork style="--split:46">
+<h1 class="fork-title" id="github-actions-runners-on-machines-you-own"><span class="visually-hidden">Self-hosted GitHub Actions runners. </span><span class="t-l">Your runners.</span> <span class="t-r">Your choice.</span></h1>
+<p class="fork-jump"><span>Prefer a hosted controller?</span> <a class="button" href="#door-cloud-title">See Zoomies Cloud {{ icon('chevron') }}</a></p>
+<article class="door door-self" aria-labelledby="door-self-title">
+<div class="door-head">
+<h2 id="door-self-title">Keep it all in your hands.</h2>
+<p><strong>Self-hosted.</strong> Free and open source (<span class="nb">AGPL-3.0</span>). You install the controller and look after its upgrades, backups and recovery.</p>
+<div class="door-actions"><a class="button ghost" href="{{ 'quickstart/' | url }}">Run your first job {{ icon('arrow') }}</a></div>
+<p class="door-cmd"><code>curl -fsSL https://zoomies.sh/install.sh | sh</code></p>
+</div>
+<p class="chores-cap">Three chores change hands.</p>
+<ul class="chores">
+<li><span class="who you">You</span><span class="chore-t"><b>Upgrade the controller</b> On your schedule.</span></li>
+<li><span class="who you">You</span><span class="chore-t"><b>Verify the backups</b> Yours to check.</span></li>
+<li><span class="who you">You</span><span class="chore-t"><b>Recover a lost controller</b> Rebuilt from your own backup.</span></li>
+<li class="own"><span class="who you">You</span><span class="chore-t"><b>Own the runner machines</b> Cloud VM, lab, office server or spare laptop.</span></li>
+</ul>
+</article>
+<article class="door door-cloud" aria-labelledby="door-cloud-title">
+<div class="door-head">
+<h2 id="door-cloud-title">One less thing to look after.</h2>
+<p><strong>Zoomies Cloud.</strong> The same open-source controller, hosted by Zoomies and kept upgraded and backed up, while your jobs run on your own machines.</p>
+<div class="door-actions"><a class="button" href="https://cloud.zoomies.sh/signup?start=1">Start free trial {{ icon('arrow') }}</a><a class="text-link" href="https://cloud.zoomies.sh/pricing">See Cloud pricing {{ icon('arrow') }}</a></div>
+<p class="door-note">14 days free{% if price %}, then {{ price }} a month per controller{% endif %}. A card is taken; nothing is charged until the trial ends. <a href="{{ 'cloud/' | url }}">How Cloud fits</a>.</p>
+</div>
+<p class="chores-cap">Your machines never do.</p>
+<ul class="chores">
+<li><span class="who us">Us</span><span class="chore-t"><b>Upgrade the controller</b> Backed up first, and put back if a check fails.</span></li>
+<li><span class="who us">Us</span><span class="chore-t"><b>Verify the backups</b> Encrypted, and checked after every one is taken.</span></li>
+<li><span class="who us">Us</span><span class="chore-t"><b>Recover a lost controller</b> Brought back from its newest verified backup.</span></li>
+<li class="own"><span class="who you">You</span><span class="chore-t"><b>Own the runner machines</b> They connect outbound only; nothing opens inbound.</span></li>
+</ul>
+</article>
+<div class="fork-floor" aria-hidden="true"><span>Your machines, your jobs, either way</span></div>
+<div class="fork-axis" aria-hidden="true">
+<span class="puck"><svg class="chev l" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1 1 8l7 7"/></svg><img class="on-light" src="{{ 'brand/paw-swish-black-96.png' | url }}" alt="" width="54" height="54"><img class="on-dark" src="{{ 'brand/paw-swish-white-96.png' | url }}" alt="" width="54" height="54"><svg class="chev r" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m1 1 7 7-7 7"/></svg></span>
+<span class="line"></span>
+</div>
+</div>
+</section>
+<section class="hero-product wrap" aria-label="Zoomies product preview">
+<div class="screen-frame">
+<div class="screen-topline">
+<div>
+<span class="tiny-label">Live fleet overview</span>
+</div>
+<div class="view-switch" role="group" aria-label="Dashboard style">
+<button class="active" data-style="overview" aria-pressed="true">Classic</button>
+<button data-style="mission-control/overview" aria-pressed="false">Mission control</button>
+</div>
+<a href="https://demo.zoomies.sh/" target="_blank" rel="noopener" class="screen-demo">Explore the demo <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M5 19 19 5M5 5h14v14"/>
+</svg>
+</a>
+</div>
+<div id="hero-screen">
+<picture class="product-picture ">
+<img class="on-light" src="{{ 'screenshots/overview-light.webp' | url }}" alt="Zoomies Overview, showing runner activity, fleet health, capacity and recent events" loading="lazy" width="2880" height="1800">
+<img class="on-dark" src="{{ 'screenshots/overview-dark.webp' | url }}" alt="Zoomies Overview, showing runner activity, fleet health, capacity and recent events" loading="lazy" width="2880" height="1800">
+</picture>
+</div>
+</div>
+<div class="screen-caption">
+<span>Real product. Example fleet. Everything in one place.</span>
+<a href="{{ 'ui/' | url }}">Take the web UI tour <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+</div>
+</section>
+<section class="facts wrap">
+<div>
+<span class="tiny-label">01 / Fresh by default</span>
+<p>One job. One runner.<br> A clean start every time.</p>
+</div>
+<div>
+<span class="tiny-label">02 / Your hardware</span>
+<p>Cloud, office or home lab.<br> Bring them into the pack.</p>
+</div>
+<div>
+<span class="tiny-label">03 / Small footprint</span>
+<p>One controller. Your hosts.<br> No Kubernetes required.</p>
+</div>
+</section>
+<section class="section shared wrap" id="same-machines" aria-labelledby="shared-title">
+<div class="section-heading">
+<div>
+<h2 id="shared-title">Same four machines.<br> <em>Either controller.</em></h2>
+</div>
+<p>Your runner machines never change hands.<br> Only the controller does: yours, looked after<br> by you, or hosted, looked after by us.</p>
+</div>
+<div class="shared-diagram">
+<div class="controllers">
+<div class="node node-you"><span class="who you">You</span><div><b>Your controller</b><span>Self-hosted. Free and open source (AGPL-3.0).</span></div></div>
+<div class="node node-us"><span class="who us">Us</span><div><b>Hosted controller</b><span>Zoomies Cloud. Upgraded and backed up for you.</span></div></div>
+</div>
+<svg class="bus" viewBox="0 0 1256 56" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+<path class="bus-you" d="M303 30V3M297 10l6-7 6 7"/>
+<path class="bus-us" d="M953 30V3M947 10l6-7 6 7"/>
+<path d="M140 30H1116M140 56V30M465 56V30M791 56V30M1116 56V30"/>
+</svg>
+<ul class="machines">
+<li><svg class="g" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18a4 4 0 0 1-.6-7.96A6 6 0 0 1 18 9.5 4.2 4.2 0 0 1 17.5 18H7Z"/></svg><b>Cloud VPS</b><span class="state"><i class="idle"></i>idle</span></li>
+<li><svg class="g" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg><b>Lab VM</b><span class="state"><i class="busy"></i>running a job</span></li>
+<li><svg class="g" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><b>Office server</b><span class="state"><i class="idle"></i>idle</span></li>
+<li><svg class="g" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M3 19h18"/></svg><b>Spare laptop</b><span class="state"><i class="idle"></i>idle</span></li>
+</ul>
+</div>
+<p class="shared-caption">Agents dial out to whichever controller you choose, so nothing opens inbound. These four machines are an example.</p>
+</section>
+<section class="section wrap" id="product">
+<div class="section-heading">
+<div>
+<div class="eyebrow">01 / Fleet tour</div>
+<h2>A proper view<br> of the whole pack.</h2>
+</div>
+<p>See what’s running, what’s waiting,<br> and what needs a hand. Follow the evidence<br> from the queue to the finish line.</p>
+</div>
+<div class="tour-tabs" role="tablist" aria-label="Explore Zoomies">
+<button role="tab" id="tab-jobs" aria-selected="true" aria-controls="tour-jobs" data-tour="jobs">
+<span>01</span> Jobs & logs</button>
+<button role="tab" id="tab-hosts" aria-selected="false" aria-controls="tour-hosts" data-tour="hosts" tabindex="-1">
+<span>02</span> Hosts & pools</button>
+<button role="tab" id="tab-eli" aria-selected="false" aria-controls="tour-eli" data-tour="eli" tabindex="-1">
+<span>03</span> Ask Eli</button>
+</div>
+<div class="tour-panel" id="tour-jobs" role="tabpanel" aria-labelledby="tab-jobs">
+<div class="tour-copy">
+<span class="tiny-label">Jobs & logs</span>
+<h3>From “why’s it waiting?”<br> to “all done”.</h3>
+<p>Live jobs, runner logs and scheduler reasons. See where work is going, then open the details that explain it.</p>
+<a class="text-link" href="{{ 'ui/' | url }}">Get to know your fleet <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+</div>
+<div class="tour-image">
+<a class="tour-expand" href="{{ 'screenshots/jobs-light.webp' | url }}" data-image="jobs" target="_blank" rel="noopener" aria-label="Open the jobs screenshot full size">Full screen <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M5 19 19 5M5 5h14v14"/>
+</svg>
+</a>
+<picture class="product-picture ">
+<img class="on-light" src="{{ 'screenshots/jobs-light.webp' | url }}" alt="Zoomies Jobs view with statuses, repositories and workflow runs" loading="lazy" width="2880" height="1800">
+<img class="on-dark" src="{{ 'screenshots/jobs-dark.webp' | url }}" alt="Zoomies Jobs view with statuses, repositories and workflow runs" loading="lazy" width="2880" height="1800">
+</picture>
+</div>
+</div>
+<div class="tour-panel" id="tour-hosts" role="tabpanel" aria-labelledby="tab-hosts">
+<div class="tour-copy">
+<span class="tiny-label">A PLACE IN THE PACK</span>
+<h3>Your machines.<br> Pulling together.</h3>
+<p>Pools define labels, runner sizes and limits. Agents contribute capacity from hosts that can run the job.</p>
+<a class="text-link" href="{{ 'hosts-and-pools/' | url }}">Meet hosts and pools <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+</div>
+<div class="tour-image">
+<a class="tour-expand" href="{{ 'screenshots/hosts-light.webp' | url }}" data-image="hosts" target="_blank" rel="noopener" aria-label="Open the hosts screenshot full size">Full screen <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M5 19 19 5M5 5h14v14"/>
+</svg>
+</a>
+<picture class="product-picture ">
+<img class="on-light" src="{{ 'screenshots/hosts-light.webp' | url }}" alt="Zoomies Hosts view with connected machines and resource capacity" loading="lazy" width="2880" height="1800">
+<img class="on-dark" src="{{ 'screenshots/hosts-dark.webp' | url }}" alt="Zoomies Hosts view with connected machines and resource capacity" loading="lazy" width="2880" height="1800">
+</picture>
+</div>
+</div>
+<div class="tour-panel" id="tour-eli" role="tabpanel" aria-labelledby="tab-eli">
+<div class="tour-copy">
+<span class="tiny-label">Diagnostics with Eli</span>
+<h3>Ask your fleet.<br> Get some answers.</h3>
+<p>Investigate a failed job or a queue delay with the evidence in view. Eli explains what it looked at and what to try next.</p>
+<a class="text-link" href="{{ 'eli/' | url }}">Say hello to Eli <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+</div>
+<div class="tour-image">
+<a class="tour-expand" href="{{ 'screenshots/eli-chat-light.webp' | url }}" data-image="eli-chat" target="_blank" rel="noopener" aria-label="Open the eli-chat screenshot full size">Full screen <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M5 19 19 5M5 5h14v14"/>
+</svg>
+</a>
+<picture class="product-picture ">
+<img class="on-light" src="{{ 'screenshots/eli-chat-light.webp' | url }}" alt="The Eli conversation panel using fleet evidence to explain a job" loading="lazy" width="2880" height="1800">
+<img class="on-dark" src="{{ 'screenshots/eli-chat-dark.webp' | url }}" alt="The Eli conversation panel using fleet evidence to explain a job" loading="lazy" width="2880" height="1800">
+</picture>
+</div>
+</div>
+<p class="quiet-note">Product screens show example data. Available tools depend on your configuration and permissions.</p>
+</section>
+<section class="lifecycle">
+<div class="wrap">
+<div class="section-heading">
+<div>
+<div class="eyebrow">02 / Lifecycle</div>
+<h2>The runner does its job.<br> <em>Then leaves.</em>
+</h2>
+</div>
+<p>No long-lived workspace to nurse.<br> A GitHub job, a suitable host,<br> and a fresh runner to get it done.</p>
+</div>
+<div class="lifecycle-track">
+<div>
+<span class="step-number">01</span>
+<svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M8 21v-4c-4 1-4-2-6-2m14 6v-4c0-1-.4-1.5-1-2 4-.5 6-2 6-5 0-1-.3-2-1-3 .2-1 .2-2-.3-3-1-.2-2 .2-3 1a15 15 0 0 0-9 0c-1-.8-2-1.2-3-1-.5 1-.5 2-.3 3-.7 1-1 2-1 3 0 3 2 4.5 6 5-.6.5-1 1-1 2"/>
+</svg>
+<h3>A job queues</h3>
+<p>GitHub sends a webhook.<br> Polling is the fallback.</p>
+</div>
+<span class="track-arrow" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></span>
+<div>
+<span class="step-number">02</span>
+<svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<rect x="3" y="3" width="18" height="7" rx="2"/>
+<rect x="3" y="14" width="18" height="7" rx="2"/>
+<path d="M7 6.5h.01M7 17.5h.01M11 6.5h6m-6 11h6"/>
+</svg>
+<h3>The fleet finds room</h3>
+<p>The controller matches a pool<br> and an eligible host.</p>
+</div>
+<span class="track-arrow" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></span>
+<div>
+<span class="step-number">03</span>
+<svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 5v9l9 5 9-5V8m-9 5v9m-5-17 10 6"/>
+</svg>
+<h3>A fresh runner starts</h3>
+<p>The agent starts the runner.<br> GitHub assigns the job.</p>
+</div>
+<span class="track-arrow" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></span>
+<div>
+<span class="step-number">04</span>
+<svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="m5 12 4 4L19 6"/>
+</svg>
+<h3>Done. And gone.</h3>
+<p>The job finishes. The ephemeral<br> runner is removed.</p>
+</div>
+</div>
+<div class="lifecycle-bottom">
+<a class="text-link" href="{{ 'architecture/' | url }}">See how the pieces fit <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+<span class="tiny-label">Your code. Your capacity.</span>
+</div>
+</div>
+</section>
+<section class="homelab wrap">
+<div class="homelab-copy">
+<div class="eyebrow">03 / Private connections</div>
+<h2>That machine in<br> the spare room?<br> <em>In the pack.</em>
+</h2>
+<p>Bring private home and office machines into the same fleet as your cloud hosts with built-in Tailcat connections.</p>
+<p class="muted">No public host IP. No port forwarding. No separate Tailscale account or tunnel installation.</p>
+<a class="text-link" href="{{ 'private-hosts/' | url }}">Bring a host along <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+</div>
+<div class="pack-map">{{ page.meta.pack_diagram | default("", true) | safe }}<p class="tiny-label">Host agents connect outbound to the controller</p>
+</div>
+</section>
+<section class="section guide-section wrap">
+<div class="section-heading">
+<div>
+<div class="eyebrow">04 / The runner’s field guide</div>
+<h2>A little reading.<br> A running start.</h2>
+</div>
+<div>
+<p>Practical notes for your next step,<br> from a first runner to a happy fleet.</p>
+<a class="text-link" href="{{ 'guides/' | url }}">Explore the field guide <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+</div>
+</div>
+<div class="guide-grid">{% for guide in field_guides[:3] %}{% include "partials/guide-card.html" %}{% endfor %}</div>
+</section>
+<section class="home-notes wrap">
+<details data-reference-details>
+<summary>
+<span>
+<span class="eyebrow">Reference</span>
+<span class="notes-title">Setup, platforms and operating details.</span>
+</span>{{ icon("chevron") }}</summary>
+<div class="md-typeset home-reference">{{ page.content }}</div>
+</details>
+</section>
+<section class="closing wrap">
+<div>
+<div class="eyebrow">Ready when you are</div>
+<h2>Go on.<br> <em>Give it the zoomies.</em>
+</h2>
+<p>Start with one host, one pool and a workflow you trust.</p>
+<div class="hero-actions">
+<a class="button" href="{{ 'quickstart/' | url }}">Run your first job <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+<a class="text-link" href="{{ 'start-here/' | url }}">Find your way around <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M4 12h16m-6-6 6 6-6 6"/>
+</svg>
+</a>
+</div>
+<p class="closing-cloud">Would you rather not run the controller? <a href="https://cloud.zoomies.sh/signup?start=1">Start a Zoomies Cloud trial</a>.</p>
+</div>
+<div class="closing-terminal">
+<div class="tiny-label">Quick start</div>
+<div class="command">
+<span class="command-dollar">$</span>
+<code>curl -fsSL https://zoomies.sh/install.sh | sh</code>
+<button class="icon-button" data-copy="curl -fsSL https://zoomies.sh/install.sh | sh" aria-label="Copy installer command">
+<svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<rect x="8" y="8" width="12" height="13" rx="2"/>
+<path d="M15 8V3H3v13h5"/>
+</svg>
+</button>
+<span class="copy-status" role="status">
+</span>
+</div>
+<a href="{{ 'quickstart/#1-install' | url }}">Read the installer before running it <svg class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M5 19 19 5M5 5h14v14"/>
+</svg>
+</a>
+<p>One binary. Your hardware. Let’s get moving.</p>
+</div>
+</section>

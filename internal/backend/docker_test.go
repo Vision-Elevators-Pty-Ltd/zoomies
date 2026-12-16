@@ -2,6 +2,8 @@ package backend
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -537,7 +539,7 @@ func TestTheProbeCarriesTheMachineTheDaemonIsOn(t *testing.T) {
 		"GET " + v + "/_ping":   func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("OK")) },
 		"GET " + v + "/version": func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, VersionInfo{Version: "27.1.1"}) },
 		"GET " + v + "/info": func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, 200, SystemInfo{ServerVersion: "27.1.1", NCPU: 64, MemTotal: 274_877_906_944})
+			writeJSON(w, 200, SystemInfo{ServerVersion: "27.1.1", NCPU: 64, MemTotal: 274_877_906_944, OSType: "linux", Architecture: "aarch64"})
 		},
 	})
 
@@ -547,6 +549,9 @@ func TestTheProbeCarriesTheMachineTheDaemonIsOn(t *testing.T) {
 		t.Fatalf("cpus = %d, want the 64 the daemon reported", info.CPUs)
 	}
 	// 256 GiB in megabytes, because that is the unit the host row speaks in.
+	if info.OS != "linux" || info.Arch != "arm64" {
+		t.Fatalf("platform = %s/%s, want the linux/arm64 the daemon reported (aarch64 read as arm64)", info.OS, info.Arch)
+	}
 	if info.MemoryMB != 262_144 {
 		t.Fatalf("memory = %d MB, want 262144", info.MemoryMB)
 	}
@@ -565,8 +570,8 @@ func TestTheProbeSaysNothingAboutAMachineTheDaemonDidNotDescribe(t *testing.T) {
 
 	info := dockerBackendFor(t, f, DockerOptions{}).Probe(context.Background())
 
-	if info.CPUs != 0 || info.MemoryMB != 0 {
-		t.Fatalf("info = %d cpus, %d MB; nothing said must stay nothing", info.CPUs, info.MemoryMB)
+	if info.CPUs != 0 || info.MemoryMB != 0 || info.OS != "" || info.Arch != "" {
+		t.Fatalf("info = %d cpus, %d MB, %q/%q; nothing said must stay nothing", info.CPUs, info.MemoryMB, info.OS, info.Arch)
 	}
 }
 
@@ -745,6 +750,33 @@ func TestDockerListOnlyReturnsOurRunners(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].RunnerID != "run_1" || got[0].Status.Phase != PhaseRunning {
 		t.Fatalf("workloads = %+v", got)
+	}
+}
+
+// A stopped container's exit code comes from an inspect of its own, and that
+// inspect can fail while the list worked: a busy daemon, a deadline. Listed as
+// exited with no code, it read as exit 0, the agent recorded a clean end and
+// never looked again, so a runner killed for memory was filed as a finished job.
+func TestDockerListDoesNotCallAStoppedContainerExitedWhenItsInspectFails(t *testing.T) {
+	f := newFakeEngine(t, map[string]http.HandlerFunc{
+		"GET " + v + "/containers/json": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 200, []ContainerSummary{{
+				ID: "c1", State: "exited",
+				Labels: map[string]string{LabelRole: roleRunner, LabelName: "runner-1", LabelRunnerID: "run_1"},
+			}})
+		},
+		"GET " + v + "/containers/c1/json": func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 500, map[string]string{"message": "the daemon is busy"})
+		},
+	})
+	b := dockerBackendFor(t, f, DockerOptions{})
+
+	got, err := b.List(context.Background())
+	if err != nil || len(got) != 1 {
+		t.Fatalf("list = %+v, %v", got, err)
+	}
+	if p := got[0].Status.Phase; p == PhaseExited || p == PhaseFailed {
+		t.Fatalf("phase = %q with exit code %d, from a container whose exit code nobody read", p, got[0].Status.ExitCode)
 	}
 }
 
@@ -1262,6 +1294,7 @@ func TestAConflictOverTheRunnersNameStillRemovesTheSidecarThisCreateStarted(t *t
 // to become inspectable, adopts it, and binds the runner to it. No container is
 // removed at any point, and nobody is sent after a duplicate agent.
 func TestASlowSidecarCreateIsAdoptedByTheAgentsRetryRatherThanFailedAsAConflict(t *testing.T) {
+	t.Parallel()
 	const sidecarID = "446231582fb9a5d3c2e1f0b9a8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9"
 	const runnerID = "7c2b4d6e8f0a2c4e6f8a0b2d4f6a8c0e2f4a6b8d0c2e4f6a8b0d2c4e6f8a0b2d"
 	spec := jitSpec()
@@ -1711,6 +1744,86 @@ func TestTheExternalsFillScriptWritesTheMarkerOnlyAfterACompleteCopy(t *testing.
 	}
 }
 
+// A job in a container: block runs the node it finds at /__e inside the job's
+// own image, and the runner mounts this same volume over its own externals
+// (it takes every volume of its docker-in-docker sidecar). So the volume has to
+// keep the image's wrapper, or the runner never loads the cache redirect and a
+// pool's cache service sits unused. In a job's image the wrapper passes straight
+// through to the real node beside it, because the variable it looks for is not
+// set there. The exception is a wrapper that is a shell script, which an image
+// built before the wrapper became a program holds: it needs a shell that a
+// minimal job image may not have, so the real node goes back where it stands.
+func TestTheExternalsFillKeepsTheWrapperTheRunnerStartsItsActionsWith(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fill script runs in a Linux container")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	image, vol := t.TempDir(), t.TempDir()
+	write := func(path, content string) {
+		t.Helper()
+		full := filepath.Join(image, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What runner-node-wrap.sh leaves: the wrapper where node was, the real
+	// binary beside it, and the Alpine nodes untouched. node20 has the program
+	// the image builds today (an ELF header here), node24 the shell script an
+	// older image built.
+	write("node20/bin/node", "\x7fELF wrapper program")
+	write("node20/bin/node.real", "real node20")
+	write("node24/bin/node", "#!/bin/sh\nexec \"$0.real\" \"$@\"\n")
+	write("node24/bin/node.real", "real node24")
+	write("node20_alpine/bin/node", "alpine")
+	script := strings.ReplaceAll(strings.ReplaceAll(externalsFillScript, RunnerExternalsMount, image), externalsFillMount, vol)
+	if out, err := exec.Command("sh", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("fill: %v\n%s", err, out)
+	}
+	// The runner mounts this volume over its own externals, so the wrapper has to
+	// survive the fill or the cache service never sees a call.
+	if got, err := os.ReadFile(filepath.Join(vol, "node20", "bin", "node")); err != nil || string(got) != "\x7fELF wrapper program" {
+		t.Errorf("node20/bin/node in the volume = %q (%v), want the wrapper program kept", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(vol, "node20", "bin", "node.real")); err != nil || string(got) != "real node20" {
+		t.Errorf("node20/bin/node.real in the volume = %q (%v), want the real node beside the wrapper", got, err)
+	}
+	// A wrapper that is a script needs its shell in the job's image, so the real
+	// node goes back where it stands.
+	if got, err := os.ReadFile(filepath.Join(vol, "node24", "bin", "node")); err != nil || string(got) != "real node24" {
+		t.Errorf("node24/bin/node in the volume = %q (%v), want the real node where a script wrapper stood", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(vol, "node24", "bin", "node.real")); !os.IsNotExist(err) {
+		t.Errorf("node24/bin/node.real was left in the volume: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(vol, "node20_alpine", "bin", "node")); string(got) != "alpine" {
+		t.Errorf("the Alpine node was changed: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(vol, externalsMarker)); err != nil {
+		t.Errorf("a complete fill has no marker: %v", err)
+	}
+	// The runner's own copy, in the image, is untouched: only the volume changes.
+	if got, _ := os.ReadFile(filepath.Join(image, "node24", "bin", "node")); !strings.HasPrefix(string(got), "#!") {
+		t.Errorf("the image's own node was changed: %q", got)
+	}
+}
+
+// A volume that already has its marker is never filled again, so a change to what
+// a fill writes has to change the volume's name, or every host keeps the volume
+// the old fill made for as long as the image does. This is the name the fill that
+// put the real node over the wrapper gave, for the same digest.
+func TestExternalsVolumesFilledByAnEarlierFillAreNotReused(t *testing.T) {
+	sum := sha256.Sum256([]byte("sha256:aaa"))
+	earlier := "zoomies-externals-" + hex.EncodeToString(sum[:])[:16]
+	if got := externalsVolumeName("runner@sha256:aaa", "sha256:aaa"); got == earlier {
+		t.Fatalf("the volume is still named %s, which an earlier fill already filled without the wrapper", got)
+	}
+}
+
 // A runtime that answers an existing volume's name with a conflict, rather
 // than with the volume as Docker does, still has the volume: the fill goes on
 // instead of caching a failure after every agent restart.
@@ -1893,5 +2006,48 @@ func TestAPoolsSidecarImageBeatsTheHostsAndEmptyFollowsIt(t *testing.T) {
 		if got := b.sidecarImage(Spec{DinDImage: tc.pool}); got != tc.want {
 			t.Errorf("%s: sidecar image = %q, want %q", name, got, tc.want)
 		}
+	}
+}
+
+// A background preparation pulls a tag to catch it up with its registry. An
+// image the daemon built itself has no repository digest and no registry to
+// catch up with, so the pull can only fail: it is identified and left alone.
+// A pulled image is still pulled, and an absent one is still fetched.
+func TestPrewarmLeavesALocallyBuiltImageAlone(t *testing.T) {
+	const digest = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	for _, tc := range []struct {
+		name      string
+		present   bool
+		repo      []string
+		wantPulls int
+	}{
+		{"built here", true, nil, 0},
+		{"pulled from a registry", true, []string{"ghcr.io/acme/runner@" + digest}, 1},
+		{"absent", false, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pulls := 0
+			f := newFakeEngine(t, map[string]http.HandlerFunc{
+				"GET " + v + "/images/{ref...}": func(w http.ResponseWriter, r *http.Request) {
+					if !tc.present && pulls == 0 {
+						writeJSON(w, http.StatusNotFound, map[string]string{"message": "No such image"})
+						return
+					}
+					writeJSON(w, http.StatusOK, map[string]any{"Id": digest, "RepoDigests": tc.repo})
+				},
+				"POST " + v + "/images/create": func(w http.ResponseWriter, r *http.Request) {
+					pulls++
+					_, _ = w.Write([]byte("{}\n"))
+				},
+			})
+			b := dockerBackendFor(t, f, DockerOptions{})
+			got, err := b.PrewarmImage(context.Background(), "edi-runner:2.338.2", store.PullAlways)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pulls != tc.wantPulls || got != digest {
+				t.Fatalf("pulls = %d, digest %q; want %d pulls and %q", pulls, got, tc.wantPulls, digest)
+			}
+		})
 	}
 }

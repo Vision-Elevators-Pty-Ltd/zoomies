@@ -23,7 +23,9 @@ type EliRepairPolicy struct {
 	AskFirst       bool   `json:"ask_first"`
 	Automatic      bool   `json:"automatic"`
 	AllowWorkflows bool   `json:"allow_workflows"`
-	DailyLimit     int    `json:"daily_limit"`
+	// UpdatedAt is the policy revision a durable watch records when it is
+	// admitted. It is internal because the policy response has never carried it.
+	UpdatedAt time.Time `json:"-"`
 }
 type EliRepairStep struct {
 	InputTokens       int    `json:"input_tokens"`
@@ -72,12 +74,14 @@ type EliRepairCase struct {
 // whatever lives here survives each stage without a second write path. A row
 // made before Case existed has none, and every reader has to cope with that.
 type EliRepairDetails struct {
-	Model       string          `json:"model"`
-	Stage       string          `json:"stage"`
-	FailureCode string          `json:"failure_code,omitempty"`
-	SourceBytes int             `json:"source_bytes"`
-	Steps       []EliRepairStep `json:"steps"`
-	Case        *EliRepairCase  `json:"case,omitempty"`
+	Summary      string          `json:"summary,omitempty"`
+	ChangedFiles []string        `json:"changed_files,omitempty"`
+	Model        string          `json:"model"`
+	Stage        string          `json:"stage"`
+	FailureCode  string          `json:"failure_code,omitempty"`
+	SourceBytes  int             `json:"source_bytes"`
+	Steps        []EliRepairStep `json:"steps"`
+	Case         *EliRepairCase  `json:"case,omitempty"`
 }
 type EliRepair struct {
 	Details        EliRepairDetails `json:"details"`
@@ -101,8 +105,11 @@ type EliRepair struct {
 	State          string           `json:"state"`
 	Message        string           `json:"message"`
 	CommentID      int64            `json:"comment_id"`
-	CreatedAt      time.Time        `json:"created_at"`
-	UpdatedAt      time.Time        `json:"updated_at"`
+	// WatchID is the explicit durable watch that authorised this attempt. It is
+	// empty for the legacy one-attempt automatic mode, which has no watch.
+	WatchID   string    `json:"watch_id,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 func (s *Store) SetEliIdentity(ctx context.Context, in EliIdentity) error {
@@ -170,15 +177,12 @@ func (s *Store) DeleteEliIdentity(ctx context.Context, userID string) error {
 	return err
 }
 func (s *Store) SetEliRepairPolicy(ctx context.Context, p EliRepairPolicy) error {
-	if p.DailyLimit < 1 || p.DailyLimit > 50 {
-		return ErrConflict
-	}
-	_, err := s.exec(ctx, `INSERT INTO eli_repair_policies(repo,installation_id,provider_id,enabled,automatic,ask_first,allow_workflows,daily_limit,updated_at) VALUES(?,?,NULLIF(?,''),?,?,?,?,?,?)
- ON CONFLICT(repo) DO UPDATE SET installation_id=excluded.installation_id,provider_id=excluded.provider_id,enabled=excluded.enabled,automatic=excluded.automatic,ask_first=excluded.ask_first,allow_workflows=excluded.allow_workflows,daily_limit=excluded.daily_limit,updated_at=excluded.updated_at`, p.Repo, p.InstallationID, p.ProviderID, boolInt(p.Enabled), boolInt(p.Automatic), boolInt(p.AskFirst), boolInt(p.AllowWorkflows), p.DailyLimit, ms(s.Now()))
+	_, err := s.exec(ctx, `INSERT INTO eli_repair_policies(repo,installation_id,provider_id,enabled,automatic,ask_first,allow_workflows,updated_at) VALUES(?,?,NULLIF(?,''),?,?,?,?,?)
+ ON CONFLICT(repo) DO UPDATE SET installation_id=excluded.installation_id,provider_id=excluded.provider_id,enabled=excluded.enabled,automatic=excluded.automatic,ask_first=excluded.ask_first,allow_workflows=excluded.allow_workflows,updated_at=excluded.updated_at`, p.Repo, p.InstallationID, p.ProviderID, boolInt(p.Enabled), boolInt(p.Automatic), boolInt(p.AskFirst), boolInt(p.AllowWorkflows), ms(s.Now()))
 	return wrapWrite(err)
 }
 
-var eliRepairPoliciesQuery = hot(`SELECT repo,installation_id,COALESCE(provider_id,''),enabled,automatic,ask_first,allow_workflows,daily_limit FROM eli_repair_policies ORDER BY repo`)
+var eliRepairPoliciesQuery = hot(`SELECT repo,installation_id,COALESCE(provider_id,''),enabled,automatic,ask_first,allow_workflows,updated_at FROM eli_repair_policies ORDER BY repo`)
 
 func (s *Store) EliRepairPolicies(ctx context.Context) ([]EliRepairPolicy, error) {
 	rows, err := s.hotRead().Query(ctx, eliRepairPoliciesQuery)
@@ -189,22 +193,24 @@ func (s *Store) EliRepairPolicies(ctx context.Context) ([]EliRepairPolicy, error
 	out := []EliRepairPolicy{}
 	for rows.Next() {
 		var p EliRepairPolicy
-		if err := rows.Scan(&p.Repo, &p.InstallationID, &p.ProviderID, &p.Enabled, &p.Automatic, &p.AskFirst, &p.AllowWorkflows, &p.DailyLimit); err != nil {
+		var updated int64
+		if err := rows.Scan(&p.Repo, &p.InstallationID, &p.ProviderID, &p.Enabled, &p.Automatic, &p.AskFirst, &p.AllowWorkflows, &updated); err != nil {
 			return nil, err
 		}
+		p.UpdatedAt = at(updated)
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
-const eliRepairCols = `id,dedup_key,installation_id,repo,pull_number,job_id,run_id,head_sha,commit_sha,user_id,github_user_id,github_login,provider_id,trigger,requester_admin,instruction,state,message,comment_id,published_at,created_at,updated_at,details`
+const eliRepairCols = `id,dedup_key,installation_id,repo,pull_number,job_id,run_id,head_sha,commit_sha,user_id,github_user_id,github_login,provider_id,trigger,requester_admin,instruction,state,message,comment_id,published_at,created_at,updated_at,details,watch_id`
 
 func scanEliRepair(row interface{ Scan(...any) error }) (*EliRepair, error) {
 	var v EliRepair
 	var created, updated int64
 	var published sql.NullInt64
 	var details string
-	err := row.Scan(&v.ID, &v.DedupKey, &v.InstallationID, &v.Repo, &v.PullNumber, &v.JobID, &v.RunID, &v.HeadSHA, &v.CommitSHA, &v.UserID, &v.GitHubUserID, &v.GitHubLogin, &v.ProviderID, &v.Trigger, &v.RequesterAdmin, &v.Instruction, &v.State, &v.Message, &v.CommentID, &published, &created, &updated, &details)
+	err := row.Scan(&v.ID, &v.DedupKey, &v.InstallationID, &v.Repo, &v.PullNumber, &v.JobID, &v.RunID, &v.HeadSHA, &v.CommitSHA, &v.UserID, &v.GitHubUserID, &v.GitHubLogin, &v.ProviderID, &v.Trigger, &v.RequesterAdmin, &v.Instruction, &v.State, &v.Message, &v.CommentID, &published, &created, &updated, &details, &v.WatchID)
 	if err == nil {
 		err = json.Unmarshal([]byte(details), &v.Details)
 	}
@@ -233,8 +239,8 @@ func (s *Store) GetEliRepair(ctx context.Context, id, ownerID string, scoped boo
 	return r, nil
 }
 
-// Admission and deduplication share the writer transaction, so a webhook burst cannot outrun the budget.
-func (s *Store) EnqueueEliRepair(ctx context.Context, r *EliRepair, limit int) (bool, error) {
+// Deduplication happens in the writer transaction, so a webhook burst cannot enqueue the same repair twice.
+func (s *Store) EnqueueEliRepair(ctx context.Context, r *EliRepair) (bool, error) {
 	added := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var existing string
@@ -281,26 +287,11 @@ func (s *Store) EnqueueEliRepair(ctx context.Context, r *EliRepair, limit int) (
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM eli_repairs WHERE repo=? AND created_at>=?`, r.Repo, ms(s.Now().Add(-24*time.Hour))).Scan(&count); err != nil {
-			return err
-		}
-		if limit < 1 || count >= limit {
-			return ErrEliRepoBudget
-		}
-		if r.UserID != "" {
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM eli_repairs WHERE user_id=? AND created_at>=?`, r.UserID, ms(s.Now().Add(-24*time.Hour))).Scan(&count); err != nil {
-				return err
-			}
-			if count >= EliPersonDailyLimit {
-				return ErrEliPersonBudget
-			}
-		}
 		r.ID = NewID(PrefixEliRepair)
 		r.State = "queued"
 		r.CreatedAt = s.Now()
 		r.UpdatedAt = r.CreatedAt
-		_, err = tx.ExecContext(ctx, `INSERT INTO eli_repairs (`+eliRepairCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, r.ID, r.DedupKey, r.InstallationID, r.Repo, r.PullNumber, r.JobID, r.RunID, r.HeadSHA, r.CommitSHA, r.UserID, r.GitHubUserID, r.GitHubLogin, r.ProviderID, r.Trigger, boolInt(r.RequesterAdmin), r.Instruction, r.State, r.Message, r.CommentID, msp(r.PublishedAt), ms(r.CreatedAt), ms(r.UpdatedAt), repairDetailsJSON(r.Details))
+		_, err = tx.ExecContext(ctx, `INSERT INTO eli_repairs (`+eliRepairCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, r.ID, r.DedupKey, r.InstallationID, r.Repo, r.PullNumber, r.JobID, r.RunID, r.HeadSHA, r.CommitSHA, r.UserID, r.GitHubUserID, r.GitHubLogin, r.ProviderID, r.Trigger, boolInt(r.RequesterAdmin), r.Instruction, r.State, r.Message, r.CommentID, msp(r.PublishedAt), ms(r.CreatedAt), ms(r.UpdatedAt), repairDetailsJSON(r.Details), r.WatchID)
 		added = err == nil
 		return err
 	})
@@ -313,9 +304,50 @@ func (s *Store) NextEliRepair(ctx context.Context) (*EliRepair, error) {
 	}
 	return r, err
 }
+
+// Lifecycle writes leave comment delivery metadata to SetEliRepairComment.
 func (s *Store) SaveEliRepair(ctx context.Context, r *EliRepair) error {
 	r.UpdatedAt = s.Now()
-	_, err := s.exec(ctx, `UPDATE eli_repairs SET pull_number=?,head_sha=?,commit_sha=?,user_id=?,provider_id=?,state=?,message=?,comment_id=?,published_at=?,updated_at=?,details=? WHERE id=?`, r.PullNumber, r.HeadSHA, r.CommitSHA, r.UserID, r.ProviderID, r.State, r.Message, r.CommentID, msp(r.PublishedAt), ms(r.UpdatedAt), repairDetailsJSON(r.Details), r.ID)
+	_, err := s.exec(ctx, `UPDATE eli_repairs SET pull_number=?,head_sha=?,commit_sha=?,user_id=?,provider_id=?,state=?,message=?,published_at=?,updated_at=?,details=?,watch_id=? WHERE id=?`, r.PullNumber, r.HeadSHA, r.CommitSHA, r.UserID, r.ProviderID, r.State, r.Message, msp(r.PublishedAt), ms(r.UpdatedAt), repairDetailsJSON(r.Details), r.WatchID, r.ID)
+	return err
+}
+
+// SettleEliRepair records that a finished repair no longer needs anyone: its
+// pull request closed, moved to a newer commit or now passes its checks. It
+// becomes superseded, which is the state the page already reads as "no longer
+// needed", with the code saying which of the three it was, and it reports
+// whether this call made the change.
+//
+// seen is the row as it was read before GitHub was asked. A person can ask for
+// the repair again in that time, which puts the same row back in the queue, so
+// the write is refused unless the row still is what was read: an answer about
+// the old attempt must not take the new one out of the queue.
+func (s *Store) SettleEliRepair(ctx context.Context, seen *EliRepair, code, message string) (bool, error) {
+	settled := false
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		now, err := scanEliRepair(tx.QueryRowContext(ctx, `SELECT `+eliRepairCols+` FROM eli_repairs WHERE id=?`, seen.ID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if now.State != seen.State || !now.UpdatedAt.Equal(seen.UpdatedAt) {
+			return nil
+		}
+		now.Details.FailureCode = code
+		_, err = tx.ExecContext(ctx, `UPDATE eli_repairs SET state='superseded',message=?,details=?,updated_at=? WHERE id=?`,
+			message, repairDetailsJSON(now.Details), ms(s.Now()), seen.ID)
+		settled = err == nil
+		return err
+	})
+	return settled, err
+}
+
+// Comment delivery can finish after the check observer has settled the repair.
+// Neither side may replace the other's fields or restart the polling interval.
+func (s *Store) SetEliRepairComment(ctx context.Context, id string, commentID int64) error {
+	_, err := s.exec(ctx, `UPDATE eli_repairs SET comment_id=? WHERE id=?`, commentID, id)
 	return err
 }
 

@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eyupio/zoomies/internal/naming"
 	"github.com/eyupio/zoomies/internal/store"
 )
 
@@ -67,6 +69,12 @@ const (
 	// the entrypoint adds to the image's trust store. It is set only when the
 	// host has agent.extra_ca_file.
 	EnvExtraCAFile = "ZOOMIES_EXTRA_CA_FILE"
+	// EnvCacheServiceURL is the address, inside the runner, of the host's cache
+	// service. The runner image's node wrapper (deploy/node-wrapper.go)
+	// is what reads it, so the name is a contract with that script and a test
+	// holds the two together. It is set only for a pool that turned its cache
+	// service on, and only when this host started one.
+	EnvCacheServiceURL = "ZOOMIES_CACHE_SERVICE_URL"
 
 	// EnvUpstreamJITConfig is the name actions/runner itself understands. It is
 	// set alongside EnvJITConfig so that an operator can point a pool at a
@@ -281,7 +289,13 @@ type DockerOptions struct {
 	// SharedDirProblem is why there is no SharedDir, when there is a reason
 	// an operator can act on; Probe reports it so the Hosts page can.
 	SharedDirProblem string
-	Logger           *slog.Logger
+	// RegistryMirror keeps the public Docker Hub images this host's sidecars pull
+	// (agent.registry_mirror.enabled), and RegistryMirrorMaxBytes bounds what it
+	// keeps (agent.registry_mirror.max_bytes; zero is the default). Off changes
+	// nothing.
+	RegistryMirror         bool
+	RegistryMirrorMaxBytes int64
+	Logger                 *slog.Logger
 }
 
 // ExtraCADir is where the extra CA bundle is mounted inside a runner and its
@@ -338,7 +352,7 @@ type DockerBackend struct {
 	workDir string
 	pull    PullPolicy
 	dind    string
-	auth    string
+	creds   registryCredentials
 	extraCA string
 	// sharedDir is DockerOptions.SharedDir, and sharedProblem its
 	// SharedDirProblem.
@@ -348,6 +362,16 @@ type DockerBackend struct {
 	// because it cannot write to it; see prepareCacheDirs.
 	toolCacheMu      sync.Mutex
 	toolCacheProblem string
+	// cacheSvcs runs the pool cache services runners are pointed at.
+	cacheSvcs     *cacheServices
+	cacheGate     sync.Mutex
+	cachePeers    []*DockerBackend
+	cacheBusy     int
+	cachePolicies []CachePolicy
+	cacheStorage  []CacheStorage
+	// regMirror is the host's registry mirror, which the sidecars that run the
+	// default image are pointed at; nothing when it is off.
+	regMirror *registryMirror
 	// externalsMu guards the maps below. Each externals volume has a lock of
 	// its own, so a fill blocks only the runners waiting for that volume.
 	// externalsReady is every volume filled and checked by this agent, and
@@ -362,7 +386,17 @@ type DockerBackend struct {
 	// only: a restart forgets it, which is safe because the runners being
 	// created when the agent stopped stopped with it.
 	externalsHanded map[string]time.Time
-	log             *slog.Logger
+	// images is what this agent has prepared, which is the whole of what
+	// SweepImages may clear superseded images from, and imagesSince is when the
+	// backend started, so that a fresh agent sweeps nothing for imageHandoff.
+	images imageLedger
+	// oomKills is the memory kills the kernel counted in each container while
+	// it ran; procRoot and cgroupRoot are where it reads them, for a test.
+	oomKills    oomKillLedger
+	procRoot    string
+	cgroupRoot  string
+	imagesSince time.Time
+	log         *slog.Logger
 	// nameRelease is how long a create waits for the daemon to release a name
 	// whose container has gone. A field rather than the constant so a test can
 	// exercise the wait without spending it.
@@ -401,6 +435,13 @@ var (
 	_ MemoryUpdater = (*PodmanBackend)(nil)
 )
 
+// The heartbeat reports cache service figures through this, found by the same
+// kind of assertion, so a method that drifted would drop the block silently.
+var (
+	_ CacheStatser = (*DockerBackend)(nil)
+	_ CacheStatser = (*PodmanBackend)(nil)
+)
+
 // NewDocker builds a Docker backend. It does not contact the daemon: a host
 // where Docker is not running must still be able to start an agent and report
 // the backend as unavailable, which is what Probe is for.
@@ -434,14 +475,14 @@ func newContainerBackend(opts DockerOptions, fl flavor, detect func() []string, 
 		dind = DefaultDinDImage
 	}
 
-	return &DockerBackend{
+	b := &DockerBackend{
 		api:     api,
 		fl:      fl,
 		network: strings.TrimSpace(opts.Network),
 		workDir: strings.TrimSpace(opts.WorkDir),
 		pull:    pull,
 		dind:    dind,
-		auth:    opts.RegistryAuth,
+		creds:   newRegistryCredentials(opts.RegistryAuth),
 		extraCA: strings.TrimSpace(opts.ExtraCAFile),
 
 		sharedDir:     strings.TrimSpace(opts.SharedDir),
@@ -451,7 +492,72 @@ func newContainerBackend(opts DockerOptions, fl flavor, detect func() []string, 
 		nameRelease: nameReleaseBudget,
 		nameSettle:  nameSettleBudget,
 		removalWait: removalWaitBudget,
-	}, nil
+
+		imagesSince: time.Now(),
+	}
+	b.cacheSvcs = newCacheServices(b.sharedDir, b.sharedProblem, b.log, api.NetworkGateway)
+	b.regMirror = newRegistryMirror(registryMirrorOptions{
+		Enabled: opts.RegistryMirror, MaxBytes: opts.RegistryMirrorMaxBytes,
+		SharedDir: b.sharedDir, SharedProblem: b.sharedProblem,
+		Log: b.log, Gateway: api.NetworkGateway,
+		HostImageCustom: dind != DefaultDinDImage,
+	})
+	return b, nil
+}
+
+// Close stops what this backend runs on the host for its runners, which is the
+// cache services and the registry mirror. It does not touch a runner: those
+// outlive the agent by design.
+func (b *DockerBackend) Close() {
+	b.cacheSvcs.close()
+	b.regMirror.close()
+}
+
+// registryMirrorFor returns the address of the host's registry mirror for a
+// sidecar that will run image on network, or "" when it is not to be offered.
+//
+// Only the default sidecar image is offered it. A custom image, from
+// agent.dind_image or the pool's own dind_image, is where an operator keeps a
+// daemon.json of their own, and a daemon that is given a mirror in two places
+// does not start, so a pool that has taken the sidecar over is left as it made
+// it. The mirror is only an accelerator, so nothing here fails a create.
+func (b *DockerBackend) registryMirrorFor(ctx context.Context, image, network string) string {
+	if image != DefaultDinDImage {
+		return ""
+	}
+	return b.regMirror.urlFor(ctx, network)
+}
+
+// CacheStats is what this backend's cache services have done, by pool.
+func (b *DockerBackend) CacheStats() []CacheStats {
+	out := b.cacheSvcs.stats()
+	b.cacheGate.Lock()
+	defer b.cacheGate.Unlock()
+	for _, storage := range b.cacheStorage {
+		found := false
+		for i := range out {
+			if out[i].PoolID == storage.PoolID {
+				out[i].Storage = &storage
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, CacheStats{PoolID: storage.PoolID, Storage: &storage})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PoolID < out[j].PoolID })
+	return out
+}
+
+// RegistryMirrorReport is what this host's registry mirror has done, holds and
+// has wrong with it, or nil while it is off. A backend that cannot run a
+// docker-in-docker sidecar has no mirror to be on, whatever the settings say.
+func (b *DockerBackend) RegistryMirrorReport() *RegistryMirrorReport {
+	if !b.fl.supportsDinD {
+		return nil
+	}
+	return b.regMirror.report()
 }
 
 // Kind identifies the implementation.
@@ -497,6 +603,10 @@ func (b *DockerBackend) Probe(ctx context.Context) Info {
 		if sys.MemTotal > 0 {
 			info.MemoryMB = sys.MemTotal / (1 << 20)
 		}
+		// The platform its containers run as, which is what a runner started
+		// through it registers as: a Linux container on a Mac is linux.
+		info.OS = strings.ToLower(strings.TrimSpace(sys.OSType))
+		info.Arch = naming.NormalizeArch(sys.Architecture)
 		// What the daemon can enforce, in its own words. Rootless Docker on a
 		// host that delegates only memory and pids to the user -- the default
 		// on Debian and Ubuntu -- says so here, and a CPU quota sent to it
@@ -589,6 +699,14 @@ type containerOptions struct {
 	// ToolFarmDir is the host folder holding this runner's own tool cache,
 	// bound at RunnerToolCacheMount; it is set whenever ToolCacheDir is.
 	ToolFarmDir string
+	// CacheServiceURL is the address, as the runner reaches it, of the cache
+	// service this runner's pool is offered; empty when there is none.
+	CacheServiceURL string
+	// RegistryMirrorURL is the address, as the docker-in-docker sidecar reaches
+	// it, of this host's registry mirror; empty when the mirror is off or this
+	// sidecar is not to be given it (see registryMirrorFor). It is only used
+	// when building a sidecar config.
+	RegistryMirrorURL string
 	// SharedSlice is the systemd slice a shared-limit docker-in-docker pair is
 	// created under, both halves of it; empty for every other runner.
 	SharedSlice string
@@ -617,20 +735,30 @@ func extraCABind(fl flavor, source string) string {
 // it may carry eight runners, not four because half of them brought a daemon.
 // The scheduler charges one share for the pair to match.
 //
+// A typed limit the pool says is the pair's (PairSize) is split by the daemon's
+// share like a slot, and the scheduler charges it once
+// (store.Resources.SplitsTypedCPU).
+//
 // Anything else -- a spec from a controller that says nothing about where its
 // limits came from -- is treated as typed, which is what such a spec has always
 // meant and leaves an older fleet exactly as it was.
 func pairLimits(spec Spec) (runner, daemon store.Resources) {
-	if spec.ResourcesSource != store.AllocationFromHost {
-		return spec.Resources, spec.Resources
+	shares := store.Resources{
+		CPUs: spec.Resources.CPUs, MemoryMB: spec.Resources.MemoryMB,
+		DaemonSharePercent: spec.DaemonSharePercent, DaemonCPUSharePercent: spec.DaemonCPUSharePercent, DaemonMemorySharePercent: spec.DaemonMemorySharePercent,
+		PairSize: spec.PairSize,
 	}
+	fromHost := spec.ResourcesSource == store.AllocationFromHost
+	// A field goes whole to both halves where the pool typed it, or where nothing
+	// came from the host, unless the pool says it is the pair's: only a slot the
+	// host decided, or a typed figure that is the pair's, is divided.
+	cpuWhole := (!fromHost || spec.CPUTyped) && !shares.SplitsTypedCPU()
+	memoryWhole := (!fromHost || spec.MemoryTyped) && !shares.SplitsTypedMemory()
 	runner, daemon = spec.Resources.SplitWithDaemonShares(spec.DaemonShares())
-	// A field the pool typed goes whole to both halves, as it does when nothing came
-	// from the host: only what the host decided is a slot to divide.
-	if spec.CPUTyped {
+	if cpuWhole {
 		runner.CPUs, daemon.CPUs = spec.Resources.CPUs, spec.Resources.CPUs
 	}
-	if spec.MemoryTyped {
+	if memoryWhole {
 		runner.MemoryMB, daemon.MemoryMB = spec.Resources.MemoryMB, spec.Resources.MemoryMB
 	}
 	return runner, daemon
@@ -692,8 +820,8 @@ func buildRunnerConfig(spec Spec, fl flavor, o containerOptions) ContainerCreate
 		// No TTY: a TTY merges stdout and stderr and mangles the log framing,
 		// and nothing is attached to the runner interactively.
 		Tty: false,
-		// The runner treats SIGINT as "finish the current job, then exit", which
-		// is exactly what a drain means.
+		// The runner answers SIGINT by cancelling the job it is running, if any,
+		// and exiting; the entrypoint passes it on (deploy/runner-entrypoint.sh).
 		StopSignal: "SIGINT",
 		HostConfig: &HostConfig{
 			LogConfig: runnerLogConfig(fl),
@@ -827,6 +955,11 @@ func runnerEnv(spec Spec, o containerOptions) []string {
 	for _, k := range keys {
 		env = append(env, k+"="+spec.Env[k])
 	}
+	// After the pool's own variables, so that nothing a pool names can send its
+	// runners to a service this host did not start.
+	if o.CacheServiceURL != "" {
+		env = append(env, EnvCacheServiceURL+"="+o.CacheServiceURL)
+	}
 	// Last, so that a pool's env cannot point the entrypoint somewhere the
 	// mount is not: the daemon keeps the last of a repeated name.
 	if o.ExtraCAFile != "" {
@@ -842,7 +975,10 @@ func runnerEnv(spec Spec, o containerOptions) []string {
 // not the daemon's.
 //
 // The runner reaches this daemon on 127.0.0.1, which proxy-aware clients
-// already exempt from the proxy, so NO_PROXY needs nothing added for it.
+// already exempt from the proxy, so NO_PROXY needs nothing added for it. The
+// host's registry mirror is the exception: it is on the host's private address,
+// which a proxy cannot reach, so when the sidecar goes through a proxy at all the
+// mirror's address is added to its exemptions.
 func dindEnv(spec Spec, o containerOptions) []string {
 	env := []string{"DOCKER_TLS_CERTDIR="}
 	env = append(env, o.ProxyEnv...)
@@ -851,7 +987,66 @@ func dindEnv(spec Spec, o containerOptions) []string {
 			env = append(env, k+"="+v)
 		}
 	}
+	if o.RegistryMirrorURL != "" {
+		env = exemptFromProxy(env, o.RegistryMirrorURL)
+	}
 	return env
+}
+
+// exemptFromProxy adds the host of address to NO_PROXY and no_proxy in env, if
+// env sends the sidecar through a proxy at all, and otherwise returns it as it
+// was: a host with no proxy has nothing to be exempted from, and a pool that
+// switched its proxy off with an empty value has said so.
+//
+// Both spellings are set because the daemon and the tools around it disagree
+// about which they read, and each is written once, replacing what was there: the
+// daemon keeps the last of a repeated name, so a second entry would hide the
+// first. NO_PROXY's value is the one extended when both were set, and a bare
+// host matches any port.
+func exemptFromProxy(env []string, address string) []string {
+	u, err := url.Parse(address)
+	if err != nil || u.Hostname() == "" {
+		return env
+	}
+	var proxied bool
+	var upper, lower string
+	kept := make([]string, 0, len(env)+2)
+	for _, e := range env {
+		k, v, _ := strings.Cut(e, "=")
+		switch k {
+		case "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy":
+			proxied = proxied || v != ""
+		case "NO_PROXY":
+			upper = v
+			continue
+		case "no_proxy":
+			lower = v
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if !proxied {
+		return env
+	}
+	existing := firstNonEmpty(upper, lower)
+	merged := existing
+	if !slices.ContainsFunc(strings.Split(existing, ","), func(entry string) bool { return strings.TrimSpace(entry) == u.Hostname() }) {
+		merged = strings.Trim(existing+","+u.Hostname(), ",")
+	}
+	return append(kept, "NO_PROXY="+merged, "no_proxy="+merged)
+}
+
+// dindCommand is the sidecar's command. It is dockerd, listening on the port the
+// runner reaches it by and on the socket, and, when the host offers its registry
+// mirror to this sidecar, told to pull through it. The daemon falls back to
+// Docker Hub when the mirror does not answer, so naming it can slow a pull down
+// and cannot fail one.
+func dindCommand(o containerOptions) []string {
+	cmd := []string{"dockerd", "--host=tcp://127.0.0.1:2375", "--host=unix:///var/run/docker.sock"}
+	if o.RegistryMirrorURL != "" {
+		cmd = append(cmd, "--registry-mirror="+o.RegistryMirrorURL)
+	}
+	return cmd
 }
 
 // buildDinDConfig assembles the privileged sidecar that gives a pool its own
@@ -882,7 +1077,7 @@ func buildDinDConfig(spec Spec, fl flavor, o containerOptions) ContainerCreateRe
 		Labels:   labels,
 		Tty:      false,
 		Env:      dindEnv(spec, o),
-		Cmd:      []string{"dockerd", "--host=tcp://127.0.0.1:2375", "--host=unix:///var/run/docker.sock"},
+		Cmd:      dindCommand(o),
 		HostConfig: &HostConfig{
 			LogConfig: runnerLogConfig(fl),
 			// A nested daemon needs real privileges; this is the cost of the
@@ -1191,6 +1386,7 @@ func (b *DockerBackend) MemoryUsage(ctx context.Context, container string) (Memo
 		}
 		return MemoryReading{}, fmt.Errorf("backend: reading the memory of container %s: %w", shortID(container), err)
 	}
+	b.noteOOMKills(ctx, container)
 	return MemoryReading{UsageBytes: s.MemoryBytes, LimitBytes: s.MemoryLimit, WorkingSetBytes: s.WorkingSetBytes, SampledAt: time.Now()}, nil
 }
 
@@ -1298,6 +1494,8 @@ func (b *DockerBackend) Create(ctx context.Context, spec Spec) (Handle, error) {
 }
 
 func (b *DockerBackend) CreateWithResult(ctx context.Context, spec Spec) (result CreateResult, createErr error) {
+	endCacheUse := b.beginCacheUse()
+	defer endCacheUse()
 	if err := spec.Validate(); err != nil {
 		return CreateResult{}, err
 	}
@@ -1383,6 +1581,9 @@ func (b *DockerBackend) CreateWithResult(ctx context.Context, spec Spec) (result
 	// can reap it when the network or work directory setup fails first.
 	b.prepareCacheDirs(spec, &opts)
 	b.pruneCacheFor(ctx, spec)
+	// Offered, never required: a host that cannot run the service leaves the
+	// runner on GitHub's cache, as it was before the pool asked for one.
+	opts.CacheServiceURL = b.cacheServiceURL(ctx, spec, network)
 
 	var dindReadyDuration *time.Duration
 	switch spec.DockerMode {
@@ -1402,6 +1603,10 @@ func (b *DockerBackend) CreateWithResult(ctx context.Context, spec Spec) (result
 		} else {
 			opts.ExternalsVolume = vol
 		}
+		// Offered, never required: a host that cannot run the mirror, or a sidecar
+		// that runs an image of the operator's own, pulls from Docker Hub as it did
+		// before.
+		opts.RegistryMirrorURL = b.registryMirrorFor(ctx, dindImage, network)
 		dindStarted := time.Now()
 		dindID, err = b.startDinD(ctx, spec, opts)
 		dindElapsed := time.Since(dindStarted)
@@ -1482,7 +1687,7 @@ func (b *DockerBackend) prepareImage(ctx context.Context, image string, policy s
 	var duration *time.Duration
 	if pull {
 		started := time.Now()
-		if err := b.api.ImagePull(ctx, image, b.auth); err != nil {
+		if err := b.api.ImagePull(ctx, image, b.authFor(image)); err != nil {
 			return "", "", false, nil, imageErr(fmt.Errorf("backend: pulling %s: %w", image, err))
 		}
 		d := time.Since(started)
@@ -1495,6 +1700,7 @@ func (b *DockerBackend) prepareImage(ctx context.Context, image string, policy s
 	if digest == "" {
 		return "", "", pull, duration, imageErr(fmt.Errorf("backend: image %s has no immutable digest", image))
 	}
+	b.noteImage(image, digest)
 	return createRef, digest, pull, duration, nil
 }
 
@@ -1610,8 +1816,20 @@ func (b *DockerBackend) cleanupFailedCreate(ctx context.Context, spec Spec, caus
 
 // ensureImage applies the pull policy.
 func (b *DockerBackend) ensureImage(ctx context.Context, image string) (bool, error) {
+	pulled, err := b.applyPullPolicy(ctx, image)
+	if err != nil {
+		return false, err
+	}
+	// The sidecar is an image this agent prepared like any other; its digest is
+	// best effort, because a daemon that cannot say only makes the sweep wait.
+	_, digest, _ := b.api.ImageIdentity(ctx, image)
+	b.noteImage(image, digest)
+	return pulled, nil
+}
+
+func (b *DockerBackend) applyPullPolicy(ctx context.Context, image string) (bool, error) {
 	if b.pull == PullAlways {
-		if err := b.api.ImagePull(ctx, image, b.auth); err != nil {
+		if err := b.api.ImagePull(ctx, image, b.authFor(image)); err != nil {
 			return false, imageErr(fmt.Errorf("backend: pulling %s: %w", image, err))
 		}
 		return true, nil
@@ -1627,15 +1845,32 @@ func (b *DockerBackend) ensureImage(ctx context.Context, image string) (bool, er
 	if b.pull == PullNever {
 		return false, imageErr(fmt.Errorf("backend: image %s is not on this host and the pull policy is %q; pull it here first (docker pull %s) or set the pull policy to if-missing", image, b.pull, image))
 	}
-	if err := b.api.ImagePull(ctx, image, b.auth); err != nil {
+	if err := b.api.ImagePull(ctx, image, b.authFor(image)); err != nil {
 		return false, imageErr(fmt.Errorf("backend: pulling %s: %w", image, err))
 	}
 	return true, nil
 }
 
 func (b *DockerBackend) PrewarmImage(ctx context.Context, image string, policy store.PullPolicy) (string, error) {
+	endCacheUse := b.beginCacheUse()
+	defer endCacheUse()
 	if policy == store.PullPinnedOnly && !isDigestImageReference(image) {
 		return "", fmt.Errorf("backend: pinned-only requires an image digest")
+	}
+	// A background preparation pulls a tag to catch it up with its registry
+	// (the controller's prewarmPullPolicy). An image the daemon built itself,
+	// which has no repository digest, has no registry to catch up with: the
+	// pull can only fail, and does every time, for a host whose runners start
+	// from that image without trouble. Such an image is already as current as
+	// it will be, so it is identified and left alone. Creates still apply the
+	// pool's own policy.
+	if policy == store.PullAlways {
+		if present, err := b.api.ImageInspect(ctx, image); err == nil && present {
+			if ref, digest, err := b.api.ImageIdentity(ctx, image); err == nil && digest != "" && !strings.Contains(ref, "@") {
+				b.noteImage(image, digest)
+				return digest, nil
+			}
+		}
 	}
 	_, digest, _, _, err := b.prepareImage(ctx, image, policy)
 	return digest, err
@@ -1911,6 +2146,8 @@ func (b *DockerBackend) Stats(ctx context.Context, h Handle) (Stats, error) {
 		runner <- sample{Stats(s), err}
 	}()
 	insp, err := b.api.ContainerInspect(ctx, string(h))
+	// A pool with no memory guard is still sampled, so its kills are counted here.
+	b.noteOOMKills(ctx, string(h))
 	// The folders the pool keeps in memory are measured beside the sample, in
 	// the container and while it is still there to measure: see ScratchUse for
 	// why a sample is the only moment that can. Each container's measurement is
@@ -1957,6 +2194,7 @@ func (b *DockerBackend) Stats(ctx context.Context, h Handle) (Stats, error) {
 	// in the sample is what it always was.
 	sidecarMissing := len(sidecars) == 0
 	for _, sidecar := range sidecars {
+		b.noteOOMKills(ctx, sidecar.ID)
 		// The image store is the sidecar's folder, measured in the sidecar. One
 		// inspect per sample, for a pair only, and it is asked before the stats
 		// call so the measurement runs in that call's shadow.
@@ -2159,6 +2397,22 @@ func (b *DockerBackend) Remove(ctx context.Context, h Handle) error {
 // host may drift, not a quota, so carrying one runner's worth of excess costs
 // some disk; deleting a running job's cache costs the job.
 func (b *DockerBackend) pruneCacheFor(ctx context.Context, spec Spec) {
+	// Shared caches can still be mounted on the other daemon after a backend
+	// switch. The coordinated maintenance pass checks both inventories.
+	if len(b.cachePeers) > 1 {
+		return
+	}
+	b.cacheGate.Lock()
+	defer b.cacheGate.Unlock()
+	if b.cacheBusy > 1 {
+		return
+	}
+	for _, p := range b.cachePolicies {
+		if p.PoolID == spec.PoolID {
+			spec.Cache.SizeLimit = p.Cache.SizeLimit
+			break
+		}
+	}
 	// No limit is nothing to enforce, and no reason to ask the daemon.
 	if spec.Cache.SizeLimit <= 0 {
 		return
@@ -2166,6 +2420,13 @@ func (b *DockerBackend) pruneCacheFor(ctx context.Context, spec Spec) {
 	dir, ok := cacheDirectory(spec)
 	if !ok {
 		return
+	}
+	if identity, err := cacheIdentity(spec); err == nil && b.sharedDir != "" {
+		for _, kind := range []string{"tools", "service"} {
+			if cachePathsOverlap(dir, filepath.Join(b.sharedDir, "cache", kind, identity)) {
+				return
+			}
+		}
 	}
 	switch inUse, err := b.cacheInUse(ctx, dir); {
 	case err != nil:
@@ -2250,6 +2511,11 @@ func (b *DockerBackend) List(ctx context.Context) ([]Workload, error) {
 		out = append(out, b.workloadFrom(ctx, s, false))
 	}
 	b.attributeSidecarKills(ctx, out, sidecars)
+	live := make(map[string]bool, len(summaries))
+	for _, s := range summaries {
+		live[s.ID] = true
+	}
+	b.forgetOOMKillsExcept(live)
 
 	for _, s := range sidecars {
 		// Two ways to find the runner, because leaving a live pool without its
@@ -2301,7 +2567,12 @@ func (b *DockerBackend) attributeSidecarKills(ctx context.Context, runners []Wor
 			continue
 		}
 		insp, err := b.api.ContainerInspect(ctx, sidecar.ID)
-		if err != nil || insp.State == nil || !insp.State.OOMKilled {
+		if err != nil || insp.State == nil {
+			continue
+		}
+		// The daemon's flag, or the kernel's own count: a build runs in a
+		// container below the sidecar, and a kill there need not set the flag.
+		if !insp.State.OOMKilled && b.oomKillsSeen(sidecar.ID) == 0 {
 			continue
 		}
 		w.Status.OOMKilled = true
@@ -2344,6 +2615,17 @@ func (b *DockerBackend) workloadFrom(ctx context.Context, s ContainerSummary, si
 	if w.Status.Phase == PhaseExited || w.Status.Phase == PhaseFailed {
 		if insp, err := b.api.ContainerInspect(ctx, s.ID); err == nil {
 			w.Status = statusFromInspect(Handle(s.ID), insp)
+			// The kernel counted a kill in the runner that the daemon's flag
+			// missed: a step's process, in a cgroup below the container's own.
+			if !sidecar && !w.Status.OOMKilled && w.Status.OOMReported && b.oomKillsSeen(s.ID) > 0 {
+				w.Status.OOMKilled = true
+				w.Status.Phase = PhaseFailed
+				w.Status.Message = oomMessage(insp)
+			}
+		} else if !errors.Is(err, ErrNotFound) {
+			// An exit reported with no code is recorded as a clean end for good,
+			// so this pass reports none and the next one asks again.
+			w.Status.Phase = PhaseRunning
 		}
 	}
 	return w
@@ -2483,22 +2765,56 @@ const externalsFillMount = "/zoomies-externals"
 // externalsFillScript copies the image's externals into the volume and writes
 // the marker last. A volume that already has the marker is left as it is; one
 // without it, from a fill that was cut short, is emptied and copied again.
+//
+// The volume is not only for a job's container: block. The runner container
+// mounts every volume of its docker-in-docker sidecar (VolumesFrom, so the work
+// folder is at one path for both), and that puts this volume over the runner's
+// own /home/runner/externals. The node the runner starts its actions with is
+// therefore the one in here, and if it is not the image's wrapper, a pool's
+// cache service can never redirect a cache call: the runner reached GitHub's
+// cache at about a megabyte a second, with the service on and answering.
+//
+// So the wrapper stays where the image put it, with the real binary beside it
+// (runner-node-wrap.sh keeps it as node.real). In a job's own image it has
+// nothing to do, because the variable it looks for is not set and the preload is
+// not mounted, so it passes straight through to node.real; it is a program that
+// needs no shell and no libc there, which is why that costs one exec and no more.
+//
+// The exception is a wrapper that is a script, which is what an image built
+// while the wrapper was still a shell script holds. That one needs its shell in
+// the job's image, which a minimal one may not have, and the runner of such an
+// image never had a cache service to redirect to, so the real node goes back
+// where the script stands.
 var externalsFillScript = `set -e
 [ -f ` + externalsFillMount + `/` + externalsMarker + ` ] && exit 0
 [ -n "$(ls -A ` + RunnerExternalsMount + `)" ] || { echo "` + RunnerExternalsMount + ` is empty in the image" >&2; exit 3; }
 find ` + externalsFillMount + ` -mindepth 1 -delete
 cp -a ` + RunnerExternalsMount + `/. ` + externalsFillMount + `/
+for real in ` + externalsFillMount + `/node*/bin/node.real; do
+  [ -f "$real" ] || continue
+  node="${real%.real}"
+  [ "$(head -c 2 "$node")" = '#!' ] || continue
+  mv -f "$real" "$node"
+done
 touch ` + externalsFillMount + `/` + externalsMarker
+
+// externalsFillVersion is changed whenever what a fill puts in the volume
+// changes, because a volume that already has its marker is never filled again.
+// It is part of the name, so the volumes an earlier agent filled are not reused,
+// and sweepExternals removes them once the new one is the newest for the image.
+// 1 was the fill that put the real node over the wrapper.
+const externalsFillVersion = "2"
 
 // externalsVolumeName is the volume for one image: its digest when there is
 // one, so a tag that moves to a new image gets a new volume rather than the
-// old Node builds, and the reference otherwise.
+// old Node builds, and the reference otherwise. The fill's version is part of
+// the key, so a change to what a fill writes reaches volumes that exist.
 func externalsVolumeName(image, digest string) string {
 	key := digest
 	if key == "" {
 		key = image
 	}
-	sum := sha256.Sum256([]byte(key))
+	sum := sha256.Sum256([]byte(externalsFillVersion + "|" + key))
 	return "zoomies-externals-" + hex.EncodeToString(sum[:])[:16]
 }
 

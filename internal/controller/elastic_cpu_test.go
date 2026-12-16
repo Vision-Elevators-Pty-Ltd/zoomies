@@ -64,6 +64,20 @@ func TestElasticCPUControllerLendsOnlyOnAFreshCalmCapableHost(t *testing.T) {
 	}, now); len(got) != 0 {
 		t.Fatalf("busy host received elastic CPU: %+v", got)
 	}
+
+	// A load average counts tasks asleep in an uninterruptible wait, so it can
+	// run past twice the cores while the CPUs are idle. That is not a host too
+	// busy to lend: the runner asking for CPU has spare cores to use, and
+	// withholding the boost would not help whatever is blocked on the disk.
+	cpu = 20
+	load := 1000.0
+	host.Usage = store.HostUsage{CPUPercent: &cpu, LoadAverage1: &load, SampledAt: now}
+	if got := h.c.elasticCPUTargets(h.ctx, host, agent.HeartbeatRequest{
+		Features: []string{agent.FeatureElasticCPU},
+		Runners:  []agent.RunnerReport{{RunnerID: runner.ID, Stats: backend.Stats{SampledAt: &sampled, CPUPercent: 400}}},
+	}, now); len(got) != 1 || got[0].TargetCPUs <= got[0].BaseCPUs {
+		t.Fatalf("a host with idle CPUs and a high load was not lent CPU: %+v", got)
+	}
 }
 
 func TestCPUResourceStatusSaysWhatTheNumbersMean(t *testing.T) {
@@ -249,5 +263,19 @@ func TestAReducedAutomaticDinDRunnerIsNotDoubled(t *testing.T) {
 	got := cpuResourceView(r, p, nil)
 	if got == nil || got.GuaranteedCPUs != 2.5 {
 		t.Fatalf("resource view = %+v, want 2.5 guaranteed CPUs", got)
+	}
+}
+
+// A pool that types only its memory still takes its CPU from the host, so its
+// runner is lent CPU on top of the share it was launched with, as an automatic
+// pool's is. Reading the base from the pool's reservation instead would move it
+// whenever the host's capacity was edited, which is what the launched figure is
+// kept to avoid.
+func TestAMemoryOnlyPoolsRunnerKeepsTheHostShareItWasLaunchedWith(t *testing.T) {
+	p := &store.Pool{Resources: store.Resources{MemoryMB: 512}}
+	h := &store.Host{CPUs: 8, Capacity: 2}
+	r := &store.Runner{AllocatedCPUs: 1.5}
+	if got := elasticBase(p, h, r); got != 1.5 {
+		t.Fatalf("elastic base = %v, want the 1.5 CPUs the runner was launched with", got)
 	}
 }

@@ -92,6 +92,50 @@ func TestAnAutomaticPoolCanOptIntoElasticCPU(t *testing.T) {
 	}
 }
 
+// A pool that types only its memory still has a slot's share of the host's CPU,
+// which is the guarantee elasticity grows from. Refusing it forced a choice
+// between a fixed memory size and watching what elastic CPU would do for the
+// pool, observe mode included. What does bind it is a typed cpus.
+func TestAPoolThatTypesOnlyItsMemoryKeepsElasticCPU(t *testing.T) {
+	for _, mode := range []string{"observe", "automatic"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t)
+			inst := h.installation()
+			u, _ := h.user("operator", store.RoleOperator)
+			body := poolBody(inst.ID)
+			body["resources"] = map[string]any{"memory_mb": 512}
+			body["cpu_burst"] = map[string]any{"mode": mode}
+
+			res := h.do(request{method: http.MethodPost, path: "/api/v1/pools", cookie: h.session(u), body: body})
+			res.mustStatus(t, http.StatusCreated, "create")
+			var created controller.PoolView
+			res.into(t, &created)
+			if created.CPUBurst.Mode != store.CPUBurstMode(mode) {
+				t.Fatalf("CPU burst mode = %q, want %q", created.CPUBurst.Mode, mode)
+			}
+			// Still "fixed": the pool editor turns "elastic" into an automatic
+			// draft, which sends no memory, and saving would drop the limit.
+			if created.Sizing != controller.SizingFixed || created.Resources.MemoryMB != 512 {
+				t.Fatalf("sizing = %q, memory = %d; want fixed with the 512 MB kept", created.Sizing, created.Resources.MemoryMB)
+			}
+
+			body["resources"] = map[string]any{"cpus": 2, "memory_mb": 512}
+			body["name"] = "typed-cpus"
+			body["labels"] = []string{"self-hosted", "linux", "x64", "typed-cpus"}
+			res = h.do(request{method: http.MethodPost, path: "/api/v1/pools", cookie: h.session(u), body: body})
+			res.mustStatus(t, http.StatusUnprocessableEntity, "create with typed cpus")
+			var env errorEnvelope
+			res.into(t, &env)
+			for _, field := range env.Errors {
+				if field.Field == "cpu_burst.mode" {
+					return
+				}
+			}
+			t.Fatalf("a pool that types cpus was refused without naming cpu_burst.mode: %s", res.body)
+		})
+	}
+}
+
 func TestAProcessPoolKeepsElasticCPUOff(t *testing.T) {
 	h := newHarness(t)
 	inst := h.installation()
@@ -463,4 +507,49 @@ func TestAnAutomaticPoolKeepsItsMinimum(t *testing.T) {
 	if got.Resources.MinCPUs != 1 || got.Resources.MinMemoryMB != 2048 {
 		t.Fatalf("resources = %+v, want the minimum kept", got.Resources)
 	}
+}
+
+// The wizard's performance step asks for a recommendation before the pool
+// exists, and the pool's own page asks about the pool. Both are reads, and a
+// pool that is not there is a 404, not an empty answer.
+func TestThePerformanceRecommendationIsAReadForAPoolOrForOneNotYetMade(t *testing.T) {
+	h := newHarness(t)
+	inst := h.installation()
+	u, _ := h.user("operator", store.RoleOperator)
+	cookie := h.session(u)
+
+	// Not yet made: no hosts and no samples, so it says it cannot say, in the
+	// shape the contract gives.
+	draft := h.do(request{method: http.MethodGet, path: "/api/v1/pools/performance", cookie: cookie})
+	draft.mustStatus(t, http.StatusOK, "performance of a pool not yet made")
+	var view struct {
+		Verdict string `json:"verdict"`
+		Reason  string `json:"reason"`
+		PoolID  string `json:"pool_id"`
+		Current struct {
+			CPUs     float64 `json:"cpus"`
+			MemoryMB int64   `json:"memory_mb"`
+		} `json:"current"`
+	}
+	draft.into(t, &view)
+	if view.Verdict != "unknown" || view.Reason == "" || view.PoolID != "" {
+		t.Fatalf("draft = %+v, want an unknown verdict with a reason and no pool", view)
+	}
+	if view.Current.CPUs <= 0 || view.Current.MemoryMB <= 0 {
+		t.Errorf("current ask = %+v, want the fleet's default size", view.Current)
+	}
+
+	created := h.do(request{method: http.MethodPost, path: "/api/v1/pools", cookie: cookie, body: poolBody(inst.ID)})
+	created.mustStatus(t, http.StatusCreated, "create")
+	var pool controller.PoolView
+	created.into(t, &pool)
+	made := h.do(request{method: http.MethodGet, path: "/api/v1/pools/performance?pool_id=" + pool.ID, cookie: cookie})
+	made.mustStatus(t, http.StatusOK, "performance of a pool")
+	made.into(t, &view)
+	if view.PoolID != pool.ID {
+		t.Errorf("pool_id = %q, want %q", view.PoolID, pool.ID)
+	}
+
+	missing := h.do(request{method: http.MethodGet, path: "/api/v1/pools/performance?pool_id=pool_missing", cookie: cookie})
+	missing.mustStatus(t, http.StatusNotFound, "performance of a pool that is not there")
 }

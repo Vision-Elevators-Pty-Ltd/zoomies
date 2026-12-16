@@ -96,7 +96,8 @@ const (
 	// host without an agent until somebody reaches it, so it is an administrator's
 	// and not an operator's, and has a scope of its own so a token can be given
 	// cordoning without it.
-	ActionHostsUpdate Action = "hosts.update"
+	ActionHostsUpdate       Action = "hosts.update"
+	ActionHostsHousekeeping Action = "hosts.housekeeping"
 )
 
 // Installation actions. Verifying credentials is an operator action because it
@@ -276,6 +277,11 @@ const (
 	// the bundle carries the settings section, and settings.read is admin. A
 	// viewer-readable bundle would hand out the one section this project has
 	// always kept behind an admin.
+	//
+	// It also covers the on-demand CPU profile, for a different reason that
+	// lands in the same place: a profile is the running process's own
+	// internals, and taking one costs the controller CPU it may be short of, so
+	// it is not something to leave to a role that can only watch.
 	ActionDiagnosticsRead Action = "diagnostics.read"
 	// ActionRecoveryWrite lifts the fence a restore sets. It is its own action
 	// rather than settings.write because it is not a setting: it is a promise
@@ -292,6 +298,13 @@ const (
 	ActionBackupsRead    Action = "backups.read"
 	ActionBackupsWrite   Action = "backups.write"
 	ActionBackupsRestore Action = "backups.restore"
+	// ActionControllerRead reads the machine the controller process runs on and
+	// where its own time goes. That machine belongs to whoever runs the process,
+	// not to whoever runs the fleet: on an instance one team operates for another,
+	// its load, steal and free memory are the operator's capacity to watch, and
+	// say nothing the fleet's own team can act on. Each host's own figures stay
+	// under hosts.read.
+	ActionControllerRead Action = "controller.read"
 )
 
 // actionRoles is the authorisation policy in one table.
@@ -340,13 +353,14 @@ var actionRoles = map[Action]store.Role{
 	// Operator: it makes a change, as the pool and host updates it stands in for do.
 	ActionProblemsApply: store.RoleOperator,
 
-	ActionHostsRead:   store.RoleViewer,
-	ActionHostsWrite:  store.RoleOperator,
-	ActionHostsCordon: store.RoleOperator,
-	ActionHostsDelete: store.RoleAdmin,
-	ActionHostsAccept: store.RoleOperator,
-	ActionHostsCheck:  store.RoleOperator,
-	ActionHostsUpdate: store.RoleAdmin,
+	ActionHostsRead:         store.RoleViewer,
+	ActionHostsWrite:        store.RoleOperator,
+	ActionHostsCordon:       store.RoleOperator,
+	ActionHostsDelete:       store.RoleAdmin,
+	ActionHostsAccept:       store.RoleOperator,
+	ActionHostsCheck:        store.RoleOperator,
+	ActionHostsUpdate:       store.RoleAdmin,
+	ActionHostsHousekeeping: store.RoleAdmin,
 
 	ActionInstallationsRead:   store.RoleViewer,
 	ActionInstallationsWrite:  store.RoleAdmin,
@@ -411,6 +425,7 @@ var actionRoles = map[Action]store.Role{
 	ActionBackupsRead:    store.RolePlatform,
 	ActionBackupsWrite:   store.RolePlatform,
 	ActionBackupsRestore: store.RolePlatform,
+	ActionControllerRead: store.RolePlatform,
 }
 
 // AllActions returns every action, sorted. The UI's token editor lists the
@@ -535,9 +550,18 @@ func ManageWithin(by *Identity, roles ...store.Role) error {
 	if by == nil {
 		return Invalid("an account can only be changed by an authenticated caller")
 	}
+	// An account signs in with its whole role, so a caller narrowed by scopes
+	// that could make or take over one would hand itself everything the role reaches.
+	narrowed := slices.ContainsFunc(AllActions(), func(a Action) bool {
+		return len(by.Scopes) > 0 && !scopesAllow(by.Scopes, a)
+	})
 	for _, role := range roles {
 		if !by.Role.AtLeast(role) {
 			return Invalid("the %s role cannot grant or change a %s account; ask somebody with the %s role", by.Role, role, role)
+		}
+		if narrowed && role.AtLeast(store.RoleOperator) {
+			return Invalid("this %s is limited to %s, and a %s account signs in with the whole role, so it cannot create, change or reset one; "+
+				"sign in as an administrator, or use a token with no scopes", by.subject(), strings.Join(by.Scopes, ", "), role)
 		}
 	}
 	return nil
@@ -562,6 +586,10 @@ func MintWithin(by *Identity, role store.Role, scopes []string) error {
 	if len(by.Scopes) == 0 {
 		return nil
 	}
+	// What is stored is the normalised list, which drops blanks, so the
+	// decision is made on that list: a request for [""] would otherwise count
+	// as scoped here and be stored as no scopes at all, the whole role.
+	scopes = normalizeScopes(scopes)
 	if len(scopes) == 0 {
 		return Invalid("this token is limited to %s, so the tokens it mints need scopes within that; an unscoped token would carry the whole role",
 			strings.Join(by.Scopes, ", "))

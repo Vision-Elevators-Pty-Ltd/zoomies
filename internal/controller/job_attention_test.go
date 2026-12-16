@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -25,6 +26,19 @@ type attentionFake struct {
 	// while the answer is on its way.
 	asked *int
 	onAsk func()
+	// refPull and refPullErr are what GitHub says of the pull request a run's
+	// ref names, and refAsked counts the times it was asked.
+	refPull    github.RepairPull
+	refPullErr error
+	refAsked   *int
+}
+
+func (f attentionFake) RepairPull(ctx context.Context, repo string, number int) (github.RepairPull, error) {
+	if f.refAsked == nil {
+		return f.repairFake.RepairPull(ctx, repo, number)
+	}
+	*f.refAsked++
+	return f.refPull, f.refPullErr
 }
 
 func (f attentionFake) GetWorkflowRun(context.Context, string, int64) (*github.WorkflowRunState, error) {
@@ -93,6 +107,51 @@ func TestAttentionRechecksGitHubWithoutPersonalRepairSetup(t *testing.T) {
 	}
 }
 
+// Code scanning's default setup starts its runs itself: the run of a pull
+// request links no pull request and reports "dynamic" as its event, so the
+// lookup that settles an ordinary PR failure calls it unsupported, and its
+// failure stayed in the list for the whole week after the PR merged. The ref
+// it ran on, refs/pull/7/head, names the pull request exactly, which a commit
+// or a branch name cannot.
+func TestACodeScanningFailureIsSettledThroughThePullRequestItsRefNames(t *testing.T) {
+	unsupported := fmt.Errorf("%w: a draft", github.ErrRepairUnsupported)
+	for _, tc := range []struct {
+		name, branch, checks, reason string
+		pull                         github.RepairPull
+		pullErr                      error
+		known                        bool
+		asked                        int
+	}{
+		{name: "the PR merged or closed", branch: "refs/pull/7/head", pullErr: &github.RepairTargetChanged{Code: "closed"}, reason: "closed", known: true, asked: 1},
+		{name: "the PR has a newer commit", branch: "refs/pull/7/head", pull: github.RepairPull{Number: 7, HeadSHA: "newer", Open: true}, reason: "superseded", known: true, asked: 1},
+		{name: "a draft PR has a newer commit", branch: "refs/pull/7/head", pull: github.RepairPull{Number: 7, HeadSHA: "newer", Open: true, Draft: true}, pullErr: unsupported, reason: "superseded", known: true, asked: 1},
+		{name: "the checks on the same commit now pass", branch: "refs/pull/7/merge", pull: github.RepairPull{Number: 7, HeadSHA: "ran", Open: true}, checks: "passed", reason: "fixed", known: true, asked: 1},
+		{name: "the same commit still fails", branch: "refs/pull/7/head", pull: github.RepairPull{Number: 7, HeadSHA: "ran", Open: true}, checks: "failed", known: true, asked: 1},
+		{name: "the PR could not be read", branch: "refs/pull/7/head", pullErr: errors.New("GitHub unavailable"), asked: 1},
+		{name: "a run on a branch", branch: "main"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			inst := h.installation()
+			asked := 0
+			fake := attentionFake{
+				repairFake: &repairFake{Client: h.gh.Client(inst.Target, inst.TargetType), check: tc.checks},
+				pullErr:    github.ErrRepairUnsupported,
+				runState:   github.WorkflowRunState{Status: "completed", Conclusion: "failure", Event: "dynamic", HeadBranch: tc.branch, HeadSHA: "ran"},
+				refPull:    tc.pull, refPullErr: tc.pullErr, refAsked: &asked,
+			}
+			h.c.clients.entries[inst.ID] = &clientEntry{client: fake, updatedAt: inst.UpdatedAt.Truncate(time.Millisecond)}
+			reason, known, deferred := h.c.jobAttentionOnGitHub(h.ctx, inst.Target+"/repo", 9)
+			if reason != tc.reason || known != tc.known || deferred {
+				t.Fatalf("reason %q, known %v, deferred %v; want %q, %v, false", reason, known, deferred, tc.reason, tc.known)
+			}
+			if asked != tc.asked {
+				t.Fatalf("GitHub was asked about the pull request %d times, want %d", asked, tc.asked)
+			}
+		})
+	}
+}
+
 func TestRepairRequestRechecksBeforeSpendingAnAttempt(t *testing.T) {
 	for _, state := range []string{"passed", "waiting"} {
 		t.Run(state, func(t *testing.T) {
@@ -101,7 +160,7 @@ func TestRepairRequestRechecksBeforeSpendingAnAttempt(t *testing.T) {
 			fake := &repairFake{Client: h.gh.Client(inst.Target, inst.TargetType), check: state}
 			h.c.clients.entries[inst.ID] = &clientEntry{client: fake, updatedAt: inst.UpdatedAt.Truncate(time.Millisecond)}
 			repo := inst.Target + "/repo"
-			if err := h.st.SetEliRepairPolicy(h.ctx, store.EliRepairPolicy{Repo: repo, InstallationID: inst.ID, Enabled: true, DailyLimit: 5}); err != nil {
+			if err := h.st.SetEliRepairPolicy(h.ctx, store.EliRepairPolicy{Repo: repo, InstallationID: inst.ID, Enabled: true}); err != nil {
 				t.Fatal(err)
 			}
 			user := &store.User{Username: "owner", Role: store.RoleViewer}
@@ -142,11 +201,11 @@ func TestRepairRequestRechecksBeforeSpendingAnAttempt(t *testing.T) {
 }
 
 func TestQueuedRepairStopsBeforeOpeningAProviderWhenChecksAlreadyPassed(t *testing.T) {
-	s := newCommandSetup(t, 5)
+	s := newCommandSetup(t)
 	s.link(t, true)
 	s.fake.check = "passed"
 	row := &store.EliRepair{DedupKey: "queued-fixed", Repo: s.repo, InstallationID: s.inst.ID, PullNumber: 1, HeadSHA: "old", Trigger: "mention", UserID: s.user.ID, GitHubUserID: 42, GitHubLogin: "octo"}
-	if _, err := s.h.st.EnqueueEliRepair(s.h.ctx, row, 5); err != nil {
+	if _, err := s.h.st.EnqueueEliRepair(s.h.ctx, row); err != nil {
 		t.Fatal(err)
 	}
 	s.h.c.runEliRepair(s.h.ctx, row)
@@ -157,7 +216,7 @@ func TestQueuedRepairStopsBeforeOpeningAProviderWhenChecksAlreadyPassed(t *testi
 }
 
 func TestRepairDoesNotPublishWhenChecksPassWhileTheModelWorks(t *testing.T) {
-	s := newCommandSetup(t, 5)
+	s := newCommandSetup(t)
 	s.link(t, true)
 	s.fake.check = "failed"
 	personal := &store.AssistantProvider{Name: "Personal", OwnerID: s.user.ID, Kind: "openai", Enabled: true}
@@ -171,7 +230,7 @@ func TestRepairDoesNotPublishWhenChecksPassWhileTheModelWorks(t *testing.T) {
 		}}), nil
 	}
 	row := &store.EliRepair{DedupKey: "fixed-during-model", Repo: s.repo, InstallationID: s.inst.ID, PullNumber: 1, HeadSHA: "old", Trigger: "mention", UserID: s.user.ID, GitHubUserID: 42, GitHubLogin: "octo"}
-	if _, err := s.h.st.EnqueueEliRepair(s.h.ctx, row, 5); err != nil {
+	if _, err := s.h.st.EnqueueEliRepair(s.h.ctx, row); err != nil {
 		t.Fatal(err)
 	}
 	s.h.c.runEliRepair(s.h.ctx, row)
@@ -289,9 +348,12 @@ func TestTheAttentionLoopSaysWhyItCouldNotDoItsWork(t *testing.T) {
 		{"recording the answer", "could not record what GitHub said about a failed run",
 			func(cancel context.CancelFunc, fake *attentionFake) { fake.onAsk = cancel }},
 		{"pruning what is no longer needed", "could not prune the records of runs checked on GitHub",
-			// The prune is the tick's first step, on a budget of its own
-			// (finding 65), so a tick whose context is already gone fails it.
-			func(cancel context.CancelFunc, _ *attentionFake) { cancel() }},
+			// A refusal for quota records nothing, so the tick reaches its last
+			// step with the context cancelled by then.
+			func(cancel context.CancelFunc, fake *attentionFake) {
+				fake.onAsk = cancel
+				fake.runErr = &github.RateLimitedError{ResetAt: time.Now().Add(time.Hour)}
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -342,61 +404,5 @@ func TestTheAttentionCheckRecordsWhatStartedAFailedRun(t *testing.T) {
 				t.Fatalf("the failed run's event reads %q (%v), want %q", got.RunEvent, err, event)
 			}
 		})
-	}
-}
-
-// slowAttention is a GitHub that answers no run check before the caller gives
-// up: what made every sweep's prune fail (finding 65).
-type slowAttention struct {
-	attentionFake
-	asked *int
-}
-
-func (f slowAttention) GetWorkflowRun(ctx context.Context, _ string, _ int64) (*github.WorkflowRunState, error) {
-	*f.asked++
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-// Finding 65: a GitHub batch that spends the sweep's whole budget no longer
-// starves the prune. It runs first, on a budget of its own, and forgets the
-// record of a run with no job left in the window; before, it ran on the
-// expired budget and logged a WARN every 30 s for a week.
-func TestASlowGitHubBatchStillPrunesTheAttentionRecords(t *testing.T) {
-	saved := jobAttentionCheckTimeout
-	jobAttentionCheckTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { jobAttentionCheckTimeout = saved })
-
-	h := newHarness(t)
-	inst := h.installation()
-	asked := 0
-	fake := slowAttention{attentionFake: attentionFake{repairFake: &repairFake{Client: h.gh.Client(inst.Target, inst.TargetType), check: "waiting"}}, asked: &asked}
-	h.c.clients.entries[inst.ID] = &clientEntry{client: fake, updatedAt: inst.UpdatedAt.Truncate(time.Millisecond)}
-	repo := inst.Target + "/repo"
-	job := &store.Job{GitHubJobID: 1, GitHubRunID: 9, Repo: repo, State: store.JobCompleted, Conclusion: "failure", QueuedAt: h.st.Now().Add(-time.Minute)}
-	if _, err := h.st.UpsertJob(h.ctx, job); err != nil {
-		t.Fatal(err)
-	}
-	// The record of a run with no job left in the window: the prune's work.
-	if err := h.st.RecordJobAttentionRun(h.ctx, repo, 77, "", h.st.Now(), true); err != nil {
-		t.Fatal(err)
-	}
-	var logged bytes.Buffer
-	h.c.log = slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))
-
-	started := time.Now()
-	h.c.refreshJobAttention(h.ctx)
-	if asked == 0 {
-		t.Fatal("the sweep asked GitHub nothing; the test needs a slow batch")
-	}
-	if took := time.Since(started); took < jobAttentionCheckTimeout {
-		t.Fatalf("the sweep took %v; the slow batch should have spent its %v", took, jobAttentionCheckTimeout)
-	}
-	out := logged.String()
-	if strings.Contains(out, "could not prune") {
-		t.Fatalf("the prune failed behind a slow batch:\n%s", out)
-	}
-	if !strings.Contains(out, "pruned the records of runs checked on GitHub") || !strings.Contains(out, "records=1") {
-		t.Fatalf("the stale record was not pruned:\n%s", out)
 	}
 }

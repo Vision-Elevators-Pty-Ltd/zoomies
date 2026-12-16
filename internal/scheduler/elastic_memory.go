@@ -41,7 +41,8 @@ func LaunchedMemoryMB(p *store.Pool, h *store.Host, r *store.Runner) (int64, boo
 		return 0, false
 	}
 	mb := r.AllocatedMemoryMB
-	if p.DockerMode == store.DockerDinD && !p.SharesPairLimit(h) && (r.AllocationSource == store.AllocationFromPool ||
+	p = p.AsCreated(r)
+	if p.DockerMode == store.DockerDinD && !p.SharesPairLimit(h) && !p.Resources.SplitsTypedMemory() && (r.AllocationSource == store.AllocationFromPool ||
 		((r.AllocationSource == store.AllocationReduced || r.AllocationSource == store.AllocationHistory) && p.Resources.MemoryMB > 0)) {
 		mb *= 2
 	}

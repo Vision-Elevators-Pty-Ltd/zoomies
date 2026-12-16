@@ -21,7 +21,7 @@ description: >-
 ## What is Zoomies?
 
 Zoomies is a self-hosted GitHub Actions runner fleet controller. You point it at
-a GitHub organisation, or at a repository on a personal account; it watches for
+a GitHub organisation, a personal account or a single repository; it watches for
 queued jobs, starts a fresh runner container for each one, and destroys the
 runner when the job finishes. It is a single Go binary with SQLite for state and
 a web UI built in.
@@ -146,14 +146,15 @@ it went.
 
 ## Do I need a GitHub organisation?
 
-No. When you connect GitHub, the target is either an organisation or a single
-repository written as `owner/name`. A repository target is how a personal
-account is used: the App is created on your own account and installed there,
-scoped to that repository, and its runners register at the repository level --
-GitHub offers no account-wide runners for personal accounts. Each repository you
-want to run jobs for is one installation and one pool, and the installer and
-the Connect GitHub dialog both offer the choice.
-[One fleet for many repositories](many-repositories.md) covers both cases.
+No. When you connect GitHub, the target is an organisation, a personal account
+or a single repository written as `owner/name`, and the installer and the
+Connect GitHub dialog both offer the choice. A personal account is one
+installation and one pool for all its repositories: the App is created on your
+own account and installed there, on every repository or the ones you choose.
+GitHub offers no account-wide runners for a personal account, so Zoomies
+registers each runner on the repository of the job it is for; such a pool is
+ephemeral and keeps no warm runners.
+[One fleet for many repositories](many-repositories.md) covers every case.
 
 ## How do I move my existing workflows onto it?
 
@@ -215,8 +216,11 @@ and edits nothing without a selection. A controller joins in only when
 
 ## What does it cost?
 
-Nothing. Zoomies is free and open source under the GNU Affero General Public
-License (AGPL-3.0). You pay for the machines you run it on.
+The Zoomies software is free and open source under the GNU Affero General Public
+License (AGPL-3.0). You pay for the machines you run it on and the time to look
+after them. [Zoomies Cloud](cloud.md) is an optional paid
+service that hosts the controller and handles its updates and backups; you
+still supply the runner machines. See [current Cloud pricing](https://cloud.zoomies.sh/pricing).
 [What self-hosted runners cost](costs.md) works through the sums against
 GitHub's hosted runner prices.
 
@@ -225,6 +229,23 @@ GitHub's hosted runner prices.
 Sometimes. [Should you self-host GitHub Actions runners?](should-i-self-host.md)
 lists what a runner fleet has to do, which parts Zoomies handles and which it
 leaves to you, and when renting runners is the better choice.
+
+## What are self-hosted runners on GitHub?
+
+A self-hosted runner is a machine you provide, such as a cloud VM, an office server or a
+spare box at home, that runs GitHub Actions jobs instead of GitHub's own virtual
+machines. GitHub gives a job to an idle runner that carries every label the job's
+`runs-on` line asks for. The workflow file stays the same; only where it runs
+changes. [What self-hosted runners are](what-are-self-hosted-runners.md) explains
+persistent and ephemeral runners, autoscaling and the security trade-offs.
+
+## How do I set up a self-hosted runner on GitHub?
+
+With Zoomies there is no registration token to copy by hand. Run the installer on a
+Linux host, connect GitHub with an App, create a pool, and point a workflow's
+`runs-on` at that pool's labels. Zoomies registers a short-lived runner for each
+queued job and removes it when the job ends. The [quick start](quickstart.md)
+takes a fresh host to a running job in about five minutes.
 
 ## Are GitHub self-hosted runners still free?
 
@@ -291,7 +312,7 @@ modified or not, asks nothing of you. The full text is in
       "name": "What is Zoomies?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Zoomies is a self-hosted GitHub Actions runner fleet controller. You point it at a GitHub organisation, or at a repository on a personal account; it watches for queued jobs, starts a fresh runner container for each one, and destroys the runner when the job finishes. It is a single Go binary with SQLite for state and a web UI built in."
+        "text": "Zoomies is a self-hosted GitHub Actions runner fleet controller. You point it at a GitHub organisation, a personal account or a single repository; it watches for queued jobs, starts a fresh runner container for each one, and destroys the runner when the job finishes. It is a single Go binary with SQLite for state and a web UI built in."
       }
     },
     {
@@ -395,7 +416,7 @@ modified or not, asks nothing of you. The full text is in
       "name": "Does Zoomies need a GitHub organisation?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "No. The GitHub target is either an organisation or a single repository written as owner/name. A repository target is how a personal account is used: the App is created on your own account and installed there, scoped to that repository, and its runners register at the repository level, because GitHub offers no account-wide runners for personal accounts. Each repository is one installation and one pool."
+        "text": "No. The GitHub target is an organisation, a personal account or a single repository written as owner/name. A personal account is one installation and one pool for all its repositories: the App is created on your own account and installed there, on every repository or the ones you choose. GitHub offers no account-wide runners for a personal account, so Zoomies registers each runner on the repository of the job it is for; such a pool is ephemeral and keeps no warm runners."
       }
     },
     {
@@ -419,7 +440,23 @@ modified or not, asks nothing of you. The full text is in
       "name": "What does Zoomies cost?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Nothing. Zoomies is free and open source under the GNU Affero General Public License (AGPL-3.0). You pay only for the machines you run it on."
+        "text": "The Zoomies software is free and open source under the GNU Affero General Public License (AGPL-3.0). You pay for your machines and the time to look after them. Zoomies Cloud is an optional paid service that hosts the controller and handles its updates and backups; you still supply the runner machines. Current Cloud pricing is at https://cloud.zoomies.sh/pricing."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What are self-hosted runners on GitHub?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "A self-hosted runner is a machine you provide, such as a cloud VM, an office server or a spare box at home, that runs GitHub Actions jobs instead of GitHub's own virtual machines. GitHub gives a job to an idle runner that carries every label the job's runs-on line asks for. The workflow file stays the same; only where it runs changes. Persistent and ephemeral runners, autoscaling and the security trade-offs are explained on the what-are-self-hosted-runners page."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How do I set up a self-hosted runner on GitHub?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "With Zoomies there is no registration token to copy by hand. Run the installer on a Linux host, connect GitHub with an App, create a pool, and point a workflow's runs-on at that pool's labels. Zoomies registers a short-lived runner for each queued job and removes it when the job ends. The quick start takes a fresh host to a running job in about five minutes."
       }
     },
     {

@@ -215,3 +215,107 @@ func TestAMissedCompletionIsStillRecoveredWithThePollerOff(t *testing.T) {
 		t.Fatalf("job = %+v, want it completed by the job-recovery sweep", job)
 	}
 }
+
+// GitHub's record of a job can keep saying in_progress after the job has
+// finished, with its conclusion and completion time written beside it. Read by
+// its status alone, the job was never completed here, and each sweep linked it
+// again to the reusable runner that had run it, which stayed busy for good.
+func TestJobRecoveryCompletesAJobGitHubStillCallsInProgress(t *testing.T) {
+	h := newHarness(t)
+	_, pool, host := h.fleet()
+	pool.Ephemeral = false
+	if err := h.st.UpdatePool(h.ctx, pool); err != nil {
+		t.Fatalf("UpdatePool: %v", err)
+	}
+	labels := []string{"self-hosted", "linux", "x64", "demo"}
+	q := h.gh.AddQueuedJob("acme/widgets", "CI", "test", labels)
+	job, runner := startJobOnRunner(t, h, host.ID, q.ID, labels)
+	h.gh.StartJob(q.ID, runner.Name)
+	h.gh.CompleteJobKeepingStatus(q.ID, "success")
+
+	h.advance(3 * time.Minute)
+	h.c.reconcileKnownJobs(h.ctx, h.c.Now())
+
+	got, err := h.st.GetJob(h.ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != store.JobCompleted || got.Conclusion != "success" || got.CompletedAt == nil {
+		t.Fatalf("job = state %q, conclusion %q, completed %v; want completed with GitHub's conclusion",
+			got.State, got.Conclusion, got.CompletedAt)
+	}
+	if r := h.runnerByID(t, runner.ID); r.State != store.RunnerIdle || r.CurrentJobID != "" {
+		t.Fatalf("runner = state %q, current job %q; want idle, none", r.State, r.CurrentJobID)
+	}
+}
+
+// A job in progress whose completion was missed keeps its runner busy, so the
+// runner is never drained and its slot stays taken. The rotation through every
+// unfinished job reaches the oldest jobs last, hours later behind a deep queue;
+// jobs in progress have a page of their own, so one is checked on the next
+// pass however many jobs are queued in front of it.
+func TestJobRecoveryChecksAJobInProgressAheadOfADeepQueue(t *testing.T) {
+	h := newHarness(t)
+	_, pool, host := h.fleet()
+	r := h.runnerRow(pool, host, store.RunnerIdle)
+
+	running := h.gh.AddQueuedJob("acme/widgets", "CI", "build", pool.Labels)
+	for _, action := range []string{"queued", "in_progress"} {
+		h.deliverJob(jobEvent{Action: action, JobID: running.ID, RunID: running.RunID, Name: running.JobName,
+			Workflow: running.WorkflowName, Labels: pool.Labels, RunnerName: r.Name})
+	}
+	h.advance(time.Minute)
+	for i := 0; i < 30; i++ {
+		q := h.gh.AddQueuedJob("acme/widgets", "CI", "test", pool.Labels)
+		h.deliverJob(jobEvent{Action: "queued", JobID: q.ID, RunID: q.RunID, Name: q.JobName,
+			Workflow: q.WorkflowName, Labels: pool.Labels})
+	}
+	// GitHub finished the job; its completed delivery never arrived.
+	h.gh.StartJob(running.ID, r.Name)
+	h.gh.CompleteJob(running.ID, "success")
+	h.advance(3 * time.Minute)
+
+	h.c.reconcileKnownJobs(h.ctx, h.c.Now())
+
+	job := h.polledJob(running.ID)
+	if job.State != store.JobCompleted {
+		t.Fatalf("job in progress behind 30 queued jobs = %s after one pass, want completed", job.State)
+	}
+	if got := h.runnerByID(t, r.ID); got.CurrentJobID == job.ID {
+		t.Fatalf("runner still holds the completed job: %s", got.State)
+	}
+}
+
+// A queued job whose completion was missed keeps the idle runners of its pool
+// waiting for work that is over, and the rotation through every unfinished job
+// reaches the oldest jobs last, hours later behind a deep queue. The queued
+// jobs of a pool with a runner idle for a while have a page of their own, so
+// one is checked on the next pass however many jobs are queued in front of it.
+func TestJobRecoveryChecksAnIdlePoolsQueuedJobAheadOfADeepQueue(t *testing.T) {
+	h := newHarness(t)
+	inst := h.installation()
+	idle := h.pool(inst, "idle", "self-hosted", "linux", "x64", "idle")
+	busy := h.pool(inst, "busy", "self-hosted", "linux", "x64", "busy")
+	host := h.host("vm-1")
+	h.runnerRow(idle, host, store.RunnerIdle)
+
+	stale := h.gh.AddQueuedJob("acme/widgets", "CI", "lint", idle.Labels)
+	h.deliverJob(jobEvent{Action: "queued", JobID: stale.ID, RunID: stale.RunID, Name: stale.JobName,
+		Workflow: stale.WorkflowName, Labels: idle.Labels})
+	h.advance(time.Minute)
+	for i := 0; i < 30; i++ {
+		q := h.gh.AddQueuedJob("acme/widgets", "CI", "test", busy.Labels)
+		h.deliverJob(jobEvent{Action: "queued", JobID: q.ID, RunID: q.RunID, Name: q.JobName,
+			Workflow: q.WorkflowName, Labels: busy.Labels})
+	}
+	// GitHub ran and finished the job elsewhere; neither delivery arrived.
+	h.gh.StartJob(stale.ID, "somewhere-else")
+	h.gh.CompleteJob(stale.ID, "success")
+	h.advance(3 * time.Minute)
+
+	h.c.reconcileKnownJobs(h.ctx, h.c.Now())
+
+	if job := h.polledJob(stale.ID); job.State != store.JobCompleted {
+		t.Fatalf("queued job of an idle pool behind 30 queued jobs = %s after one pass, want completed", job.State)
+	}
+}

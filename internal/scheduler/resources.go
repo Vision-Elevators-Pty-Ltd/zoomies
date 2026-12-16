@@ -3,6 +3,7 @@ package scheduler
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -69,8 +70,10 @@ const (
 // what the two are given. A limit an operator typed says what the job may
 // have; the daemon is given the same, so the pair is charged twice, and a host
 // too small for what was typed says so. A fallback share is the machine cut
-// into slots, and there the pair splits one slot between them -- see
-// store.Resources.SplitWithDaemon -- so it is charged one.
+// into slots, and there the pair splits one slot between them (see
+// store.Resources.SplitWithDaemon), so it is charged one. A typed figure the
+// pool says is the pair's (store.Resources.PairSize) is split the same way and
+// charged once.
 //
 // A pool that takes its size from the host (SizeFromProfile) has the host's
 // standard size where an automatic pool has the share: the profile's, or the
@@ -177,7 +180,19 @@ func RunnerCharge(p *store.Pool, h *store.Host, r *store.Runner) Reservation {
 // is never charged less than its row says it was created with. A row with no
 // figure (the process backend, limits off, a row from before they were kept) has
 // nothing to say and is charged the standard, as it always was.
+//
+// The pool is read as the runner was sized (store.Pool.AsCreated): a runner made
+// while the pool's typed size was the pair's holds it once whatever the pool says
+// now, and one made before holds it twice.
 func RunnerGuarantee(p *store.Pool, h *store.Host, r *store.Runner) Reservation {
+	p = p.AsCreated(r)
+	if r != nil && r.PairSized && h != nil && !h.Supports(featurePairSize) {
+		// How the runner was made wins over what its host's agent says now
+		// (sizedOn charges new pairs in full on such a host).
+		hc := *h
+		hc.Features = append(slices.Clone(h.Features), featurePairSize)
+		h = &hc
+	}
 	res := Reserve(p, h)
 	if r == nil {
 		return res
@@ -223,7 +238,9 @@ func fieldFactor(p *store.Pool, h *store.Host, typed bool) float64 {
 // the minimum is where a reduction stops and never a way up past the
 // standard. And an automatic docker-in-docker slot is never cut below
 // what it takes to split between a runner and its daemon (ShareFloor), which
-// is the same line ShareTooSmall holds a whole slot to.
+// is the same line ShareTooSmall holds a whole slot to. A typed figure split by
+// a daemon share is a pair's too, so its minimum is never cut below what gives
+// the thinner half a runner's least (typedPairFloor).
 func MinimumReserve(p *store.Pool, h *store.Host) Reservation {
 	p = sizedOn(p, h)
 	res := Reserve(p, h)
@@ -233,17 +250,23 @@ func MinimumReserve(p *store.Pool, h *store.Host) Reservation {
 	floor := ShareFloor(p)
 	if m := p.Resources.MinCPUs; m > 0 {
 		typed := p.Resources.CPUs > 0
-		v := m * fieldFactor(p, h, typed)
-		if !typed {
+		v := m * fieldFactor(p, h, p.Resources.CPUs > 0)
+		switch {
+		case !typed:
 			v = max(v, floor.CPUs)
+		case p.DockerMode == store.DockerDinD && p.Resources.SplitsTypedCPU():
+			v = max(v, typedPairFloor(p).CPUs)
 		}
 		res.CPUs = min(res.CPUs, v)
 	}
 	if m := p.Resources.MinMemoryMB; m > 0 {
 		typed := p.Resources.MemoryMB > 0
-		v := m * int64(fieldFactor(p, h, typed))
-		if !typed {
+		v := m * int64(fieldFactor(p, h, p.Resources.MemoryMB > 0))
+		switch {
+		case !typed:
 			v = max(v, floor.MemoryMB)
+		case p.DockerMode == store.DockerDinD && p.Resources.SplitsTypedMemory():
+			v = max(v, typedPairFloor(p).MemoryMB)
 		}
 		res.MemoryMB = min(res.MemoryMB, v)
 	}
@@ -272,22 +295,22 @@ func ReducedSize(p *store.Pool, h *store.Host, left Reservation, known store.Hos
 		return Reservation{}, store.Resources{}, false
 	}
 	charge := Reserve(p, h)
-	cpuFactor := fieldFactor(p, h, p.Resources.CPUs > 0)
-	memFactor := int64(fieldFactor(p, h, p.Resources.MemoryMB > 0))
+	cpus := fieldFactor(p, h, p.Resources.CPUs > 0)
+	mem := int64(fieldFactor(p, h, p.Resources.MemoryMB > 0))
 	if known.CPUsKnown && left.CPUs+cpuEpsilon < charge.CPUs && floor.CPUs < charge.CPUs {
-		each := math.Floor(left.CPUs/cpuFactor*100+cpuEpsilon) / 100
-		charge.CPUs = max(each*cpuFactor, floor.CPUs)
+		each := math.Floor(left.CPUs/cpus*100+cpuEpsilon) / 100
+		charge.CPUs = max(each*cpus, floor.CPUs)
 	}
 	if known.MemoryKnown && left.MemoryMB < charge.MemoryMB && floor.MemoryMB < charge.MemoryMB {
-		charge.MemoryMB = max(left.MemoryMB/memFactor*memFactor, floor.MemoryMB)
+		charge.MemoryMB = max(left.MemoryMB/mem*mem, floor.MemoryMB)
 	}
 	if !fits(left, charge, known) {
 		return Reservation{}, store.Resources{}, false
 	}
 	grant := p.Resources
 	grant.MinCPUs, grant.MinMemoryMB = 0, 0
-	grant.CPUs = charge.CPUs / cpuFactor
-	grant.MemoryMB = charge.MemoryMB / memFactor
+	grant.CPUs = charge.CPUs / cpus
+	grant.MemoryMB = charge.MemoryMB / mem
 	return charge, grant, true
 }
 
@@ -659,6 +682,18 @@ func ShareFloor(p *store.Pool) Reservation {
 	return floor
 }
 
+// typedPairFloor is the least a typed figure split by a daemon share may be, per
+// field: what gives the thinner of the two containers the least a runner needs,
+// store.MinRunnerCPUs and store.MinRunnerMemoryMB. The API refuses a typed size
+// below it; this holds a minimum from the fleet or the host to the same line,
+// so a reduced pair never starves one half.
+func typedPairFloor(p *store.Pool) Reservation {
+	return Reservation{
+		CPUs:     store.MinRunnerCPUs * p.Resources.CPUPairFactor(),
+		MemoryMB: int64(math.Ceil(float64(store.MinRunnerMemoryMB) * p.Resources.MemoryPairFactor())),
+	}
+}
+
 // comfortFloor is ShareFloor for a pool nobody gave a minimum: the bare
 // minimum for one runner, or a comfortable figure for each of a pair.
 //
@@ -684,14 +719,8 @@ func comfortFloor(p *store.Pool) Reservation {
 // never measured constrains nothing: an agent that predates the fields places
 // by slots alone, which is what keeps an upgrade from emptying a fleet.
 func fits(left, want Reservation, known store.HostAllocation) bool {
-	if known.DiskKnown {
-		// A host at or below its disk reserve takes no runner at all, however
-		// little the pool asks for. The reserve is the room the machine needs
-		// to do the work -- an image layer, a checkout, a log -- and not a
-		// budget to be spent down to nothing.
-		if known.DiskMB <= 0 || left.DiskMB < want.DiskMB {
-			return false
-		}
+	if !diskFits(left, want, known) {
+		return false
 	}
 	if known.CPUsKnown && left.CPUs+cpuEpsilon < want.CPUs {
 		return false

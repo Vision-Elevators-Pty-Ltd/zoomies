@@ -50,6 +50,7 @@ type Config struct {
 	Kennel         Kennel         `yaml:"kennel"`
 	UI             UI             `yaml:"ui"`
 	Backup         Backup         `yaml:"backup"`
+	Maintenance    Maintenance    `yaml:"maintenance"`
 	Assistant      Assistant      `yaml:"assistant"`
 	Optimisation   Optimisation   `yaml:"optimisation"`
 
@@ -247,6 +248,11 @@ type Backup struct {
 	// beyond it are deleted after each new one. Zero keeps every one. Copies
 	// an operator uploaded are never counted and never deleted by this.
 	Keep int `yaml:"keep"`
+	// PreMigrationKeep is how many of the copies the store takes of the
+	// database before a migration are kept, newest first. At least one: a copy
+	// taken before an upgrade is the one way back from it, and once the upgrade
+	// has run nothing can take it again.
+	PreMigrationKeep int `yaml:"pre_migration_keep"`
 	// Remotes are the S3-compatible buckets every new backup is copied to.
 	// Empty is the old behaviour and still the default: nothing leaves the
 	// host unless somebody says where it goes.
@@ -258,6 +264,28 @@ type Backup struct {
 	// zoomies.yaml in front of it. Keep the file mode 0600 and prefer
 	// ZOOMIES_BACKUP_REMOTE_SECRET_ACCESS_KEY for the secret.
 	Remotes []BackupRemote `yaml:"remotes"`
+}
+
+// Maintenance is how the controller tidies its own state directory.
+type Maintenance struct {
+	// Interval is how often the scheduled pass runs. The pass removes the
+	// controller's own backups beyond backup.keep and the copies it took before a
+	// migration beyond backup.pre_migration_keep. Zero switches the scheduled pass
+	// off. The pre-migration copies are also pruned once when the controller
+	// starts, whatever this says, so that switching the pass off cannot leave
+	// copies that nothing ever removes.
+	Interval time.Duration `yaml:"interval"`
+	// Compact says whether the pass gives the database file's free pages back to
+	// the disk, and for which databases: "off", "incremental" (a database that was
+	// made in incremental auto-vacuum mode, which every database created by this
+	// release is) or "convert" (also rewrite an older database into that mode,
+	// once). Rewriting holds the writer for as long as it takes, so it is never
+	// done unless somebody chose it.
+	Compact string `yaml:"compact"`
+	// CompactFreePercent is the share of the database file that has to be free
+	// pages before the pass acts, and the share it stops at. It also acts only on
+	// a file with a good deal of free space, whatever the share.
+	CompactFreePercent int `yaml:"compact_free_percent"`
 }
 
 // BackupRemote is one S3-compatible destination: a bucket somebody else's disk
@@ -707,8 +735,24 @@ type GitHub struct {
 	RunnerVersion string `yaml:"runner_version"`
 }
 
+// AgentDisk is how much free disk the agent's work directory should keep. The
+// two warning levels feed doctor's free-space check and change nothing else;
+// the stop reserve is the only one that changes what the agent does.
+type AgentDisk struct {
+	// WarnFreePercent warns below this share of the filesystem free. Zero
+	// turns the percentage warning off.
+	WarnFreePercent float64 `yaml:"warn_free_percent"`
+	// WarnFreeGiB warns below this many GiB free. Zero turns it off.
+	WarnFreeGiB float64 `yaml:"warn_free_gib"`
+	// StopFreeGiB refuses new runners below this many GiB free, so a job that
+	// would fill the disk is not started on a host already close to it. Running
+	// jobs are never touched. Zero, the default, turns the reserve off.
+	StopFreeGiB float64 `yaml:"stop_free_gib"`
+}
+
 // Agent configures the runner-executing half of the system.
 type Agent struct {
+	Disk AgentDisk `yaml:"disk"`
 	// Embedded runs an agent inside the controller process, so the single-VM
 	// case needs exactly one process.
 	Embedded bool   `yaml:"embedded"`
@@ -797,6 +841,27 @@ type Agent struct {
 	// DockerBuildCacheMB is the target for unused Docker builder cache. Zero
 	// disables automatic cache pruning on shared or externally managed daemons.
 	DockerBuildCacheMB int `yaml:"docker_build_cache_mb"`
+	// DockerImageHousekeeping opts this Docker host into release image retention.
+	DockerImageHousekeeping bool `yaml:"docker_image_housekeeping"`
+	// RegistryMirror is the pull-through mirror of Docker Hub's public images
+	// that a host offers the docker-in-docker sidecars it starts.
+	RegistryMirror RegistryMirror `yaml:"registry_mirror"`
+}
+
+// MinRegistryMirrorBytes is the smallest size a registry mirror may be given
+// other than zero.
+const MinRegistryMirrorBytes int64 = 1 << 30
+
+// RegistryMirror configures the host's registry mirror. It is off until asked
+// for, because it opens a listener on the host and changes a sidecar's command.
+type RegistryMirror struct {
+	// Enabled turns the mirror on. A sidecar that uses a custom image is left as
+	// it is whether or not this is set.
+	Enabled bool `yaml:"enabled"`
+	// MaxBytes bounds what the mirror keeps on disk. Zero is the backend's
+	// default and any other value is at least one gibibyte; there is no
+	// unbounded mirror.
+	MaxBytes int64 `yaml:"max_bytes"`
 }
 
 // Scheduler tunes the scaling loop.
@@ -814,17 +879,33 @@ type Scheduler struct {
 	// to need from their recent runs. Shadow, the default, works it out and
 	// records where it would have differed without changing placement.
 	HistorySizing string `yaml:"history_sizing"`
+	// HistoryPercentile is which of the memory needs of the jobs waiting on a
+	// pool a runner is sized for, 1 to 100: the nearest-rank percentile of them,
+	// each job counted once, so a few heavy jobs do not size every runner. 100 is
+	// the heaviest, and what history sizing did before this setting.
+	HistoryPercentile int `yaml:"history_percentile"`
+	// HistoryMaxMultiple is how many times its slot's share of its host's memory
+	// a runner sized from history may be given, 1 to 8. One never raises a runner
+	// above its share and leaves the history to choose the host alone.
+	HistoryMaxMultiple int `yaml:"history_max_multiple"`
+	// ElasticCPUHistory is off, shadow or on: whether elastic CPU stops lending to
+	// a job whose recent runs were never held back by their quota, from the
+	// throttling counters their runners reported. Shadow, the default, works out
+	// what the ceiling would have been and records it without applying it.
+	ElasticCPUHistory string `yaml:"elastic_cpu_history"`
 	// HistoryRaise is on or off: whether a runner of a pool with a typed
 	// memory size may hold more than that size when its job's history says
 	// the job needs more (MemoryBookingHeadroomPercent on top of the larger of
 	// the ninetieth percentile of its peaks and the limit a run was killed
-	// at), up to twice the typed size and never past what its host can hold.
+	// at), up to HistoryRaiseMaxFactor times the typed size and never past what its host can hold.
 	// Runners are created at the larger size where a host has room (one per
 	// such job waiting, or every one while such a job waits for a pair held
 	// to one shared limit), and one whose job turns out heavier than it is
 	// given a memory-valve rule to grow into it. Off is the typed size,
 	// always.
 	HistoryRaise string `yaml:"history_raise"`
+	// HistoryRaiseMaxFactor bounds history raises relative to the typed memory.
+	HistoryRaiseMaxFactor float64 `yaml:"history_raise_max_factor"`
 	// OldestFirst is on or off: whether the room on a full fleet goes to the
 	// oldest waiting job first. On, each pass lines up every pool's oldest
 	// waiting job across all pools and holds room for it: where its runner
@@ -909,9 +990,19 @@ type Scheduler struct {
 	// left on it, so a stop lost to a controller restart stops holding a host
 	// slot for ever. A runner still finishing a job is never touched by it.
 	DrainTimeout time.Duration `yaml:"drain_timeout"`
+	// DrainGrace is how long a busy runner that is drained is left to
+	// finish its job, taking no other, before it is stopped with the job still
+	// running. Zero waits for the job however long it takes.
+	DrainGrace time.Duration `yaml:"drain_grace"`
 	// MaxCreatesPerTick caps how many runners may be created in one pass, so a
 	// thundering herd of queued jobs cannot exhaust a host in one go.
 	MaxCreatesPerTick int `yaml:"max_creates_per_tick"`
+	// StartsUnderPressure is how many runners a host under CPU pressure may
+	// have starting at once, and how many docker-in-docker runners its agent
+	// initialises at once. One keeps a saturated host from initialising several
+	// daemons together; more shortens the wait for a turn on a host that can
+	// carry it.
+	StartsUnderPressure int `yaml:"starts_under_pressure"`
 	// RegistrationConcurrency bounds outstanding credential requests per installation.
 	RegistrationConcurrency int `yaml:"registration_concurrency"`
 	// DefaultRunnerLimits gives a runner whose pool sets no CPU or memory
@@ -933,6 +1024,25 @@ type Scheduler struct {
 	// survives a controller restart, and a re-run an operator asked for by
 	// hand counts against it like any other.
 	AutoRerunLimit int `yaml:"auto_rerun_limit"`
+	// CPUHoldPercent is the CPU occupancy, as a share of the host with lent CPU
+	// taken out, at which the clock towards holding new starts begins. Zero is
+	// the default, 95.
+	CPUHoldPercent float64 `yaml:"cpu_hold_percent"`
+	// CPUHoldWindow is how long occupancy has to stay at or above
+	// CPUHoldPercent before new starts are held. Zero is the default, 30s; it
+	// can be no longer than the throttle ladder's step, which the hold feeds.
+	CPUHoldWindow time.Duration `yaml:"cpu_hold_window"`
+	// CPUReleasePercent is the occupancy below which a hold is lifted and a
+	// throttled host counts as calm again. Zero is the default, 85; it has to
+	// be below CPUHoldPercent, or a host would be released while still held.
+	CPUReleasePercent float64 `yaml:"cpu_release_percent"`
+	// CPUPacedPercent is the occupancy at or above which runners are started a
+	// few at a time, each waiting for the ones before it to come up. Zero is
+	// the default, 85.
+	CPUPacedPercent float64 `yaml:"cpu_paced_percent"`
+	// ElasticCPUBusyPercent is the occupancy at or above which a host lends
+	// its runners no spare CPU. Zero is the default, 85.
+	ElasticCPUBusyPercent float64 `yaml:"elastic_cpu_busy_percent"`
 	// MemoryOvercommitPercent is how much of each host's allocatable memory
 	// the scheduler may book, in percent: 100 books the machine once, 200
 	// twice. Only the booking is scaled. Containers keep their real limits,
@@ -1331,6 +1441,7 @@ func Default() *Config {
 			RunnerImage:               DefaultRunnerImage,
 		},
 		Agent: Agent{
+			Disk:              AgentDisk{WarnFreePercent: 10, WarnFreeGiB: 10},
 			Embedded:          true,
 			Capacity:          defaultCapacity(),
 			Backend:           "docker",
@@ -1360,21 +1471,34 @@ func Default() *Config {
 			// The genuinely broken create does not wait for this: the agent
 			// reports the failure and the row fails on the report. This is the
 			// backstop for the create that is never reported at all.
-			ProvisionTimeout:        20 * time.Minute,
-			DrainTimeout:            15 * time.Minute,
+			ProvisionTimeout: 20 * time.Minute,
+			DrainTimeout:     15 * time.Minute,
+			// The five minutes every drain gave a running job before this was
+			// a setting.
+			DrainGrace:              5 * time.Minute,
 			MaxCreatesPerTick:       10,
 			DefaultRunnerLimits:     true,
 			RegistrationConcurrency: 1,
+			StartsUnderPressure:     1,
 			PlacementMode:           "headroom",
 			HostOrder:               "headroom",
 			HistorySizing:           "shadow",
+			HistoryPercentile:       75,
+			HistoryMaxMultiple:      2,
+			ElasticCPUHistory:       "shadow",
 			// On, because it only ever acts for a job whose own history says the
 			// typed size kills it, and only on a host with room for the rest.
-			HistoryRaise: "on",
+			HistoryRaise:          "on",
+			HistoryRaiseMaxFactor: 1.25,
 			// On: a full fleet otherwise starves its largest runners (13 Nov
 			// 2026: a 24 GB job overtaken by 18-56 younger ones for 8-10 min).
 			OldestFirst:             "on",
 			HostThrottling:          true,
+			CPUHoldPercent:          95,
+			CPUHoldWindow:           30 * time.Second,
+			CPUReleasePercent:       85,
+			CPUPacedPercent:         85,
+			ElasticCPUBusyPercent:   85,
 			HostAutoAdjust:          true,
 			AutoRerunLimit:          1,
 			MemoryOvercommitPercent: 100,
@@ -1469,7 +1593,14 @@ func Default() *Config {
 		// minute, so a day is the right grain; seven copies bounds the disk
 		// on a fleet whose database is large, and covers the week it takes
 		// to notice a mistake made on Monday.
-		Backup:         Backup{Interval: 24 * time.Hour, Keep: 7},
+		//
+		// Two copies from before a migration: the upgrade that just happened,
+		// and the one before it, which is the one an operator reaches for when
+		// the first went unnoticed. More would be a copy of the whole database
+		// per release on the disk the fleet also needs. Tidied once a day, which
+		// is as often as the backups they sit beside are taken.
+		Backup:         Backup{Interval: 24 * time.Hour, Keep: 7, PreMigrationKeep: 2},
+		Maintenance:    Maintenance{Interval: 24 * time.Hour, Compact: "incremental", CompactFreePercent: 20},
 		CapacityDemand: CapacityDemand{Cooldown: 10 * time.Minute, Timeout: 10 * time.Second},
 		// Off. Once a day for what has to be read from GitHub, because the
 		// facts it asks about (a repository's visibility, how a run was
@@ -1530,7 +1661,7 @@ var DefaultRunnerDockerImage = stockRunnerDockerRepository + ":" + naming.Runner
 // The two repositories RunnerImageFor translates between.
 const (
 	stockRunnerRepository       = "ghcr.io/eyupio/zoomies-runner"
-	stockRunnerDockerRepository = "ghcr.io/eyupio/zoomies-runner-docker"
+	stockRunnerDockerRepository = naming.RunnerDockerImageRepo
 )
 
 // ResolvePoolRunnerImage keeps automatic images on the build's channel, including

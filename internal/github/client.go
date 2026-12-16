@@ -11,10 +11,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/eyupio/zoomies/internal/config"
+	"github.com/eyupio/zoomies/internal/gitbare"
 	"github.com/eyupio/zoomies/internal/store"
 )
 
@@ -132,16 +134,29 @@ var ErrInvalid = errors.New("github: refused as invalid")
 var ErrRunnerBusy = errors.New("github: runner is still running a job")
 
 // JITRequest asks GitHub for a just-in-time runner configuration.
+// MaxJITLabels is the most labels GitHub accepts in one request to create a
+// just-in-time runner configuration (the labels parameter of
+// "Create configuration for a just-in-time runner", organisation and
+// repository alike).
+const MaxJITLabels = 100
+
 type JITRequest struct {
 	// Name must be unique within the target. GitHub rejects reuse.
 	Name string
-	// Labels are the custom labels this runner advertises, without the
-	// implicit self-hosted/os/arch set.
+	// Labels are every label this runner advertises. A just-in-time
+	// configuration carries exactly these: GitHub adds no self-hosted, OS or
+	// architecture label of its own, so the caller includes them. At most
+	// MaxJITLabels after de-duplication.
 	Labels []string
 	// RunnerGroupID is 1 (Default) unless the pool names a group.
 	RunnerGroupID int64
 	// WorkFolder defaults to "_work".
 	WorkFolder string
+	// Repo is the repository to register the runner on, in owner/name form. It
+	// is required on a personal account, which has nowhere else to put a
+	// runner, and ignored everywhere else: an organisation's runner belongs to
+	// the organisation and a repository installation has only the one.
+	Repo string
 }
 
 // JITConfig is the base64 blob handed to `actions-runner --jitconfig`. It
@@ -175,6 +190,9 @@ type Runner struct {
 	Labels []string
 	// Ephemeral is reported by GitHub for JIT-configured runners.
 	Ephemeral bool
+	// Repo is the repository the runner is registered on, in owner/name form,
+	// when it was found on a personal account. Empty otherwise.
+	Repo string
 }
 
 // QueuedJob is a job the fallback poller found unfinished: waiting for a
@@ -216,6 +234,31 @@ type WorkflowRunState struct {
 	// identity of a workflow that its display name, which two files can
 	// share, is not.
 	Path string
+	// HeadBranch and HeadSHA are the ref and commit the run was for. A run
+	// GitHub starts itself on a pull request (code scanning's default setup is
+	// one) links no pull request and reports "dynamic" as its event; the ref,
+	// refs/pull/7/head, is then the only thing that says whose it is.
+	HeadBranch string
+	HeadSHA    string
+}
+
+// PullOfRef is the pull request a ref of the form refs/pull/7/head or
+// refs/pull/7/merge belongs to, and whether the ref is one. A branch name
+// cannot be mistaken for it: GitHub keeps refs/pull for itself.
+func PullOfRef(ref string) (int, bool) {
+	rest, ok := strings.CutPrefix(ref, "refs/pull/")
+	if !ok {
+		return 0, false
+	}
+	number, kind, ok := strings.Cut(rest, "/")
+	if !ok || (kind != "head" && kind != "merge") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(number)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // Cancelled reports whether GitHub has finished the whole run as cancelled.
@@ -262,6 +305,11 @@ type AppInfo struct {
 	// missing permission, and the one nothing in Zoomies could previously say
 	// anything about.
 	RepositorySelection string
+	// AccountType is what GitHub says the installation's account is. A person
+	// and an organisation keep their runners in different places and need
+	// different permissions for them, and the name alone does not say which an
+	// account is, so this is asked rather than assumed.
+	AccountType store.AccountType
 }
 
 // RateLimit reports the installation's remaining API quota, which the UI shows
@@ -293,6 +341,12 @@ type Client interface {
 	// DeleteRunner removes a registration. Deleting one that is already gone
 	// returns nil, because the desired end state has been reached.
 	DeleteRunner(ctx context.Context, id int64) error
+	// RemoveRunnerLabels takes every custom label off a registration, leaving
+	// the ones GitHub sets itself. GitHub assigns a job only to a runner whose
+	// labels match it, so a runner without its pool's labels finishes the job
+	// it has and is given no other. A registration GitHub has already
+	// forgotten returns nil.
+	RemoveRunnerLabels(ctx context.Context, id int64) error
 	// ListRunnerGroups returns the target's runner groups.
 	ListRunnerGroups(ctx context.Context) ([]RunnerGroup, error)
 	// CreateRunnerGroup creates an organisation runner group. Repository
@@ -308,6 +362,13 @@ type Client interface {
 	// GetWorkflowRun reads the run-level status used to distinguish one
 	// cancelled job from cancellation of the entire workflow run.
 	GetWorkflowRun(ctx context.Context, repo string, runID int64) (*WorkflowRunState, error)
+	// ArchiveOf reads one commit's tree from the repository's archive, bounded
+	// on the way in and on expansion, so a controller without Git can build the
+	// repository a merge worker is given.
+	ArchiveOf(ctx context.Context, repo, commit string, opts gitbare.ArchiveOptions) ([]gitbare.File, error)
+	// CommitOf reads one commit's tree id and parents, which is the identity
+	// the archive's files are checked against before anything is merged.
+	CommitOf(ctx context.Context, repo, commit string) (CommitInfo, error)
 	// CancelWorkflowRun asks GitHub to cancel the entire run containing a job.
 	// Force bypasses conditions that may otherwise keep a run cancelling.
 	CancelWorkflowRun(ctx context.Context, repo string, runID int64, force bool) error
@@ -338,6 +399,10 @@ type Client interface {
 	// ListWorkflows returns the workflow files at the top of a repository's
 	// .github/workflows, with their contents.
 	ListWorkflows(ctx context.Context, repo string) ([]WorkflowFile, error)
+	// ReadFile returns one file from a repository's default branch, or an error
+	// wrapping ErrNotFound when there is none. It exists for the files a
+	// workflow refers to, such as a local action's action.yml.
+	ReadFile(ctx context.Context, repo, path string) (string, error)
 	// ReadReadme returns the README GitHub renders on the repository's front
 	// page, or ErrNoReadme when there is none. It is where the badge goes.
 	ReadReadme(ctx context.Context, repo string) (*Readme, error)
@@ -399,6 +464,64 @@ type PullRequest struct {
 	Number  int    `json:"number"`
 	HTMLURL string `json:"html_url"`
 	Branch  string `json:"branch"`
+}
+
+// CommitInfo is one commit as a merge fetch needs it: the id GitHub gave it, the
+// tree it points at, and the commits it follows. Nothing else about a commit is
+// read, because nothing else decides whether a repository was reconstructed
+// correctly.
+type CommitInfo struct {
+	SHA     string
+	Tree    string
+	Parents []string
+}
+
+// CommitOf reads one commit's tree id and parents.
+//
+// It is one API call and it is not optional: the archive tells the controller
+// what a commit's files are, and this tells it what those files must hash to. A
+// reconstruction the provider would not recognise is refused by comparing the
+// two, so a repair can never merge a tree nobody is looking at.
+func (c *appClient) CommitOf(ctx context.Context, repo, commit string) (CommitInfo, error) {
+	owner, name, err := c.repository(repo)
+	if err != nil {
+		return CommitInfo{}, err
+	}
+	if strings.TrimSpace(commit) == "" {
+		return CommitInfo{}, errors.New("github: no commit was named")
+	}
+	read, resp, err := c.asInstallation.Git.GetCommit(ctx, owner, name, commit)
+	if err != nil {
+		return CommitInfo{}, c.fail("read commit "+commit, resp, err)
+	}
+	info := CommitInfo{SHA: read.GetSHA(), Tree: read.GetTree().GetSHA()}
+	for _, parent := range read.Parents {
+		if sha := parent.GetSHA(); sha != "" {
+			info.Parents = append(info.Parents, sha)
+		}
+	}
+	if info.SHA == "" || info.Tree == "" {
+		return CommitInfo{}, fmt.Errorf("github: commit %s came back without a tree, so nothing can be checked against it", commit)
+	}
+	return info, nil
+}
+
+// repository works out which owner and repository a call names: the one given,
+// or the installation's own when it targets a single repository.
+func (c *appClient) repository(repo string) (owner, name string, err error) {
+	if repo == "" {
+		repo = c.repo
+	}
+	if repo == "" {
+		return "", "", fmt.Errorf("github: this installation %q names an organisation, so the repository must be given", c.target)
+	}
+	if strings.Contains(repo, "/") {
+		return splitRepo(repo)
+	}
+	if c.owner == "" {
+		return "", "", fmt.Errorf("github: %q is not a repository; write it owner/name", repo)
+	}
+	return c.owner, repo, nil
 }
 
 // Factory builds a Client for an installation. The controller holds one

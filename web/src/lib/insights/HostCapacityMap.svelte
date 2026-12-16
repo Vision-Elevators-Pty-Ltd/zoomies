@@ -62,6 +62,7 @@
   import Switch from '$lib/components/Switch.svelte';
   import { NO_VALUE } from '$lib/format';
   import { fleet } from '$lib/state/fleet.svelte';
+  import { diskProblemFor } from '$lib/hosts/disk';
   import { remember, remembered } from '$lib/state/prefs.svelte';
   import { session } from '$lib/state/session.svelte';
   import { hostStatus } from '$lib/status';
@@ -83,6 +84,7 @@
     metricValue,
     overflowCeiling,
     peakOf,
+    startsAtOnce,
     windowSlots,
     type Metric,
     type MetricKey,
@@ -410,7 +412,11 @@
   );
 
   const description = $derived(
-    `${hosts.length === 0 ? 'No hosts yet. ' : ''}${chosen.name}. Solid lines are measured by the agent; dashed ones are what the scheduler has promised or what the host holds. Each figure is a share of the machine, so they read against each other, and from ${PRESSURE}% the scheduler places one runner at a time.`,
+    `${hosts.length === 0 ? 'No hosts yet. ' : ''}${chosen.name}. Solid lines are measured by the agent; dashed ones are what the scheduler has promised or what the host holds. Each figure is a share of the machine, so they read against each other${
+      hosts.length === 0
+        ? '.'
+        : `, and from ${PRESSURE}% the scheduler places ${startsAtOnce(hosts[0])}.`
+    }`,
   );
   const moment = $derived(reading ? `at ${stamp(activeAt)}` : 'now');
   const valuetext = $derived(
@@ -462,7 +468,12 @@
       <button type="button" class="toggle" aria-pressed={shown} onclick={() => toggleHost(id)}>
         <span class="swatch" style:background={tone}></span>
         <span class="name">{host.name ?? id}</span>
-        <StatusDot status={hostStatus(host)} size="sm" />
+        <!-- The card's own verdict, disk included: a host the map showed as ready
+             while its card said "Disk blocked" hid why its spare slots took nothing. -->
+        <StatusDot
+          status={hostStatus(host, Boolean(diskProblemFor(host, fleet.problems)))}
+          size="sm"
+        />
       </button>
     </Tooltip>
     <span class="meters">
@@ -883,10 +894,8 @@
   }
   .reading thead th {
     color: var(--z-text-subtle);
-    font-size: var(--z-text-2xs);
+    font-size: var(--z-text-xs);
     font-weight: var(--z-weight-medium);
-    letter-spacing: var(--z-tracking-wide);
-    text-transform: uppercase;
   }
   /*
     The name column takes whatever the figures do not want, and clips.

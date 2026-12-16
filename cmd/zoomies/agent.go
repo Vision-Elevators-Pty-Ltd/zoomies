@@ -15,9 +15,11 @@ import (
 	"github.com/eyupio/zoomies/internal/config"
 	"github.com/eyupio/zoomies/internal/hosttune"
 	"github.com/eyupio/zoomies/internal/installer"
+	"github.com/eyupio/zoomies/internal/machine"
 	"github.com/eyupio/zoomies/internal/store"
 	"github.com/eyupio/zoomies/internal/updates/channel"
 	"github.com/eyupio/zoomies/internal/wsl"
+	"github.com/eyupio/zoomies/internal/wsl/launcher"
 )
 
 // runAgent is `zoomies agent`: either the daemon, or its `join` subcommand.
@@ -79,6 +81,7 @@ func runAgentDaemon(ctx context.Context, e *env, args []string) error {
 	if *joinToken != "" {
 		cfg.Agent.JoinToken = *joinToken
 	}
+	cfg.Agent.Name = claimedName(cfg.Agent.JoinToken, cfg.Agent.Name, machine.Hostname())
 	if cfg.Agent.ControllerURL == "" {
 		return errors.New("no controller to talk to: set agent.controller_url in zoomies.yaml, " +
 			"or pass --controller https://zoomies.example.com (ZOOMIES_CONTROLLER_URL works too)")
@@ -146,27 +149,30 @@ func runAgentDaemon(ctx context.Context, e *env, args []string) error {
 	defer transport.Close()
 
 	health := hosttune.LocalOptions(cfg.Agent.WorkDir)
+	health.Disk = &hosttune.DiskThresholds{WarnFreePercent: cfg.Agent.Disk.WarnFreePercent, WarnFreeGiB: cfg.Agent.Disk.WarnFreeGiB}
 	health.DockerHost = cfg.Agent.DockerHost
 	health.HostReportPath = filepath.Join(config.SharedDir(), "host-health", "report.json")
 	a, err := agent.New(agent.Options{
-		Doctor:             hosttune.NewMonitor(hosttune.New(health)),
-		Name:               cfg.Agent.Name,
-		WorkDir:            cfg.Agent.WorkDir,
-		Capacity:           cfg.Agent.Capacity,
-		Labels:             cfg.Agent.Labels,
-		DevicesOnly:        cfg.Agent.DevicesOnly,
-		Backends:           backends,
-		DefaultBackend:     store.BackendKind(cfg.Agent.Backend),
-		Transport:          transport,
-		HeartbeatInterval:  cfg.Agent.HeartbeatInterval,
-		FinishedRetention:  cfg.Agent.FinishedRetention,
-		BootstrapCPUGrace:  cfg.Agent.BootstrapCPUGrace,
-		PrewarmJitter:      cfg.Agent.PrewarmJitter,
-		PrewarmTimeout:     cfg.Agent.PrewarmTimeout,
-		DockerBuildCacheMB: cfg.Agent.DockerBuildCacheMB,
-		Logger:             log,
-		UpdateDir:          agentUpdateDir(cfg.Path()),
-		HelperHost:         agent.LocalHelperHost,
+		StopFreeGiB:             cfg.Agent.Disk.StopFreeGiB,
+		Doctor:                  hosttune.NewMonitor(hosttune.New(health)),
+		Name:                    cfg.Agent.Name,
+		WorkDir:                 cfg.Agent.WorkDir,
+		Capacity:                cfg.Agent.Capacity,
+		Labels:                  cfg.Agent.Labels,
+		Backends:                backends,
+		DefaultBackend:          store.BackendKind(cfg.Agent.Backend),
+		Transport:               transport,
+		HeartbeatInterval:       cfg.Agent.HeartbeatInterval,
+		FinishedRetention:       cfg.Agent.FinishedRetention,
+		BootstrapCPUGrace:       cfg.Agent.BootstrapCPUGrace,
+		PrewarmJitter:           cfg.Agent.PrewarmJitter,
+		PrewarmTimeout:          cfg.Agent.PrewarmTimeout,
+		DockerBuildCacheMB:      cfg.Agent.DockerBuildCacheMB,
+		DockerImageHousekeeping: cfg.Agent.DockerImageHousekeeping,
+		Logger:                  log,
+		UpdateDir:               agentUpdateDir(cfg.Path()),
+		HelperHost:              agent.LocalHelperHost,
+		DevicesOnly:             cfg.Agent.DevicesOnly,
 		// Asked only to look at the helper's units, so that a helper that has
 		// stopped is told from one that is slow; the repair itself is root's.
 		UnitRun:   channel.RunCommand,
@@ -194,6 +200,18 @@ func runAgentDaemon(ctx context.Context, e *env, args []string) error {
 
 	fmt.Fprintf(e.out, "zoomies agent %q -> %s\n", cfg.Agent.Name, transport.Describe())
 	return a.Run(ctx)
+}
+
+// claimedName is what an agent calls itself. One that was shipped with no
+// credential and asks for one (agent.ClaimToken) is asking as the machine whose
+// name its provider gave its hostname, so the hostname is its name whatever it
+// was configured with: the default is derived from the hardware, and a name the
+// machine was never given would be refused.
+func claimedName(joinToken, configured, hostname string) string {
+	if strings.TrimSpace(joinToken) == agent.ClaimToken {
+		return hostname
+	}
+	return configured
 }
 
 // agentUpdateDir finds the update folder the helper beside this agent reads, the
@@ -361,7 +379,7 @@ func wslOptions() wsl.Options {
 	if real, err := filepath.EvalSymlinks(bin); err == nil {
 		bin = real
 	}
-	return wsl.Options{Binary: bin}
+	return wsl.Options{Binary: bin, Launcher: launcher.Exe(runtime.GOARCH)}
 }
 
 // runWSLEnsure is `zoomies agent --wsl-ensure`. Problems are printed as

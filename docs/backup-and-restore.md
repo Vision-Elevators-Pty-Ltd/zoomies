@@ -29,6 +29,84 @@ actually are on this host.
 
 A container deployment keeps all of it in the `zoomies-data` volume.
 
+### What is in the state directory
+
+The state directory holds more than the database. Beside it the controller
+keeps the copies of the database it takes of itself, every backup somebody
+uploads or fetches back from a remote lands in the same place, and a restore sets
+the old live database aside there, so a directory that holds one database can
+hold ten of them. `zoomies storage` (or `GET /api/v1/storage`) says what is
+there:
+
+```text
+PATH                                   CLASS                 SIZE
+work                                   unknown               2.0 GB
+backups/zoomies-20261101-000000        kept                  1.1 GB
+backups/zoomies-20261109-040000        regenerable           1.1 GB
+zoomies.db                             essential             1.1 GB
+zoomies.db-wal                         essential (optional)  4.0 MB
+pre-migration/zoomies-20261105-100000  regenerable           1.0 MB
+
+directory           /var/lib/zoomies
+total               5.3 GB
+carry when moving   4.2 GB  essential, kept and unknown
+can be left behind  1.1 GB  regenerable
+database            1.1 GB, of which 256.0 MB is free pages a delete left in the file (incremental auto-vacuum)
+backups go to       /var/lib/zoomies/backups
+disk free           42.0 GB
+
+A pre-migration copy is the rollback for the last upgrade, and cannot be taken again once the upgrade has run.
+The encryption key is listed only when it lives in this directory. By default it is in the
+configuration directory, which this does not read, and a move needs it as well.
+```
+
+Each entry has one of four classes, and the class is what to read when you are
+about to copy the directory to another machine, size a disk or lower retention.
+
+| Class | What it is | Moving to another machine |
+| --- | --- | --- |
+| `essential` | The database, its write-ahead files and its lock while it is open (`optional`, because a clean stop leaves none of them), and the encryption key when it lives in this directory. | Carry it. |
+| `kept` | Something that is somebody's own and that nothing deletes: an uploaded or fetched backup, and the live database a restore set aside (`zoomies.db.before-restore-…`), which is the way back from that restore. | Carry it if you want it. |
+| `regenerable` | Something the controller does not need to start and that you lose nothing of yours by leaving behind: a backup the controller took of itself (scheduled, manual, from the command line or by an upgrade), the caches under `shared/cache`, the notes about a restore, and a transfer's staging directory. A copy taken before a migration is in this class too, with one difference: it is the rollback for the last upgrade, and once the upgrade has run nothing can take it again. | Leave it, but think before you delete a pre-migration copy you might need to roll back to. |
+| `unknown` | Something this report does not class, so treat it as essential: the rest of `shared` (the update helper's folder and the host health report, which the installer makes and the controller does not rebuild), the agent's `work`, a self-signed certificate's `tls`, and anything somebody else put there. | Carry it: the safe mistake is to carry too much. |
+
+So a move needs the `essential` and `kept` entries, plus whatever is `unknown`,
+and not the rest. The encryption key is listed only when it lives in this
+directory; by default it is in the configuration directory, which the report does
+not read, and a move needs it as well. The agent's `work` directory holds its
+credentials beside scratch space, and a controller with a self-signed
+certificate keeps it in `tls`, so both are reported as `unknown` rather than
+guessed at; the size is there for when you want to know where the space went.
+
+A few things are worth knowing about what the report reads:
+
+* A backup directory set with `backup.directory` to somewhere outside the state
+  directory is not walked, because a copy of the state directory does not carry
+  it either; `backups go to` says where it is. One nested deeper inside the state
+  directory is counted whole under its top-level entry as `unknown`, and one that
+  is the state directory itself has its copies listed one by one.
+* Sizes are those of the regular files. A symbolic link counts as nothing and is
+  never followed, so a `backups` directory that is a link to another volume
+  shows as empty.
+* One thing the report cannot read does not stop it. A backup whose database
+  nobody can open is listed as `unknown`, and a directory it cannot list is one
+  entry of its own, because this is the report to reach for when the disk is
+  full.
+* It reads every file, so a very large cache makes it slow. A request that is
+  given up on stops the walk at the next file.
+
+The database's own size matters twice. Deleting rows moves pages to a free
+list inside the file and the file does not get shorter by itself, so `database`
+also says how much of it is free pages and which auto-vacuum mode it was made in.
+In `incremental` mode, which every database this release creates is, the
+scheduled maintenance pass gives those pages back to the disk in short slices (see
+[`maintenance.compact`](configuration.md#maintenance)). A database made by an
+earlier release says `none`: it stays at its high-water mark until
+`maintenance.compact` is set to `convert`, which rewrites it once. A backup is
+written by `VACUUM INTO`, a compact copy of the live data, which is why a backup
+can be much smaller than the file it came from, and it keeps the mode the
+database had, so a restore does not change it.
+
 ## Taking a backup
 
 There are three ways, and they write the same thing: a timestamped directory,
@@ -44,9 +122,9 @@ by any of them is restorable by any of the others.
   every fifteen minutes.
 * **Settings → Backups** takes one on demand, lists every copy in the
   directory with what its manifest says, verifies, downloads, uploads and
-  deletes them, and stages a restore. It needs the administrator role, because
-  a backup is the whole database. The rest of this page says what each button
-  does.
+  deletes them, and stages a restore. It needs the platform role, the one that
+  belongs to whoever runs the controller, because a backup is the whole
+  database. The rest of this page says what each button does.
 * **`zoomies backup`** on the command line:
 
 ```sh
@@ -365,8 +443,13 @@ So they all happen before anything is moved.
   connection it opened afterwards would read the restored one, and the writes
   it made in between would land in the file nobody looks at again. Nothing
   fails at the time, which is what makes it worth refusing.
+* **A copy that is not the file that was taken.** The database's digest is
+  compared with the one its manifest recorded, the same comparison `verify`
+  makes, so a backup that was truncated or swapped on the shelf is refused with
+  that reason even when the damaged file would still open. A backup with no
+  recorded digest (an older one) skips this and is checked as below.
 * **A copy that is not sound.** The backup's database is opened and integrity
-  checked first.
+  checked next.
 * **A backup from a newer release.** The store refuses a ledger naming
   migrations this binary does not have, and the refusal names them.
 * **The wrong encryption key.** The manifest's fingerprint is compared against
@@ -375,7 +458,10 @@ So they all happen before anything is moved.
 * **An existing database.** `--replace` is required, and it moves the database
   that was there to `zoomies.db.before-restore-<timestamp>` rather than
   deleting it, with its `-wal` and `-shm`, which belong to that database and
-  would otherwise be replayed into the restored one.
+  would otherwise be replayed into the restored one. The backup is copied
+  beside the database and synced first, and only then are the two moved, so a
+  copy that fails (a full disk, say) leaves the database exactly where it was;
+  if the last move fails, the database that was set aside is put back.
 
 ### What it invalidates
 
@@ -414,14 +500,23 @@ beside the database, so restoring an old backup does not consume it.
 
 Whenever a controller starts and finds migrations pending on an existing
 database, it copies it to `pre-migration/zoomies-<timestamp>/` before applying
-anything, and keeps the last two. Migrations are one-way and the release that
-wrote a database will refuse to open it once a newer one has moved it on, so
-this is the rollback for an upgrade nobody planned to roll back, and it is the
-same layout `zoomies restore` takes, so putting one back is one command.
+anything. Migrations are one-way and the release that wrote a database will
+refuse to open it once a newer one has moved it on, so this is the rollback for
+an upgrade nobody planned to roll back, and it is the same layout `zoomies
+restore` takes, so putting one back is one command.
 
-It is a copy of the whole database each time, so the two are worth checking on
-the disk budget of a very large fleet. A first start takes none: there is
-nothing there to lose.
+The controller keeps the newest `backup.pre_migration_keep` of them, two by
+default, and removes the rest when it starts and again in every
+[maintenance pass](configuration.md#maintenance). The copy is taken before any
+setting can be read, so taking it never removes anything; the pruning happens as
+soon as the controller has its configuration. A command that migrates a database
+without starting a controller leaves its copy until the controller next starts.
+`backup.pre_migration_keep` cannot be set below 1: once an upgrade has run, nothing
+can take its copy again.
+
+It is a copy of the whole database each time, so the number you keep is worth
+checking on the disk budget of a very large fleet. A first start takes none:
+there is nothing there to lose.
 
 ### And what the controller checks when it starts
 

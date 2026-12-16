@@ -4,6 +4,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/eyupio/zoomies/internal/kennel"
+	"github.com/eyupio/zoomies/internal/store"
 )
 
 // Severity ranks a validation finding.
@@ -105,6 +107,8 @@ var ReservedRunnerEnv = []string{
 	"ZOOMIES_RUNNER_URL", "ZOOMIES_RUNNER_TOKEN", "ZOOMIES_RUNNER_NAME",
 	"ZOOMIES_RUNNER_LABELS", "ZOOMIES_RUNNER_GROUP", "ZOOMIES_EPHEMERAL",
 	"ZOOMIES_RUNNER_NO_DEFAULT_LABELS",
+	// Where the host's cache service is for this runner's pool, or absent.
+	"ZOOMIES_CACHE_SERVICE_URL",
 }
 
 // reservedRunnerEnv returns the reserved names env sets, sorted.
@@ -356,6 +360,18 @@ func (c *Config) Validate() Findings {
 // prewarm limits.
 func (c *Config) validateChoicesAndBounds(add func(Finding)) {
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.history_sizing", Severity: SeverityError, Setting: "scheduler.history_sizing", Title: "unknown history sizing mode"}, c.Scheduler.HistorySizing)
+	if v := c.Scheduler.HistoryPercentile; v != 0 && (v < 1 || v > 100) {
+		add(Finding{Code: "scheduler.history_percentile", Severity: SeverityError, Setting: "scheduler.history_percentile",
+			Title: fmt.Sprintf("scheduler.history_percentile is %d, which is not between 1 and 100", v),
+			Fix:   "use a percentile from 1 to 100; 75 is the default and 100 sizes for the heaviest job waiting."})
+	}
+	c.validateCPUThresholds(add)
+	if v := c.Scheduler.HistoryMaxMultiple; v != 0 && (v < 1 || v > 8) {
+		add(Finding{Code: "scheduler.history_max_multiple", Severity: SeverityError, Setting: "scheduler.history_max_multiple",
+			Title: fmt.Sprintf("scheduler.history_max_multiple is %d, which is not between 1 and 8", v),
+			Fix:   "use a multiple from 1 to 8; 2 is the default and 1 never raises a runner above its share."})
+	}
+	c.refuseUnknownChoice(add, Finding{Code: "scheduler.elastic_cpu_history", Severity: SeverityError, Setting: "scheduler.elastic_cpu_history", Title: "unknown elastic CPU history mode"}, c.Scheduler.ElasticCPUHistory)
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.history_raise", Severity: SeverityError, Setting: "scheduler.history_raise", Title: "unknown history raise mode"}, c.Scheduler.HistoryRaise)
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.oldest_first", Severity: SeverityError, Setting: "scheduler.oldest_first", Title: "unknown oldest-first mode"}, c.Scheduler.OldestFirst)
 	// Read as the runtime reads it, trimmed and in lower case (Security.AutoApplyMode).
@@ -364,8 +380,34 @@ func (c *Config) validateChoicesAndBounds(add func(Finding)) {
 	c.validateSizeRouting(add)
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.host_order", Severity: SeverityError, Setting: "scheduler.host_order", Title: "unknown host placement order"}, c.Scheduler.HostOrder)
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.placement_mode", Severity: SeverityError, Setting: "scheduler.placement_mode", Title: "unknown host placement policy"}, c.Scheduler.PlacementMode)
+	if c.Scheduler.StartsUnderPressure < 1 || c.Scheduler.StartsUnderPressure > 8 {
+		add(Finding{Code: "scheduler.starts_under_pressure", Severity: SeverityError, Setting: "scheduler.starts_under_pressure", Title: "starts under pressure is outside its supported range", Detail: "A host has to be allowed at least one start, and starting many daemons at once on a saturated host is what the limit exists to prevent.", Fix: "set scheduler.starts_under_pressure between 1 and 8; the default is 1."})
+	}
 	if c.Scheduler.RegistrationConcurrency < 1 || c.Scheduler.RegistrationConcurrency > 16 {
 		add(Finding{Code: "scheduler.registration_concurrency", Severity: SeverityError, Setting: "scheduler.registration_concurrency", Title: "registration concurrency is outside its supported range", Detail: "Unbounded credential requests amplify GitHub outages and rate limits.", Fix: "set scheduler.registration_concurrency between 1 and 16; the default is 1."})
+	}
+
+	// Read as the runtime reads it, trimmed and in lower case; empty is the default.
+	c.refuseUnknownChoice(add, Finding{Code: "maintenance.compact", Severity: SeverityError, Setting: "maintenance.compact", Title: "unknown compaction mode"},
+		strings.ToLower(strings.TrimSpace(c.Maintenance.Compact)))
+	if c.Maintenance.CompactFreePercent < 1 || c.Maintenance.CompactFreePercent > 99 {
+		add(Finding{
+			Code: "maintenance.compact_percent", Severity: SeverityError, Setting: "maintenance.compact_free_percent",
+			Title:  "maintenance.compact_free_percent must be between 1 and 99",
+			Detail: "it is the share of the database file that has to be free pages before the pass gives any back; 0 would act on any free page at all and 100 could never be reached.",
+			Fix:    "set maintenance.compact_free_percent between 1 and 99; the default is 20, or set maintenance.compact to off to stop giving space back.",
+		})
+	}
+	// A copy taken before a migration is the one way back from an upgrade, and
+	// nothing can take it again once the upgrade has run, so keeping none is not
+	// a setting: it is the controller deleting the rollback it has just made.
+	if c.Backup.PreMigrationKeep < 1 {
+		add(Finding{
+			Code: "backup.pre_migration_keep", Severity: SeverityError, Setting: "backup.pre_migration_keep",
+			Title:  "backup.pre_migration_keep must be at least 1",
+			Detail: "the copy taken before a migration is the one way back from an upgrade, and it cannot be taken again once the upgrade has run.",
+			Fix:    "set backup.pre_migration_keep to 1 or more; the default is 2.",
+		})
 	}
 
 	if c.Agent.PrewarmTimeout < time.Second || c.Agent.PrewarmTimeout > 15*time.Minute {
@@ -816,6 +858,28 @@ func (c *Config) validateAgent(add func(Finding)) {
 				Fix:   `use "docker", "podman" or "process".`,
 			})
 		}
+		for _, threshold := range []struct {
+			setting string
+			value   float64
+			limit   float64
+		}{
+			{"warn_free_percent", c.Agent.Disk.WarnFreePercent, 100},
+			{"warn_free_gib", c.Agent.Disk.WarnFreeGiB, math.Inf(1)},
+			{"stop_free_gib", c.Agent.Disk.StopFreeGiB, math.Inf(1)},
+		} {
+			if math.IsNaN(threshold.value) || math.IsInf(threshold.value, 0) || threshold.value < 0 || threshold.value > threshold.limit {
+				key := "agent.disk." + threshold.setting
+				fix := fmt.Sprintf("set %s to a number of at least 0.", key)
+				if threshold.limit == 100 {
+					fix = fmt.Sprintf("set %s to a percentage from 0 to 100.", key)
+				}
+				add(Finding{
+					Code: "agent.disk", Severity: SeverityError, Setting: key,
+					Title: fmt.Sprintf("%s is %v, which is not a usable disk threshold", key, threshold.value),
+					Fix:   fix,
+				})
+			}
+		}
 		if c.Agent.Capacity <= 0 {
 			add(Finding{
 				Code: "agent.capacity", Severity: SeverityError, Setting: "agent.capacity",
@@ -888,6 +952,16 @@ func (c *Config) validateAgent(add func(Finding)) {
 				Code: "agent.docker_build_cache_mb", Severity: SeverityError, Setting: "agent.docker_build_cache_mb",
 				Title: "Docker build cache target must be between 0 and 1048576 MiB",
 				Fix:   "use 5120 for a 5 GiB cache target, or 0 to disable automatic builder cache cleanup.",
+			})
+		}
+		// Checked whether or not the mirror is on, so a bad number is refused when
+		// it is saved and not on the day somebody turns the mirror on.
+		if n := c.Agent.RegistryMirror.MaxBytes; n != 0 && n < MinRegistryMirrorBytes {
+			add(Finding{
+				Code: "agent.registry_mirror.max_bytes", Severity: SeverityError, Setting: "agent.registry_mirror.max_bytes",
+				Title:  "the registry mirror's size must be 0 or at least 1 GiB",
+				Detail: fmt.Sprintf("%d bytes is too small to hold a single large image layer, so the mirror would evict what it had just fetched and keep nothing worth having.", n),
+				Fix:    "use 0 for the default of 10 GiB, or a size in bytes of at least 1073741824 (1 GiB), such as 21474836480 for 20 GiB.",
 			})
 		}
 		if c.Agent.BootstrapCPUGrace < 0 || c.Agent.BootstrapCPUGrace > 10*time.Minute {
@@ -993,6 +1067,11 @@ func (c *Config) validateRunners(add func(Finding)) {
 
 // validateScheduler checks the scheduler's timers and limits.
 func (c *Config) validateScheduler(add func(Finding)) {
+	if v := c.Scheduler.HistoryRaiseMaxFactor; !(v >= 1 && v <= 2) {
+		add(Finding{Code: "scheduler.history_raise_max_factor", Severity: SeverityError, Setting: "scheduler.history_raise_max_factor",
+			Title: fmt.Sprintf("scheduler.history_raise_max_factor is %g, outside the range 1 to 2", v),
+			Fix:   "choose a factor from 1 to 2. The default is 1.25."})
+	}
 	if c.Scheduler.Interval <= 0 {
 		add(Finding{
 			Code: "scheduler.interval", Severity: SeverityError, Setting: "scheduler.interval",
@@ -1023,7 +1102,13 @@ func (c *Config) validateScheduler(add func(Finding)) {
 			Fix:    "leave scheduler.host_throttling on unless something outside Zoomies manages the hosts' load.",
 		})
 	}
-	if c.Scheduler.AutoRerun {
+	// A finding nobody can dismiss has to be worth reading every time, so a
+	// re-run limit of one or two does not raise it: the default of 1 is the
+	// bounded, deliberate case the setting exists for, and a couple of
+	// attempts per run is not a surprise on a bill. The warning is for a limit
+	// high enough that a fault the fleet causes every time becomes one.
+	const quietAutoRerunLimit = 2
+	if c.Scheduler.AutoRerun && c.Scheduler.AutoRerunLimit > quietAutoRerunLimit {
 		// Not a weakening of the security posture, but a standing permission
 		// to spend somebody's money without asking, which is the other thing
 		// this list exists to say out loud before a deployment discovers it.
@@ -1031,7 +1116,7 @@ func (c *Config) validateScheduler(add func(Finding)) {
 			Code: "scheduler.auto_rerun_on", Severity: SeverityWarning, Setting: "scheduler.auto_rerun",
 			Title:  "jobs this fleet breaks are re-run without asking",
 			Detail: fmt.Sprintf("a job whose runner died under it is sent back to GitHub automatically, up to %d time(s) per workflow run. That spends GitHub minutes on this installation's account, and a job that got as far as running may have had side effects outside GitHub that its author expected to happen once.", c.Scheduler.AutoRerunLimit),
-			Fix:    "turn scheduler.auto_rerun off to leave the re-run to the button on the job, or lower scheduler.auto_rerun_limit.",
+			Fix:    "lower scheduler.auto_rerun_limit to 2 or less, or turn scheduler.auto_rerun off to leave the re-run to the button on the job.",
 		})
 	}
 	if c.Scheduler.AutoRerunLimit < 1 || c.Scheduler.AutoRerunLimit > 5 {
@@ -1048,7 +1133,7 @@ func (c *Config) validateScheduler(add func(Finding)) {
 		// Below 100 would book less than the machine, which the reserve already
 		// does with a name; past 1000 the booking says nothing about the machine.
 		// High values hand the decision to the measured check (real free memory,
-		// reserve) and the 85% real-CPU hold - a fill-to-target mode.
+		// reserve) and the configured CPU hold - a fill-to-target mode.
 		add(Finding{
 			Code: "scheduler.memory_overcommit_percent", Severity: SeverityError, Setting: "scheduler.memory_overcommit_percent",
 			Title: "memory_overcommit_percent must be between 100 and 1000",
@@ -1091,13 +1176,13 @@ func (c *Config) validateScheduler(add func(Finding)) {
 		add(Finding{
 			Code: "scheduler.cpu_overcommit_percent", Severity: SeverityError, Setting: "scheduler.cpu_overcommit_percent",
 			Title: "cpu_overcommit_percent must be between 100 and 800",
-			Fix:   "use 100 to book each host's CPUs once, or up to 800 to let the 85% real-CPU hold decide.",
+			Fix:   "use 100 to book each host's CPUs once, or up to 800 to let the configured CPU hold decide.",
 		})
 	} else if c.Scheduler.CPUOvercommitPercent > 100 {
 		add(Finding{
 			Code: "scheduler.cpu_overcommit_on", Severity: SeverityWarning, Setting: "scheduler.cpu_overcommit_percent",
 			Title:  "hosts' CPUs are booked more than once",
-			Detail: fmt.Sprintf("the scheduler books up to %d%% of each host's allocatable CPU. Each runner keeps its own quota and new starts are held at 85%% real CPU, but runners already placed share the cores when they are busy at once, and each job runs slower than its size says.", c.Scheduler.CPUOvercommitPercent),
+			Detail: fmt.Sprintf("the scheduler books up to %d%% of each host's allocatable CPU. Each runner keeps its own quota and new starts are held at scheduler.cpu_paced_percent, but runners already placed share the cores when they are busy at once, and each job runs slower than its size says.", c.Scheduler.CPUOvercommitPercent),
 			Fix:    "set scheduler.cpu_overcommit_percent back to 100 to book each host's CPUs once.",
 		})
 	}
@@ -2046,5 +2131,45 @@ func (c *Config) validateUpdates(add func(Finding)) {
 				"broken, or is replaced by a fix within hours, would be taken before anyone has had the chance to notice.",
 			Fix: `set updates.soak to "24h", which is the default, or to however long a release should have been public first; or set updates.mode to manual to take each update yourself.`,
 		})
+	}
+}
+
+// validateCPUThresholds checks the CPU figures the hold, paced starts and
+// elastic CPU are judged by. Zero is each one's default.
+func (c *Config) validateCPUThresholds(add func(Finding)) {
+	s := c.Scheduler
+	// Each code is written out where it is raised, so the problem-code
+	// reference can find it.
+	share := func(f Finding, v float64) {
+		// Written as "not inside" so that NaN, which is neither below 1 nor above
+		// 100, is refused: stamped on a measurement it cannot be stored, and every
+		// heartbeat that reports usage would fail.
+		if v != 0 && !(v >= 1 && v <= 100) {
+			f.Severity, f.Setting = SeverityError, f.Code
+			f.Title = fmt.Sprintf("%s is %g, which is not between 1 and 100", f.Code, v)
+			f.Fix = "use a share of the host's CPU from 1 to 100, or 0 for the default."
+			add(f)
+		}
+	}
+	share(Finding{Code: "scheduler.cpu_hold_percent"}, s.CPUHoldPercent)
+	share(Finding{Code: "scheduler.cpu_release_percent"}, s.CPUReleasePercent)
+	share(Finding{Code: "scheduler.cpu_paced_percent"}, s.CPUPacedPercent)
+	share(Finding{Code: "scheduler.elastic_cpu_busy_percent"}, s.ElasticCPUBusyPercent)
+	if v := s.CPUHoldWindow; v < 0 || v > store.MaxCPUHoldWindow {
+		add(Finding{Code: "scheduler.cpu_hold_window", Severity: SeverityError, Setting: "scheduler.cpu_hold_window",
+			Title: fmt.Sprintf("scheduler.cpu_hold_window is %s, which is not between 0 and %s", v, store.MaxCPUHoldWindow),
+			Fix:   "use a window no longer than the throttle ladder's step, 2m; 30s is the default."})
+	}
+	hold, release := s.CPUHoldPercent, s.CPUReleasePercent
+	if hold == 0 {
+		hold = store.DefaultCPUHoldPercent
+	}
+	if release == 0 {
+		release = store.DefaultCPUReleasePercent
+	}
+	if release >= hold {
+		add(Finding{Code: "scheduler.cpu_release_percent", Severity: SeverityError, Setting: "scheduler.cpu_release_percent",
+			Title: fmt.Sprintf("scheduler.cpu_release_percent is %g, not below scheduler.cpu_hold_percent, %g", release, hold),
+			Fix:   "set the release line below the hold's start line, so a held host can be released; 10 points below is what the defaults do."})
 	}
 }

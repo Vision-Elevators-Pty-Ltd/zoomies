@@ -49,7 +49,7 @@ func (p Page) orderBy(allowed map[string]string, fallback string) string {
 
 const installationCols = `id, app_id, installation_id, target, target_type, api_base_url,
 	upload_base_url, private_key_enc, webhook_secret_enc, app_slug, last_checked_at,
-	last_error, created_at, updated_at`
+	last_error, created_at, updated_at, account_type`
 
 func scanInstallation(sc interface{ Scan(...any) error }) (*Installation, error) {
 	var i Installation
@@ -57,7 +57,7 @@ func scanInstallation(sc interface{ Scan(...any) error }) (*Installation, error)
 	var checked sql.NullInt64
 	err := sc.Scan(&i.ID, &i.AppID, &i.InstallationID, &i.Target, &i.TargetType,
 		&i.APIBaseURL, &i.UploadBaseURL, &i.PrivateKeyEnc, &i.WebhookSecretEnc,
-		&i.AppSlug, &checked, &i.LastError, &created, &updated)
+		&i.AppSlug, &checked, &i.LastError, &created, &updated, &i.AccountType)
 	if err != nil {
 		return nil, err
 	}
@@ -74,10 +74,10 @@ func (s *Store) CreateInstallation(ctx context.Context, i *Installation) error {
 	i.CreatedAt, i.UpdatedAt = now, now
 	i.Target = NormalizeTarget(i.Target)
 	_, err := s.exec(ctx, `INSERT INTO installations (`+installationCols+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		i.ID, i.AppID, i.InstallationID, i.Target, string(i.TargetType), i.APIBaseURL,
 		i.UploadBaseURL, i.PrivateKeyEnc, i.WebhookSecretEnc, i.AppSlug,
-		msp(i.LastCheckedAt), i.LastError, ms(i.CreatedAt), ms(i.UpdatedAt))
+		msp(i.LastCheckedAt), i.LastError, ms(i.CreatedAt), ms(i.UpdatedAt), string(i.AccountType))
 	return wrapWrite(err)
 }
 
@@ -147,10 +147,10 @@ func (s *Store) UpdateInstallation(ctx context.Context, i *Installation) error {
 	i.Target = NormalizeTarget(i.Target)
 	res, err := s.exec(ctx, `UPDATE installations SET app_id=?, installation_id=?, target=?,
 		target_type=?, api_base_url=?, upload_base_url=?, private_key_enc=?, webhook_secret_enc=?,
-		app_slug=?, last_checked_at=?, last_error=?, updated_at=? WHERE id=?`,
+		app_slug=?, last_checked_at=?, last_error=?, updated_at=?, account_type=? WHERE id=?`,
 		i.AppID, i.InstallationID, i.Target, string(i.TargetType), i.APIBaseURL,
 		i.UploadBaseURL, i.PrivateKeyEnc, i.WebhookSecretEnc, i.AppSlug,
-		msp(i.LastCheckedAt), i.LastError, ms(i.UpdatedAt), i.ID)
+		msp(i.LastCheckedAt), i.LastError, ms(i.UpdatedAt), string(i.AccountType), i.ID)
 	if err != nil {
 		return wrapWrite(err)
 	}
@@ -158,9 +158,17 @@ func (s *Store) UpdateInstallation(ctx context.Context, i *Installation) error {
 }
 
 // SetInstallationHealth records the outcome of a credential probe.
+//
+// It leaves updated_at alone. That column is the key the controller's client
+// cache is built on, so that an edit to the credentials or to the account type
+// builds a new client, and a probe is neither: it runs every few minutes for
+// every installation, and moving the key each time threw away the client the
+// probe had just used and built another, a token exchange with GitHub for
+// nothing on the path that exists to find out whether GitHub is answering. The
+// probe's own time is last_checked_at.
 func (s *Store) SetInstallationHealth(ctx context.Context, id string, errMsg string) error {
-	_, err := s.exec(ctx, `UPDATE installations SET last_checked_at=?, last_error=?, updated_at=? WHERE id=?`,
-		ms(s.Now()), errMsg, ms(s.Now()), id)
+	_, err := s.exec(ctx, `UPDATE installations SET last_checked_at=?, last_error=? WHERE id=?`,
+		ms(s.Now()), errMsg, id)
 	return err
 }
 
@@ -176,6 +184,23 @@ func (s *Store) SetInstallationHealth(ctx context.Context, id string, errMsg str
 func (s *Store) SetInstallationAppSlug(ctx context.Context, id, slug string) error {
 	_, err := s.exec(ctx, `UPDATE installations SET app_slug=?, updated_at=? WHERE id=? AND app_slug<>?`,
 		slug, ms(s.Now()), id, slug)
+	return err
+}
+
+// SetInstallationAccountType records what GitHub says the installation's
+// account is, which is learned from the credential probe rather than supplied.
+//
+// It decides how every runner of the installation is registered, so unlike the
+// slug it has to move updated_at when it changes: the cached client is keyed on
+// it, and one built for an organisation must not go on being used for a
+// person. The write is skipped when nothing changed, for the same reason the
+// slug's is.
+func (s *Store) SetInstallationAccountType(ctx context.Context, id string, kind AccountType) error {
+	if !kind.Valid() {
+		return fmt.Errorf("installation %s: %q is not an account type", id, kind)
+	}
+	_, err := s.exec(ctx, `UPDATE installations SET account_type=?, updated_at=? WHERE id=? AND account_type<>?`,
+		string(kind), ms(s.Now()), id, string(kind))
 	return err
 }
 
@@ -1129,12 +1154,13 @@ const runnerCols = `id, pool_id, host_id, name, state, github_runner_id, contain
 	cleanup_error, cleanup_failed_at, cleanup_attempts, registration_deleted_at, cleaned_up_at,
 	draining_since, create_task_issued_at, host_removed_at, cleanup_estimated_at,
 	allocated_cpus, allocated_memory_mb, allocation_source, fault_kind, resource_sample,
-	host_cleanup_error, registration_cleanup_error, sized_for_cpus, lent_memory_mb, scratch`
+	host_cleanup_error, registration_cleanup_error, sized_for_cpus, lent_memory_mb, scratch, repo,
+	drain_after_job, pair_sized`
 
 func scanRunner(sc interface{ Scan(...any) error }) (*Runner, error) {
 	var r Runner
 	var resourceSample, scratch string
-	var ephemeral int
+	var ephemeral, drainAfterJob, pairSized int
 	var created int64
 	var started, idle, finished, pullMS, containerStarted, registered, taskIssued sql.NullInt64
 	var cleanupFailed, registrationDeleted, cleanedUp, drainingSince sql.NullInt64
@@ -1146,7 +1172,8 @@ func scanRunner(sc interface{ Scan(...any) error }) (*Runner, error) {
 		&r.CleanupError, &cleanupFailed, &r.CleanupAttempts, &registrationDeleted, &cleanedUp,
 		&drainingSince, &createIssued, &hostRemoved, &cleanupEstimated,
 		&r.AllocatedCPUs, &r.AllocatedMemoryMB, &r.AllocationSource, &r.FaultKind, &resourceSample,
-		&r.HostCleanupError, &r.RegistrationCleanupError, &r.SizedForCPUs, &r.LentMemoryMB, &scratch)
+		&r.HostCleanupError, &r.RegistrationCleanupError, &r.SizedForCPUs, &r.LentMemoryMB, &scratch, &r.Repo,
+		&drainAfterJob, &pairSized)
 	if err != nil {
 		return nil, err
 	}
@@ -1155,6 +1182,8 @@ func scanRunner(sc interface{ Scan(...any) error }) (*Runner, error) {
 	}
 	r.ResourceSample = []byte(resourceSample)
 	r.Ephemeral = ephemeral == 1
+	r.DrainAfterJob = drainAfterJob == 1
+	r.PairSized = pairSized == 1
 	r.CreatedAt = at(created)
 	r.StartedAt, r.LastIdleAt, r.FinishedAt = atp(started), atp(idle), atp(finished)
 	if pullMS.Valid {
@@ -1180,7 +1209,7 @@ func (s *Store) CreateRunner(ctx context.Context, r *Runner) error {
 	}
 	r.CreatedAt = s.Now()
 	_, err := s.exec(ctx, `INSERT INTO runners (`+runnerCols+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.PoolID, r.HostID, r.Name, string(r.State), r.GitHubRunnerID, r.ContainerID,
 		boolInt(r.Ephemeral), r.Labels, r.Image, r.ImageDigest, r.RunnerVersion, r.CurrentJobID,
 		ms(r.CreatedAt), msp(r.StartedAt), msp(r.LastIdleAt), msp(r.FinishedAt),
@@ -1190,7 +1219,8 @@ func (s *Store) CreateRunner(ctx context.Context, r *Runner) error {
 		msp(r.RegistrationDeletedAt), msp(r.CleanedUpAt), msp(r.DrainingSince),
 		msp(r.CreateTaskIssuedAt), msp(r.HostRemovedAt), msp(r.CleanupEstimatedAt),
 		r.AllocatedCPUs, r.AllocatedMemoryMB, r.AllocationSource, r.FaultKind, runnerSampleJSON(r.ResourceSample),
-		r.HostCleanupError, r.RegistrationCleanupError, r.SizedForCPUs, r.LentMemoryMB, scratchJSON(r.Scratch))
+		r.HostCleanupError, r.RegistrationCleanupError, r.SizedForCPUs, r.LentMemoryMB, scratchJSON(r.Scratch), r.Repo,
+		boolInt(r.DrainAfterJob), boolInt(r.PairSized))
 	return wrapWrite(err)
 }
 
@@ -1333,11 +1363,15 @@ func runnerWhere(f RunnerFilter) (string, []any) {
 	return "WHERE " + strings.Join(cond, " AND "), args
 }
 
+// runnersForPoolSQL is a constant so a plan test can pin it, for the reason
+// schedulingRunnersSQL is.
+const runnersForPoolSQL = `SELECT ` + runnerCols + ` FROM runners
+	WHERE pool_id = ? AND state != 'removed' ORDER BY created_at`
+
 // ListRunnersForPool returns every non-removed runner in a pool. The scheduler
 // uses this on each reconcile, so it is deliberately unpaginated.
 func (s *Store) ListRunnersForPool(ctx context.Context, poolID string) ([]*Runner, error) {
-	rows, err := s.read.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners
-		WHERE pool_id = ? AND state != 'removed' ORDER BY created_at`, poolID)
+	rows, err := s.read.QueryContext(ctx, runnersForPoolSQL, poolID)
 	if err != nil {
 		return nil, err
 	}
@@ -1954,6 +1988,42 @@ func (s *Store) CompleteRunnerJob(ctx context.Context, runnerID, jobID, message 
 	return out, changed, err
 }
 
+// RunnersHeldByCompletedJobs lists the runners still busy or draining on a job
+// whose own row says it has completed, oldest first and at most limit of them.
+//
+// The two rows are written apart: a completion records the job, then releases
+// its runner. When the second write is lost the runner stays busy on a job that
+// is over, and nothing that reads jobs will find it again, because every check
+// against GitHub skips the jobs that have completed. A reusable runner is the
+// one that stays: it goes on taking jobs, the start of each one is refused
+// because the runner already has a job, and the completion of each one is
+// refused because it is not the job the runner has.
+//
+// The completed job is looked up per runner rather than listed: the sweep runs
+// every poll interval and almost always finds nothing, and a list of every
+// completed job would cost what the job history weighs, not what the live
+// runners do.
+func (s *Store) RunnersHeldByCompletedJobs(ctx context.Context, limit int) ([]*Runner, error) {
+	rows, err := s.read.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners
+		WHERE state IN (?, ?) AND current_job_id != ''
+		AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id = runners.current_job_id AND jobs.state = ?)
+		ORDER BY created_at LIMIT ?`,
+		string(RunnerBusy), string(RunnerDraining), string(JobCompleted), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Runner
+	for rows.Next() {
+		r, err := scanRunner(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // DeleteRunner hard-deletes a runner row. Normal teardown transitions to
 // "removed" instead; this exists for the UI's explicit delete action and for
 // pruning ancient history.
@@ -2069,6 +2139,41 @@ func (s *Store) SetRunnerResourceSample(ctx context.Context, id string, cpu floa
 // and the ledger would undercharge the runner until the next report.
 func (s *Store) SetRunnerLentMemory(ctx context.Context, id string, lentMB int64) error {
 	_, err := s.exec(ctx, `UPDATE runners SET lent_memory_mb=? WHERE id=? AND lent_memory_mb<?`, lentMB, id, lentMB)
+	return err
+}
+
+// RunnersDrainingAfterJob is every draining runner waiting for its job to end
+// before it is stopped.
+func (s *Store) RunnersDrainingAfterJob(ctx context.Context) ([]*Runner, error) {
+	rows, err := s.read.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners WHERE state=? AND drain_after_job=1`, string(RunnerDraining))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Runner
+	for rows.Next() {
+		r, err := scanRunner(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetRunnerDrainAfterJob records whether a draining runner is waiting for its
+// job to end before it is stopped (Runner.DrainAfterJob).
+//
+// Ending the wait is when its stop is issued, so draining_since restarts then:
+// the drain timeout catches a stop that was never carried out, and counted
+// from the start of a drain that waited out a long job it would fail the
+// runner while its stop was still on the way.
+func (s *Store) SetRunnerDrainAfterJob(ctx context.Context, id string, on bool) error {
+	if on {
+		_, err := s.exec(ctx, `UPDATE runners SET drain_after_job=1 WHERE id=?`, id)
+		return err
+	}
+	_, err := s.exec(ctx, `UPDATE runners SET drain_after_job=0, draining_since=? WHERE id=?`, ms(s.Now()), id)
 	return err
 }
 

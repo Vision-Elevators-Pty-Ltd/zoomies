@@ -2,8 +2,9 @@
   import PageBand from '$lib/bands/PageBand.svelte';
   import type { BandStat } from '$lib/bands/stats';
   import { revealHash } from '$lib/bands/jump';
+  import BandQueueTrend from '$lib/bands/BandQueueTrend.svelte';
   import { queueLine } from '$lib/bands/lines';
-  import { readableJobText } from '$lib/jobs/name';
+  import { readableJobName, readableJobText } from '$lib/jobs/name';
   import ChartPanel from '$lib/components/ChartPanel.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
   import StateBreakdown from '$lib/insights/StateBreakdown.svelte';
@@ -26,8 +27,8 @@
   import { toasts } from '$lib/state/toasts.svelte';
   import ActivityStatus from '$lib/jobs/ActivityStatus.svelte';
   import { queuedActivity } from '$lib/jobs/activity-status';
+  import { QUEUE_DEFAULT_QUERY } from '$lib/queue/default-query';
   import { prefs } from '$lib/state/prefs.svelte';
-  import { visualStyle } from '$lib/state/ui-style.svelte';
   import { viewport } from '$lib/state/viewport.svelte';
   import Button from '$lib/components/Button.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
@@ -43,7 +44,14 @@
   import Duration from '$lib/components/Duration.svelte';
   import JobFilters, { EMPTY_JOB_FILTERS } from '$lib/jobs/JobFilters.svelte';
   import type { JobFilterState } from '$lib/jobs/JobFilters.svelte';
-  import FacetMenu from '$lib/jobs/FacetMenu.svelte';
+  import FilterChips from '$lib/components/FilterChips.svelte';
+  import Panel from '$lib/components/Panel.svelte';
+  import {
+    queueChipSelection,
+    queueEyebrow,
+    queueStatusChips,
+    queueTotal,
+  } from '$lib/queue/status-chips';
   import JobDrawer from '$lib/jobs/JobDrawer.svelte';
   import JobLabels from '$lib/jobs/JobLabels.svelte';
   import GitHubLink from '$lib/jobs/GitHubLink.svelte';
@@ -60,7 +68,8 @@
   // The search stays in view and the rest of the filters fold behind a summary,
   // as on Jobs: on a phone the controls otherwise filled the screen and the
   // queue itself was entirely below the fold.
-  const compact = $derived(visualStyle.choice === 'mission-control' && viewport.phone);
+  // Classic has the same small screen: the viewport decides, not the style.
+  const compact = $derived(viewport.phone);
   // The labels come from the shared map so the button here, the Jobs page's
   // filter chip and the badge on a job row all call the same state the same
   // thing.
@@ -98,7 +107,7 @@
       ? router
           .paramList('provisioning')
           .filter((s): s is Status => statuses.some((v) => v.value === s))
-      : (['ready', 'expedited', 'paused'] as Status[]),
+      : [...QUEUE_DEFAULT_QUERY.provisioning],
   );
   const branch = $derived(router.param('branch'));
   const query = $derived<Query<'listProvisioning'>>({
@@ -170,6 +179,20 @@
   function clear(): void {
     router.navigate('/queue');
   }
+  // The status chips are in the card's head, which a focus view hides: there
+  // the statuses in force are said in the filters-in-effect row instead.
+  const statusSaid = $derived.by(() => {
+    const pressed = queueChipSelection(provisioning);
+    if (pressed.length === 0) return [];
+    return [
+      {
+        id: 'provisioning',
+        label: 'Status',
+        value: pressed.map((status) => QUEUE_STATUS_LABELS[status]).join(', '),
+        onremove: () => setStatus([]),
+      },
+    ];
+  });
   function setStatus(values: string[]): void {
     router.setQuery({
       provisioning: values.length ? values : statuses.map((s) => s.value),
@@ -295,7 +318,9 @@
       cell: poolCell,
       value: (j) => j.pool_name ?? '',
     },
-    { id: 'labels', header: 'Labels', priority: 'wide', cell: labelsCell },
+    // The mock's table has no labels column, and a row's labels are a press
+    // away in its drawer; Columns brings the column back.
+    { id: 'labels', header: 'Labels', priority: 'wide', hiddenByDefault: true, cell: labelsCell },
     { id: 'queued_at', header: 'Waiting', sortable: true, cell: waitCell, width: '7rem' },
     ...(canOperate
       ? [
@@ -383,9 +408,7 @@
   />
 {/snippet}
 {#snippet jobCell(job: Job)}<div class="cell">
-    <strong>{readableJobText(job.job_name) || 'Unnamed job'}</strong><span
-      >{job.workflow || 'Workflow'}</span
-    >
+    <strong>{readableJobName(job.job_name)}</strong><span>{job.workflow || 'Workflow'}</span>
   </div>{/snippet}
 {#snippet repoCell(job: Job)}<div class="cell">
     <span class="repo">{job.repo}</span><span>{job.head_branch || NO_VALUE}</span>
@@ -423,13 +446,22 @@
   <Button variant="secondary" icon={Bookmark} onclick={() => (saveOpen = true)}>Save view</Button>
   <Button variant="ghost" href="/runners">View runners</Button>
 </PageHeader>
-<PageBand page="queue" line={bandLine} stats={statusFigures} />
+<PageBand page="queue" line={bandLine} stats={statusFigures}>
+  <!-- The figures say how many are waiting; the hour beside them says which
+       way that is going. -->
+  {#snippet aside()}
+    {#if fleet.loaded}<BandQueueTrend slots={fleet.stats?.hosts?.capacity} />{/if}
+  {/snippet}
+</PageBand>
 
 <div class="queue-content">
-  <div class="filters-panel">
+  <!-- The filters, the result of a bulk change and the selection across pages
+       belong to the list, so a focus view keeps them (`data-focus-keep`). -->
+  <div class="filters-panel" data-focus-keep>
     <JobFilters
       queue
       {compact}
+      said={statusSaid}
       value={filters}
       {facets}
       pools={fleet.pools}
@@ -437,54 +469,9 @@
       onchange={patch}
       onclear={clear}
     />
-    <div class="extra-filters">
-      <FacetMenu
-        label="Provisioning"
-        options={statuses}
-        selected={provisioning}
-        onchange={setStatus}
-      />
-      <Input
-        size="sm"
-        value={branch}
-        ariaLabel="Filter by branch"
-        placeholder="Exact branch name"
-        oninput={(e) =>
-          router.setQuery({
-            branch: (e.currentTarget as HTMLInputElement).value || null,
-            offset: null,
-          })}
-      />
-      {#if saved.length}<Select
-          size="sm"
-          ariaLabel="Saved queue views"
-          value=""
-          options={[
-            { value: '', label: 'Saved views' },
-            ...saved.map((v) => ({ value: v.url, label: v.name })),
-          ]}
-          onchange={(url) => {
-            if (url) router.navigate(url);
-          }}
-        />{/if}
-      <Button variant="ghost" size="sm" onclick={clear}>Reset filters</Button>
-      <!--
-        The sentence about how filters combine used to stand in a box of its own
-        between the controls and the rows, on a page an operator reloads all
-        day. It answers a question about the menus, so it lives on the menus'
-        own control: one hover, or one focus, and nothing on screen at rest.
-      -->
-      <Tooltip
-        bare
-        text="Values within a filter match any; filters combine. Labels must all match."
-        placement="top"
-      >
-        <button type="button" class="filter-hint-button" aria-label="How filters combine">?</button>
-      </Tooltip>
-    </div>
   </div>
   {#if report}
-    <div class="result" role="status">
+    <div class="result" role="status" data-focus-keep>
       <div>
         <strong
           >{report.changed} updated{report.failed.length
@@ -513,7 +500,7 @@
     </div>
   {/if}
   {#if canOperate}
-    <div class="selection-bar" aria-live="polite">
+    <div class="selection-bar" aria-live="polite" data-focus-keep>
       {#if snapshot.length}
         <strong>{snapshot.length.toLocaleString()} matching items selected</strong>
         <span>Snapshot across all pages</span>
@@ -545,30 +532,102 @@
       {/if}
     </div>
   {/if}
+  <!--
+    The list card: the queue's own tile, the demand over the title, the
+    controls that are this page's alone opposite it (the shared job filters
+    stay in their bar above, where Jobs has them too), and the four statuses
+    as chips where the menu of checkboxes was. The grid is bare inside, so the
+    page shows one frame.
+  -->
   <div id="queue-list" class="jump-target" tabindex="-1" use:revealHash>
-    {#key snapshot.length > 0}
-      <DataGrid
-        gridId="provisioning-queue"
-        label="Provisioning queue"
-        {columns}
-        fetcher={fetchRows}
-        {rowId}
-        filters={query}
-        defaultSort="queued_at"
-        defaultOrder="asc"
-        noun="items"
-        {liveKey}
-        selectable={canOperate && !snapshot.length}
-        {bulkActions}
-        onopen={openJob}
-        onrows={takeRows}
-        emptyTitle="No provisioning items match"
-        emptyDescription="New demand appears here when GitHub queues work for this fleet. Widen your filters or review removed items."
-      >
-        {#snippet emptyAction()}<Button variant="secondary" onclick={clear}>Reset filters</Button
-          >{/snippet}
-      </DataGrid>
-    {/key}
+    <Panel
+      title="Provisioning queue"
+      icon={ListOrdered}
+      eyebrow={queueEyebrow(counts)}
+      flush
+      class="list-card"
+    >
+      {#snippet actions()}
+        <div class="branch">
+          <Input
+            size="sm"
+            value={branch}
+            ariaLabel="Filter by branch"
+            placeholder="Exact branch name"
+            oninput={(e) =>
+              router.setQuery({
+                branch: (e.currentTarget as HTMLInputElement).value || null,
+                offset: null,
+              })}
+          />
+        </div>
+        {#if saved.length}<div class="views">
+            <Select
+              size="sm"
+              ariaLabel="Saved queue views"
+              value=""
+              options={[
+                { value: '', label: 'Saved views' },
+                ...saved.map((v) => ({ value: v.url, label: v.name })),
+              ]}
+              onchange={(url) => {
+                if (url) router.navigate(url);
+              }}
+            />
+          </div>{/if}
+        <Button variant="ghost" size="sm" onclick={clear}>Reset filters</Button>
+        <!--
+          The sentence about how filters combine used to stand in a box of its own
+          between the controls and the rows, on a page an operator reloads all
+          day. It is one hover, or one focus, and nothing on screen at rest. It
+          sits on the card rather than in the shared filter bar above because the
+          bar is the Jobs page's too, and the question it answers (how the
+          menus, the branch field and the chips narrow one list) is this page's.
+        -->
+        <Tooltip
+          bare
+          text="Values within a filter match any; filters combine. Labels must all match."
+          placement="top"
+        >
+          <button type="button" class="filter-hint-button" aria-label="How filters combine"
+            >?</button
+          >
+        </Tooltip>
+      {/snippet}
+      {#snippet toolbar()}
+        <FilterChips
+          label="Filter by provisioning status"
+          total={queueTotal(counts)}
+          options={queueStatusChips(counts)}
+          selected={queueChipSelection(provisioning)}
+          onchange={setStatus}
+        />
+      {/snippet}
+      {#key snapshot.length > 0}
+        <DataGrid
+          gridId="provisioning-queue"
+          label="Provisioning queue"
+          {columns}
+          fetcher={fetchRows}
+          {rowId}
+          filters={query}
+          defaultSort="queued_at"
+          defaultOrder="asc"
+          noun="items"
+          bare
+          {liveKey}
+          selectable={canOperate && !snapshot.length}
+          {bulkActions}
+          onopen={openJob}
+          onrows={takeRows}
+          emptyTitle="No provisioning items match"
+          emptyDescription="New demand appears here when GitHub queues work for this fleet. Widen your filters or review removed items."
+        >
+          {#snippet emptyAction()}<Button variant="secondary" onclick={clear}>Reset filters</Button
+            >{/snippet}
+        </DataGrid>
+      {/key}
+    </Panel>
   </div>
   <!-- The table is the page. How demand is split and how provisioning is ordered are one
        fold under it. -->
@@ -726,14 +785,18 @@
     flex-direction: column;
     gap: var(--z-space-3);
   }
-  .extra-filters {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--z-space-2);
+  /* In a focus view the filter controls go and only the filters in effect
+     stay; with none in effect this is an empty box that still takes a gap. */
+  :global(:root[data-table-focus]) .filters-panel:not(:has(:global(.chip))) {
+    display: none;
   }
-  .extra-filters :global(.wrap) {
-    max-width: 240px;
+  .branch {
+    width: 14rem;
+    max-width: 100%;
+  }
+  .views {
+    width: 11rem;
+    max-width: 100%;
   }
   .selection-bar,
   .result {
@@ -761,7 +824,7 @@
     height: var(--z-control-touch);
     padding: 0;
     border: var(--z-border-width) solid var(--z-border-strong);
-    border-radius: var(--z-radius-full);
+    border-radius: var(--z-radius-md);
     background: var(--z-surface);
     color: var(--z-text-muted);
     font: inherit;
@@ -813,8 +876,9 @@
     .selection-bar {
       position: static;
     }
-    .extra-filters :global(.wrap) {
-      max-width: 100%;
+    .branch,
+    .views {
+      width: 100%;
     }
   }
   .how {

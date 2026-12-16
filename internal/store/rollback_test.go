@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,9 +71,7 @@ func TestTheDownScriptFor0135TakesTheSchemaBackAndItReapplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if last := applied[len(applied)-1].Name; last != "0134_kennel_fix_publications.sql" {
-		t.Fatalf("after the down script the ledger ends at %s, want 0134", last)
-	}
+	checkWorkingSetLedger(t, applied, false, false)
 	var jobs int
 	if err := s.read.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&jobs); err != nil || jobs != 1 {
 		t.Fatalf("the down script lost jobs: %d, %v", jobs, err)
@@ -88,9 +87,7 @@ func TestTheDownScriptFor0135TakesTheSchemaBackAndItReapplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if last := applied[len(applied)-1].Name; last != "0136_job_working_set_final.sql" {
-		t.Fatalf("reopening did not re-apply 0135 and 0136: ledger ends at %s", last)
-	}
+	checkWorkingSetLedger(t, applied, true, true)
 }
 
 // Review 3 of #20: 0136's down script takes the database back to what
@@ -125,9 +122,7 @@ func TestTheDownScriptFor0136TakesTheSchemaBackAndReapplyingInvalidatesUnsealedP
 	if err != nil {
 		t.Fatal(err)
 	}
-	if last := applied[len(applied)-1].Name; last != "0135_job_working_set_peak.sql" {
-		t.Fatalf("after the down script the ledger ends at %s, want 0135", last)
-	}
+	checkWorkingSetLedger(t, applied, true, false)
 	// What vision.10 records: a trusted peak with no verdict.
 	if _, err := s.write.ExecContext(ctx, `UPDATE jobs SET peak_working_set_mb = 4096 WHERE runner_id = 'run_1'`); err != nil {
 		t.Fatal(err)
@@ -176,4 +171,16 @@ func TestTheDownScriptFor0136TakesTheSchemaBackAndReapplyingInvalidatesUnsealedP
 		}
 	}
 	again.Close()
+}
+
+// Vision and upstream both shipped 0135 and 0136 under different names.
+// A working-set downgrade must leave every upstream migration in place.
+func checkWorkingSetLedger(t *testing.T, applied []AppliedMigration, peak, final bool) {
+	t.Helper()
+	want := slices.DeleteFunc(KnownMigrations(), func(name string) bool {
+		return (!peak && name == "0135_job_working_set_peak.sql") || (!final && name == "0136_job_working_set_final.sql")
+	})
+	if !slices.EqualFunc(applied, want, func(m AppliedMigration, n string) bool { return m.Name == n }) {
+		t.Fatalf("unexpected ledger after working-set change: %v", applied)
+	}
 }

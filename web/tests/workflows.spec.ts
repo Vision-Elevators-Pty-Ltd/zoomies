@@ -21,7 +21,7 @@ import {
 
 const runs = (page: Page) => grid(page, 'Workflow runs');
 
-/** The row of status buttons above the grid, by the view it names. */
+/** The row of status chips over the grid, by the view it names. */
 function view(page: Page, name: string) {
   return page.getByRole('group', { name: 'Filter jobs by status' }).getByRole('button', { name });
 }
@@ -49,37 +49,59 @@ test('the page lists one row per run and opens on what is running', async ({ pag
   await expect(page).toHaveURL(/[?&]all=true/);
 });
 
-test('the filters are one row of same-height controls, with the switches on a line of their own', async ({
+test('the filters fold behind one summary on a wide page, and open into one row', async ({
   page,
 }) => {
-  // On a wide page the menus once stacked into a single column beside the
-  // search. Every control was right on its own, so only the line they sat on
-  // showed it: the menus must share the search's row, and the switches must
-  // start beneath it.
+  // The search and the date range stay in view; the facet menus and the
+  // switches sit behind Filters (n). Opening it puts the menus on one row and
+  // the switches on the next, which is the layout the old one-row test was
+  // protecting.
   await page.setViewportSize({ width: 1280, height: 900 });
   await goto(page, '/workflows', 'Workflows');
-  const search = await page.getByRole('searchbox', { name: 'Search jobs' }).boundingBox();
-  const menus = await Promise.all(
-    ['Repository', 'Workflow', 'Pool', 'Label', 'Outcome'].map((label) =>
-      facetTrigger(page, label).boundingBox(),
-    ),
+  await page.evaluate(() => document.fonts.ready);
+  await expect(page.getByTestId('band-workflows').getByTestId('band-in-flight')).toBeVisible();
+
+  const search = page.getByRole('searchbox', { name: 'Search jobs' });
+  const summary = page.locator('details.advanced > summary');
+  await expect(summary).toBeVisible();
+  await expect(facetTrigger(page, 'Repository')).toBeHidden();
+
+  await openFilters(page);
+  await expect(facetTrigger(page, 'Repository')).toBeVisible();
+
+  const handles = await Promise.all(
+    [
+      search,
+      ...['Repository', 'Workflow', 'Pool', 'Label', 'Outcome'].map((label) =>
+        facetTrigger(page, label),
+      ),
+      page.getByRole('switch', { name: 'Unmatched only' }),
+    ].map((locator) => locator.elementHandle()),
   );
-  const unmatched = await page.getByRole('switch', { name: 'Unmatched only' }).boundingBox();
-  if (!search || !unmatched) throw new Error('the search and the switches are on the page');
+  const boxes = await page.evaluate(
+    (elements) =>
+      elements.map((element) => {
+        if (!element) return null;
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return { x, y, width, height };
+      }),
+    handles,
+  );
+  const [searchBox, ...rest] = boxes;
+  const unmatched = rest.pop();
+  const menus = rest;
+  if (!searchBox || !unmatched) throw new Error('the search and the switches are on the page');
 
   for (const menu of menus) {
     if (!menu) throw new Error('every menu is on the page');
-    expect(Math.abs(menu.y - search.y), 'a menu shares the search row').toBeLessThan(2);
+    expect(Math.abs(menu.y - menus[0]!.y), 'the menus share one row').toBeLessThan(2);
     expect(
-      Math.abs(menu.height - search.height),
+      Math.abs(menu.height - searchBox.height),
       'a menu is the height of the search',
     ).toBeLessThan(2);
-    expect(menu.x, 'a menu sits beside the search, not under it').toBeGreaterThan(
-      search.x + search.width,
-    );
   }
   expect(unmatched.y, 'the switches start on a line of their own').toBeGreaterThan(
-    search.y + search.height,
+    menus[0]!.y + menus[0]!.height,
   );
 });
 
@@ -268,4 +290,41 @@ test('a run and the jobs inside it take the Queue page’s controls', async ({ p
   } finally {
     await request.post('/api/v1/provisioning/bulk', { data: { ids, action: 'resume' } });
   }
+});
+
+/*
+ * The list card. The Workflows page is band, the shared job filters and the
+ * card: the workflows' tile, how many runs the view leaves over the title, the
+ * level switch opposite, the status views as chips pressed one at a time, and
+ * the grid bare inside. The chips carry no counts here: the band's figures
+ * count jobs and the rows are runs, so a count would never be true of them.
+ */
+test('the card counts the runs the view leaves, the chips press one at a time and carry no count', async ({
+  page,
+}) => {
+  await goto(page, '/workflows', 'Workflows');
+  const card = page.locator('section.list-card');
+  await expect(card.getByRole('heading', { name: 'All runs' })).toBeVisible();
+  await expect(card.locator('.eyebrow')).toHaveText(`${FIXTURE.runningRuns} runs`);
+  await expect(card.locator('.grid.bare')).toHaveCount(1);
+  const chips = page.getByRole('group', { name: 'Filter jobs by status' });
+  await expect(view(page, 'Running')).toHaveAttribute('aria-pressed', 'true');
+  await expect(chips.locator('.count')).toHaveCount(0);
+
+  await view(page, 'Finished').click();
+  await expect(page).toHaveURL(/[?&]state=completed/);
+  await expect(view(page, 'Running')).toHaveAttribute('aria-pressed', 'false');
+  await view(page, 'Finished').click();
+  await expect(view(page, 'All')).toHaveAttribute('aria-pressed', 'true');
+  await expect(rowCount(page)).toContainText(`of ${FIXTURE.managedRuns} runs`);
+});
+
+test('the eyebrow is not left standing over an error', async ({ page }) => {
+  await goto(page, '/workflows', 'Workflows');
+  const eyebrow = page.locator('section.list-card .eyebrow');
+  await expect(eyebrow).toContainText(/\d+ runs?/);
+  await page.route('**/api/v1/workflow-runs?*', (route) => route.abort('connectionfailed'));
+  await view(page, 'Finished').click();
+  await expect(page.locator('section.list-card').getByRole('alert')).toBeVisible();
+  await expect(eyebrow).toHaveCount(0);
 });

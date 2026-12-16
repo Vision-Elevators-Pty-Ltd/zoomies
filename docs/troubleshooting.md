@@ -1,6 +1,6 @@
 ---
 icon: material/alert-circle-outline
-title: Troubleshoot Zoomies and GitHub Actions jobs with Eli and MCP
+title: "Troubleshoot Zoomies and failed GitHub Actions jobs"
 description: >-
   Diagnose fleet problems and failed or slow workflow jobs with Eli, MCP and
   the CLI. Follow the evidence into fixes, PR repairs and measured optimisation.
@@ -47,7 +47,7 @@ assistant paths below help investigate fleet faults and workflow failures.
 
 ## When setup goes wrong
 
-Five things go wrong on a first run more often than anything else, and each has
+Six things go wrong on a first run more often than anything else, and each has
 a way back.
 
 **Locked out of your own controller.** There is no password reset over the
@@ -79,6 +79,21 @@ encryption key and database. To start over instead, `zoomies uninstall` (or
 `sh install.sh --uninstall`) stops the service, removes the unit, the service
 account and the data directory, and offers to deregister your runners from
 GitHub first.
+
+**The installer cannot download the release.** GitHub serves a release's files
+from two places, `github.com/.../releases/download` and its API, and the first
+has answered 504 at its edge while the second was working. `install.sh` asks the
+download host first. When that fails with anything but a 404, it fetches the
+same files through the API instead and says so: "did not answer, so
+`zoomies_linux_amd64` came through the release API". The checksum and the
+release signature are checked exactly as they would have been, wherever the file
+came from. If both fail you are shown what the download host said; try again in
+a few minutes, or pass `--version` with an earlier tag. A 404 is not retried this
+way, because it means the release has no such file: a mistyped `--version`, or
+binaries that are still uploading, which `latest` waits for. The API allows an
+address sixty unauthenticated requests an hour, and an install that goes round
+the host uses one of them. A mirror set with `ZOOMIES_BASE_URL` is never sent to
+GitHub's API.
 
 **No Docker or Podman on the host.** The native install works regardless, only
 the compose and docker *deployments* need a runtime. For running jobs, the
@@ -285,22 +300,22 @@ room is kept free by placing less there, and nothing stops a job that runs away
 from taking it) and the memory reserve is itself the line pressure is judged
 against: a host counts as overwhelmed when available memory falls *to* it, so
 holding more back means being throttled sooner rather than later. When the
-reason names the **load average** instead, the CPU was at 85% or more as well:
-look for work no quota binds. The load average alone does not throttle a host,
-because the kernel counts a task waiting on disk towards it while it keeps a
-container that has spent its CPU quota off the run queue, so a host can sit at
-40% CPU with a load past twice its cores. That host is short of disk, not
-cores, and taking slots away does not give it more disk: its I/O wait figure
-says so, and a daemon too busy to answer a `create` is the symptom to look
-for. `docker_mode: dind` is the usual multiplier, since each of its slots
-is two containers; a typed pool gives both the same limits, and a pool sized
-by its host still splits one slot between them. Either way a slot too thin to
-give both a comfortable share (or, for a pool with a minimum, the minimum
-each) is refused the host outright, before it can
-produce this symptom at all; [`host.overprovisioned`](problem-codes.md) is the
-warning for a host that is still too finely sliced even where it is not.
+reason names the **load average** as well, the CPU behind it is at least 85%
+busy, so look for work no quota binds: the load keeps counting what is queued
+behind the cores after CPU occupancy has pinned. A load average past twice the
+cores with the CPU under that bar is tasks asleep in an uninterruptible wait
+on a disk or a network filesystem, not CPU pressure; it does not throttle the
+host, and `host_pressure` and the host's **I/O wait** are where to see it.
+`docker_mode: dind` is the usual multiplier, since each of its slots is two
+containers; a typed pool gives both the same limits, and a pool sized by its
+host still splits one slot between them. Either way a slot too thin to give
+both a comfortable share (or, for a pool with a minimum, the minimum each) is
+refused the host outright, before it can produce this symptom at all;
+[`host.overprovisioned`](problem-codes.md) is the warning for a host that is
+still too finely sliced even where it is not.
 
-At 85% CPU usage, Zoomies starts one runner at a time. Sustained usage of at
+At 85% CPU usage, the scheduler places at most as many runners at once as
+`scheduler.starts_under_pressure` allows (one by default). Sustained usage of at
 least 95% holds new starts until it falls below 85%. A host at its memory
 reserve holds starts too, and a pool waits when its next runner would not fit.
 Reduce competing work or add a compatible host; the next fresh measurements
@@ -315,7 +330,8 @@ that the controller has stepped it down a rung (to three quarters, half or a
 quarter of its slots) and lowered the CPU quota of every runner on it that has
 one, never below half. The card's sentence, and `zoomies hosts list`, say which
 measurement did it: CPU pinned at 95% with a runner no limit binds, a load
-average past twice the host's CPUs, or memory at the reserve. Running jobs
+average past twice the host's CPUs while its CPU is at least 85% busy, or
+memory at the reserve. Running jobs
 continue, slower; nothing is failed. It lifts itself one rung after five
 minutes of calm, and a host that keeps climbing back up has too many slots
 for its machine or pools whose limits let a job take more than a slot's worth
@@ -387,7 +403,11 @@ None of that answers the other half of the question, which is whether anybody
 has read the failure. The Overview's **Recent failures** lists what failed in
 the last week that nobody has marked as known and no later attempt has
 replaced, with the whole count in its header; the Jobs page's **Needs
-attention** view is the same list with room for the rest. Marking a failure as
+attention** view is the same list with room for the rest. A failure also leaves
+once its branch has moved to another commit, because it then describes code
+that is no longer the branch's: a workflow that a path filter kept from running
+again is still broken if nothing fixed it, so look in **Failed** when a branch
+moved on before you had read its failures. Marking a failure as
 known takes it off that list without changing anything about it, a re-run that
 passes settles it, and either decision can be taken back.
 
@@ -442,6 +462,105 @@ remedy rather than a list of possibilities, and
 separately from the job-failure rate: it is the only signal a fleet in this
 state produces.
 
+## The controller itself is busy
+
+Most of what is slow is the fleet: a queue, a host that is full, a runner that
+will not start, and the sections above are for those. This is for the other
+case, where the controller process is using a lot of CPU, or answers slowly,
+and the fleet is not the reason. The numbers are all on `/metrics`
+([the controller's own time](metrics.md#where-the-controllers-own-time-goes))
+and each step below rules something in or out, so go in order.
+
+**Is it the controller, or the machine it is on?** `process_cpu_seconds_total`
+is the controller's own CPU, so `rate(process_cpu_seconds_total[5m])` is the
+number of cores it is using. Set it against the machine's own CPU from whatever
+you already watch it with. If the machine is busy and the controller is not,
+something else is on the machine. On a virtual machine, look for *steal* as
+well: it is CPU the hypervisor took away from the machine, so a total that counts
+it reads as busy when nothing on the machine did the work. A controller that is
+slow on a machine reporting steal is being starved, and nothing in the
+controller changes that. Move it to a machine with dedicated CPUs, or ask the
+provider whether the machine's CPU is shared or capped.
+
+Without a metrics scraper, `GET /api/v1/controller/load` (or the
+`controller_load` tool over MCP, which any viewer may call) answers the same
+question from the controller itself. Its `machine.usage` sets
+`process_cpu_percent`, the share of the machine's CPU the controller used, beside
+`cpu_percent` and `steal_percent` from the same interval, so what is left of the
+busy figure once the controller's share and the steal are taken away is
+something else on the machine. Below that it lists the loops' steps and the
+route groups by the time they took since the controller started. Those are
+elapsed time and not CPU, so they name the loop and the CPU share says how much
+there is; the profile below says what it is doing.
+
+**What starts the work?** `zoomies_reconcile_passes_total` splits the
+scheduling passes by what started them. Passes that are nearly all `timer` are
+the controller keeping its own pace, which `scheduler.interval` sets. Passes that
+are nearly all `nudge` are the fleet driving it: a heartbeat, a webhook or an API
+write each asks for one. `zoomies_reconcile_nudges_total` runs ahead of them by
+the number it folded together, so a burst of webhooks costs one pass and not a
+hundred.
+
+**Which part of a pass?** `zoomies_loop_step_seconds` times the pass in its
+phases and the housekeeping tick in its jobs. The steps that add up to the most
+time are where to look:
+
+```promql
+topk(5, sum by (loop, step) (rate(zoomies_loop_step_seconds_sum[5m])))
+```
+
+A large `snapshot` is the database. A large `decide` is the size of the fleet,
+since that step reads no clock and no database. A large `apply` is GitHub or a
+host being slow to answer, and `prune` is the hourly retention pass, which holds
+the one database writer for as long as it takes (read it beside
+`zoomies_store_write_held_seconds`). The tick that runs every thirty seconds
+shares its second with the other loops that tick at the same rate, so a burst
+that recurs at the same seconds of every minute is worth matching against it.
+
+**Is anybody watching?** While something is connected to the live event stream
+and has asked for them, the scheduling pass and the housekeeping tick work out
+the statistics, the problems list and the host views for it, no more often than
+every few seconds: the gap is five seconds at least and nine times as long as
+the work took, to at most thirty, which keeps it to about a tenth of the
+controller's time. What an operator does, such as saving a setting or editing a
+pool or a host, skips the gap once, so the page they are looking at shows it at
+once; anything else that lands inside the gap is shown when it ends, because a
+pass the gap turns away sets a timer for the end of it. `zoomies_event_subscribers` is
+how many are connected: open browser tabs, MCP clients, anything following
+changes. A stream that named
+kinds of event (`?kinds=`) is charged only for those, but the web UI's names
+none and is owed all of them. `zoomies_derived_skipped_total` counts the times
+that work was skipped because nobody had asked for it, and
+`zoomies_derived_paced_total` the times it was left alone because it had just
+been done. If the `derived` steps are still a large share of the time, close the
+tabs and see whether the CPU falls, which is the cheapest test there is.
+
+**Who is asking?** `zoomies_api_requests_total` and
+`zoomies_api_request_seconds` are the API by route group. A group that is
+suddenly large is a client polling something it should not, and the group says
+which part of the API it is.
+
+**What is it doing, to the function?** When the metrics say which loop and not
+what inside it, take a profile. It needs an administrator token, samples for as
+long as `seconds` says (one to thirty, ten if left out) and returns the file
+`go tool pprof` reads:
+
+```sh
+curl -sS -H "Authorization: Bearer $ZOOMIES_TOKEN" \
+  "https://zoomies.example.com/api/v1/diagnostics/cpu-profile?seconds=30" -o cpu.pprof
+go tool pprof -top cpu.pprof
+go tool pprof -top -tagfocus=loop=housekeeping cpu.pprof
+```
+
+Every loop's goroutines carry a `loop` label, so the last line shows only what
+that loop was doing: the loops share the database and the views, and without the
+label a profile can only say that the database was busy, not who asked. Take the
+profile while the CPU is high, which for a burst that recurs means starting it a
+second or two before the burst. Sampling costs the controller a little CPU of
+its own, so it is taken when asked for and never left running, only one can be
+taken at a time, and a client that hangs up ends it. Each one is recorded in the
+audit log.
+
 ## Reporting a bug
 
 `zoomies diagnostics` writes a support bundle: this instance's build and
@@ -489,6 +608,9 @@ whether it is yours to deal with.
   Docker daemon to reduce unused cache toward `agent.docker_build_cache_mb`
   (disabled by default; set a positive target to opt in). Active cache is protected; this is a target, not a quota.
   Set `0` to disable it. Separate Buildx container builders are not covered.
+* **Superseded runner images.** A moving tag such as `:dev` can leave an
+  untagged image behind. The agent removes eligible images left by its own
+  pulls. See [what the agent owns](security.md#what-the-agent-owns-on-a-host).
 * **Container logs.** New Docker runner and sidecar containers rotate their
   logs at 10 MiB with three files retained.
 * **Untracked workloads on a host.** Anything carrying Zoomies' own labels that
@@ -501,11 +623,40 @@ whether it is yours to deal with.
 * **History.** Jobs, deliveries, audit rows and samples are pruned on their own
   retention settings.
 
-**What it never removes:**
+* **Automatic Docker image housekeeping.** Set
+  `agent.docker_image_housekeeping: true` and restart the agent on a host with a
+  local Docker daemon. The agent checks hourly, with another attempt on the next
+  maintenance tick if it could not run. It covers stock Zoomies runner,
+  runner-docker and runner-full release repositories. Before deleting anything
+  it confirms which images the controller's pools use. It retains those images,
+  the two newest releases per variant, images created within seven days and
+  images used by containers.
 
-* **Container images.** Zoomies pulls images and never deletes one. A host that
-  has run several pools accumulates them, and `docker image prune` is the
-  answer; nothing here will do it behind your back.
+**Items that need an operator:**
+
+* **Run image housekeeping now.** An administrator can open a connected Docker
+  host in the web UI and select **Run image housekeeping**. The host's agent
+  uses the same release policy as automatic housekeeping and reports how many
+  images it removed. This works with the automatic schedule turned off.
+
+* **Old tagged Docker images.** The agent leaves these on the host. Use
+  `zoomies housekeeping` on a Docker runner host to review the old releases in
+  one repository. It recognises release tags such as `v1.4.2` and
+  `ubuntu-2404-v1.4.2`. It retains the two newest releases per image variant
+  by default and considers images created more than seven days ago.
+
+    ```sh
+    zoomies housekeeping --repository ghcr.io/eyupio/zoomies-runner-docker
+    ```
+
+    Check the preview against your pool images. Use `--protect <image>` for each
+    older image pin, by tag, repository digest or image ID. Drain the host and
+    repeat the command with `--apply` to remove eligible images. Moving tags,
+    images with multiple tags, images without a registry digest and images
+    referenced by running or stopped containers are retained. Use `--docker-host`
+    to select a particular local Docker socket. The seven-day threshold
+    measures image creation time. Use `--older-than` to change it and `--keep`
+    to retain more releases.
 * **A job that is running.** No maximum job duration exists by design; a
   workflow's own `timeout-minutes` is the right place for that, and it is the
   one GitHub reports honestly.

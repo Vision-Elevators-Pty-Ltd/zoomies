@@ -80,6 +80,13 @@ type Snapshot struct {
 	// here. An empty mode is off.
 	JobHistory    map[store.JobUsageKey][]store.JobPeak
 	HistorySizing string
+	// HistoryPercentile and HistoryMaxMultiple are scheduler.history_percentile
+	// and scheduler.history_max_multiple: which of the waiting jobs' memory needs
+	// a runner is sized for, and how many times its slot's share of the host it
+	// may be given for it. Zero is the default of each (HistoryDefaultPercentile
+	// and HistoryDefaultMaxMultiple).
+	HistoryPercentile  int
+	HistoryMaxMultiple int
 	// Booking is the history scheduler.memory_booking=history books runners
 	// from: each pool's recent runs, and the job each runner is running, whose
 	// own runs are in JobHistory. Nil books every runner at its size.
@@ -164,7 +171,8 @@ type Policy struct {
 	// a typed memory size hold more than it where its job's history says the
 	// job needs more (see history_raise.go). Anything else, the zero value
 	// included, keeps every runner at its typed size.
-	HistoryRaise string
+	HistoryRaise          string
+	HistoryRaiseMaxFactor float64
 	// OldestFirst is scheduler.oldest_first: on holds room for the oldest
 	// waiting jobs across pools so younger work cannot keep overtaking them
 	// (see oldest_first.go). Anything else, the zero value included, hands
@@ -196,6 +204,9 @@ type Policy struct {
 	// thundering herd of queued jobs cannot fill every host at once. Pools are
 	// shared fairly among pools at the same priority; zero means no cap.
 	MaxCreatesPerTick int
+	// StartsUnderPressure is how many runners a host under CPU pressure may
+	// have starting at once. Zero is one.
+	StartsUnderPressure int
 	// MaxRunners is limits.runners: the most live runners the whole fleet may
 	// hold, across every pool. Zero means no ceiling. Unlike the per-tick
 	// budget it does not refill on the next pass -- only a runner ending makes
@@ -275,6 +286,11 @@ type Action struct {
 	// SizedFromHistory says Size is above the standard rather than below it:
 	// the runner was sized for what the jobs waiting are known to need.
 	SizedFromHistory bool `json:"sized_from_history,omitempty"`
+	// Repo is the repository an ActionCreate's runner is to be registered on,
+	// in owner/name form, for a pool on a personal account; see personal.go.
+	// Empty for every other pool, whose runners belong to its installation's
+	// target.
+	Repo string `json:"repo,omitempty"`
 	// StartCharge is, for an ActionCreate, what the runner was charged against
 	// its host's measured free memory and CPU when it was placed. The caller
 	// hands it back in Snapshot.StartCharges until a host sample contains the
@@ -321,6 +337,11 @@ type PoolPlan struct {
 	// supply is the runners already there for a queued job to take: idle, or
 	// still starting. A busy runner is not, and a draining one never will be.
 	supply int
+	// pending is demand that an idle or starting runner could not cover.
+	pending []placementDemand
+	// warm is how many of this pass's creates top up the minimum rather than
+	// serve a queued job; they are not counted as serving one.
+	warm int
 	// waiting is the jobs that drove Desired, oldest first: the order the
 	// pool's runners take them in, which is what oldest-first admission lines
 	// pools up by.
@@ -459,12 +480,13 @@ type UnmatchedJob struct {
 // what the queue is asking for. It is deterministic: the same snapshot always
 // yields the same plan, down to the order of the actions.
 func Decide(s Snapshot) Plan {
-	pools := sortedPools(s.Pools)
+	pools, byRepository := poolsByRepository(sortedPools(s.Pools), s.Installations)
 	demand, unmatched := assign(pools, s.Jobs, targetsOf(s.Installations))
 
 	book := newBooker(s.Policy.MemoryBooking, s.Policy.MemoryBookingHeadroomPercent, s.Booking, s.JobHistory, pools, demand)
 	if book != nil {
 		book.raise = s.Policy.historyRaise()
+		book.raiseMaxFactor = s.Policy.HistoryRaiseMaxFactor
 	}
 	t := &tick{
 		now:    s.Now,
@@ -473,7 +495,7 @@ func Decide(s Snapshot) Plan {
 			overcommitPercent: s.Policy.MemoryOvercommitPercent, cpuOvercommitPercent: s.Policy.CPUOvercommitPercent,
 			startChargePercent: s.Policy.StartChargePercent, machineLabel: s.Policy.MachineLabel,
 			book: book, admitByMeasure: s.Policy.admitByMeasure(), startCharges: s.StartCharges,
-		}),
+		}).startingAtOnce(s.Policy.StartsUnderPressure),
 		budget:             s.Policy.MaxCreatesPerTick,
 		activeByRepository: s.ActiveByRepository,
 		poolCount:          len(pools),
@@ -483,7 +505,11 @@ func Decide(s Snapshot) Plan {
 		stillRunning:       runnersWithAJob(s),
 		history:            s.JobHistory,
 		historySizing:      s.HistorySizing,
+		historyPercentile:  s.HistoryPercentile,
+		byRepository:       byRepository,
 	}
+	t.hosts.raiseMaxFactor = s.Policy.HistoryRaiseMaxFactor
+	t.hosts.maxMultiple = historyMaxMultiple(s.HistoryMaxMultiple)
 	t.hosts.readiness, t.hosts.preferReadiness = s.Readiness, s.PreferReadiness
 	t.hosts.order = s.HostOrder
 	if t.budget <= 0 {
@@ -529,7 +555,7 @@ func Decide(s Snapshot) Plan {
 	}
 	for i := range plan.Pools {
 		pp := &plan.Pools[i]
-		pp.Unserved = max(0, pp.eligible-pp.supply-creates(pp.Actions))
+		pp.Unserved = max(0, pp.eligible-pp.supply-(creates(pp.Actions)-pp.warm))
 	}
 	// Finish cleanup before starting replacements, then preserve the exact
 	// allocation order when registration admission admits only part of a plan.
@@ -568,6 +594,11 @@ type tick struct {
 	// history and historySizing are Snapshot.JobHistory and HistorySizing.
 	history       map[store.JobUsageKey][]store.JobPeak
 	historySizing string
+	// historyPercentile is Snapshot.HistoryPercentile.
+	historyPercentile int
+	// byRepository is every pool, by ID, whose runners are registered a
+	// repository at a time because its installation is a personal account.
+	byRepository map[string]bool
 	// raised counts, by pool ID, the runners this pass has created above their
 	// typed size for the jobs waiting (scheduler.history_raise), and acted is
 	// every runner this pass reaps, fails, drains or removes: neither is one a
@@ -577,6 +608,10 @@ type tick struct {
 	// holds is the room oldest-first admission keeps for the oldest waiting
 	// jobs, oldest first (see oldest_first.go).
 	holds []*Hold
+	// ignoreHigherTierHolds is set while shareAcrossTiers grants a lower
+	// tier its turn, so higher-tier holds do not block that turn while
+	// same-tier oldest-first holds remain enforced.
+	ignoreHigherTierHolds bool
 }
 
 // assign maps every queued job onto the pool that will run it, and collects the
@@ -693,6 +728,8 @@ func (t *tick) decidePool(p *store.Pool, runners []*store.Runner, queued []*stor
 	}
 
 	eligible := 0
+	byRepository := t.byRepository[p.ID]
+	var eligibleJobs []placementDemand
 	quotaRepositories := map[string]bool{}
 	admitted := map[string]int{}
 	for _, j := range queued {
@@ -716,6 +753,7 @@ func (t *tick) decidePool(p *store.Pool, runners []*store.Runner, queued []*stor
 		}
 		eligible++
 		admitted[j.Repo]++
+		eligibleJobs = append(eligibleJobs, placementFor(p, j))
 		plan.waiting = append(plan.waiting, j)
 	}
 	sortWaiting(plan.waiting)
@@ -728,15 +766,29 @@ func (t *tick) decidePool(p *store.Pool, runners []*store.Runner, queued []*stor
 	// idle one will pick up within the second. A draining runner is counted on
 	// both sides: it still holds a slot on its host until it is gone, which is
 	// what keeps the pool under its maximum, but it will never take a job, so
-	// it must not stand in for the runner a queued job is waiting on.
-	plan.Desired = clamp(max(p.MinRunners, busy+draining+eligible), p.MinRunners, p.MaxRunners)
+	// it must not stand in for the runner a queued job is waiting on, nor for
+	// one of the minimum: counted there, each pass during a drain found the
+	// same surplus again and drained the warm runners after it.
+	want := clamp(max(p.MinRunners, busy+eligible), p.MinRunners, p.MaxRunners)
+	plan.Desired = min(want+draining, p.MaxRunners)
 	plan.eligible = eligible
+	if byRepository {
+		// A personal account's runners are not interchangeable, so the pool's
+		// totals cannot say how many are wanted: see personal.go.
+		var stopped int
+		remaining, stopped = t.decideByRepository(p, &plan, remaining, queued, eligibleJobs, live, draining)
+		live -= stopped
+	} else {
+		remaining = t.matchPlatformSupply(p, &plan, remaining, eligibleJobs, live, draining)
+	}
 	plan.Failing, plan.FailingFault = t.holdAfterStartFailures(p, runners)
 	plan.Held = t.holdWhileRateLimited(p)
 
-	switch {
-	case plan.Desired < live:
-		t.scaleDown(p, &plan, remaining, live)
+	// Surplus is counted among the runners that are staying: one already on its
+	// way out is not a reason to stop another. Desired is read again because the
+	// repository and platform decisions above may have raised it past want.
+	if surplus := live - draining - max(plan.Desired-draining, want); surplus > 0 {
+		t.scaleDown(p, &plan, remaining, live, surplus)
 	}
 	return plan
 }
@@ -964,8 +1016,6 @@ func (t *tick) allocate(pools []*store.Pool, plans []PoolPlan, runners map[strin
 		byID[plans[i].PoolID] = &plans[i]
 	}
 
-	// The share across tiers is granted before any tier is served, so that
-	// what is left is what priority then decides.
 	if t.policy.oldestFirst() {
 		t.reserveOldest(tiers, byID, runners, demand)
 	}
@@ -1057,6 +1107,8 @@ func (t *tick) shareAcrossTiers(tiers []*store.Pool, byID map[string]*PoolPlan, 
 	if !found {
 		return 0, 0
 	}
+	t.ignoreHigherTierHolds = true
+	defer func() { t.ignoreHigherTierHolds = false }()
 	for _, p := range tiers {
 		if t.budget == 0 {
 			break
@@ -1095,49 +1147,107 @@ func creates(actions []Action) int {
 }
 
 func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, queued []*store.Job) bool {
+	if t.byRepository[p.ID] && len(plan.pending) == 0 {
+		return false
+	}
 	var need Requirement
-	var heldOff map[string]string
 	if t.historySizing == HistoryOn || t.historySizing == HistoryShadow {
 		need, plan.HistoryUnfit = t.poolNeed(p, queued)
-		if need.Known() {
-			heldOff = t.hosts.heldOff(p, need)
-		}
 	}
 	enforce := t.historySizing == HistoryOn && need.Known()
-	if enforce {
-		t.hosts.need = &need
-	}
 	avoid := recentBusyHosts(runners, t.now)
 	// Under oldest-first admission the room held for older jobs is taken out
 	// while this pool is placed, and put back after: a younger request starts
 	// only in what is left beside them.
 	applied := t.applyHolds(p, oldestUnserved(plan))
-	// A job waiting here that is known to need more than the pool's typed
-	// size is placed for first, on a host with room for it raised. Where none
-	// has, the runner is placed exactly as it would be without the raise: a
-	// typed size that may be too small for one job is better than holding
-	// every job on the pool for a host to free up, which is the deadlock that
-	// placing for the heaviest job alone produced on 1 Nov.
-	var placed []placement
 	raiseMB, unraised := t.raiseNeed(p, runners, queued), ""
-	if raiseMB > 0 {
-		t.hosts.raise = raiseMB
-		placed = t.hosts.placeAvoiding(p, 1, avoid)
-		t.hosts.raise = 0
-		if len(placed) > 0 {
-			if t.raised == nil {
-				t.raised = map[string]int{}
+	var placed []placement
+	var heldOff map[string]string
+	var demand placementDemand
+	var blocked blockage
+	demandIndex := -1
+	// A job with no compatible capacity must not hold up other jobs in the pool.
+	var tried [64]bool
+	for i := 0; i < max(1, len(plan.pending)); i++ {
+		var next placementDemand
+		if i < len(plan.pending) {
+			next = plan.pending[i]
+		}
+		if tried[next.platform] {
+			continue
+		}
+		tried[next.platform] = true
+		t.hosts.platform = next.platform
+		if need.Known() {
+			heldOff = t.hosts.heldOff(p, need)
+		}
+		if enforce {
+			t.hosts.need = &need
+		}
+		if raiseMB > 0 {
+			t.hosts.raise = raiseMB
+			placed = t.hosts.placeAvoiding(p, 1, avoid)
+			t.hosts.raise = 0
+			if len(placed) > 0 {
+				if t.raised == nil {
+					t.raised = map[string]int{}
+				}
+				t.raised[p.ID]++
+			} else {
+				unraised = fmt.Sprintf("not raised for job history: the jobs waiting need ~%s, above the pool's %s, and no host has room for that now",
+					formatMB(raiseMB), formatMB(p.Resources.MemoryMB))
 			}
-			t.raised[p.ID]++
-		} else {
-			unraised = fmt.Sprintf("not raised for job history: the jobs waiting need ~%s, above the pool's %s, and no host has room for that now",
-				formatMB(raiseMB), formatMB(p.Resources.MemoryMB))
+		}
+		if len(placed) == 0 {
+			placed = t.hosts.placeAvoiding(p, 1, avoid)
+		}
+
+		t.hosts.need = nil
+		if len(placed) != 0 {
+			demand, demandIndex = next, i
+		} else if blocked.what == "" {
+			blocked = t.hosts.why(p)
+			if enforce && len(heldOff) > 0 {
+				plan.History = t.hosts.sortedPhrases(heldOff)
+				blocked = blockage{
+					what:       plan.History,
+					fix:        "wait for work on a larger host to finish, or add a host with that much room; the requirement is the jobs' own recent peaks, and scheduler.history_sizing=shadow places them as before",
+					atCapacity: true,
+				}
+			}
+		}
+		t.hosts.platform = 0
+		if len(placed) != 0 {
+			break
 		}
 	}
-	if len(placed) == 0 {
-		placed = t.hosts.placeAvoiding(p, 1, avoid)
+	// The loop above places only for the platforms the queue asked for, so a
+	// job no host can run would otherwise keep the pool below its warm minimum
+	// for as long as it stays queued. The minimum is owed whatever is queued,
+	// and a draining runner is not part of it. A personal account's runner
+	// belongs to the repository of the job it is for, so there is none to
+	// place without one.
+	warm := false
+	if len(placed) == 0 && len(plan.pending) > 0 && !t.byRepository[p.ID] {
+		staying := plan.Current + creates(plan.Actions)
+		for _, r := range runners {
+			if r.State == store.RunnerDraining {
+				staying--
+			}
+		}
+		if staying < p.MinRunners {
+			// Held to what the waiting jobs need, as a placement for them is.
+			// A warm runner takes the first job its labels match once it
+			// registers, so one put where history sizing had just refused to
+			// put that job would run it there all the same.
+			if enforce {
+				t.hosts.need = &need
+			}
+			placed = t.hosts.placeAvoiding(p, 1, avoid)
+			t.hosts.need = nil
+			warm = len(placed) != 0
+		}
 	}
-	t.hosts.need = nil
 	t.releaseHolds(applied)
 	if len(placed) == 0 {
 		if hold := t.heldBy(p, avoid, applied); hold != nil {
@@ -1154,31 +1264,22 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 			return false
 		}
 	}
-	if len(placed) == 0 && enforce && len(heldOff) > 0 {
-		// Some host would have taken a runner at the pool's own size, and
-		// every one of them is short of what the jobs waiting are known to
-		// need. That is a wait for a larger host to free up, not a fleet with
-		// nowhere to go: poolNeed only asks for what some host has.
-		held := t.hosts.sortedPhrases(heldOff)
-		plan.History = held
-		plan.Reason = cannotScale(p.Name, plan.Current+creates(plan.Actions), plan.Desired, held)
-		plan.Blocked = held
-		plan.BlockedFix = "wait for work on a larger host to finish, or add a host with that much room; the requirement is the jobs' own recent peaks, and scheduler.history_sizing=shadow places them as before"
-		plan.BlockedAtCapacity = true
-		return false
+	if len(placed) == 0 || warm {
+		if hold := t.holdOf(p); hold != nil && !hold.Fits {
+			blocked.what += fmt.Sprintf("; %s is reserved for its oldest job %s, so younger work starts there only in what is left beside it", naming.ForSentence(hold.HostName), hold.JobID)
+		}
+		// A warm runner placed here serves none of the pending jobs, so what
+		// blocks them is still reported.
+		plan.Blocked, plan.BlockedFix = blocked.what, blocked.fix
+		plan.BlockedAtCapacity, plan.BlockedAlternatives = blocked.atCapacity, blocked.alternatives
+		plan.BlockedNoEligibleHost = blocked.noEligibleHost
 	}
 	if len(placed) == 0 {
-		b := t.hosts.why(p)
-		if hold := t.holdOf(p); hold != nil && !hold.Fits {
-			// The pool's own hold: the room it is waiting for is kept for it.
-			b.what += fmt.Sprintf("; %s is reserved for its oldest job %s, so younger work starts there only in what is left beside it",
-				naming.ForSentence(hold.HostName), hold.JobID)
-		}
-		plan.Reason = cannotScale(p.Name, plan.Current+creates(plan.Actions), plan.Desired, sentence(b.what, b.fix))
-		plan.Blocked, plan.BlockedFix = b.what, b.fix
-		plan.BlockedAtCapacity, plan.BlockedAlternatives = b.atCapacity, b.alternatives
-		plan.BlockedNoEligibleHost = b.noEligibleHost
+		plan.Reason = cannotScale(p.Name, plan.Current+creates(plan.Actions), plan.Desired, sentence(blocked.what, blocked.fix))
 		return false
+	}
+	if warm {
+		plan.warm++
 	}
 	busy := 0
 	for _, r := range runners {
@@ -1206,6 +1307,11 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 		reason += fmt.Sprintf(" (%s deferred by the repository limit for %s)",
 			plural(plan.QuotaDeferredJobs, "job"), strings.Join(plan.QuotaDeferredRepositories, ", "))
 	}
+	if warm {
+		// It is here for the minimum and for no queued job, and the reason an
+		// operator reads has to say which.
+		reason = fmt.Sprintf("pool minimum is %s", plural(p.MinRunners, "runner"))
+	}
 	if size := placed[0].size; size != nil && placed[0].raisedFor > 0 {
 		reason += fmt.Sprintf(" (raised to %s for job history: the jobs waiting need ~%s, above the pool's %s)",
 			sizePhrase(size.CPUs, size.MemoryMB), formatMB(placed[0].raisedFor), formatMB(p.Resources.MemoryMB))
@@ -1232,6 +1338,8 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 		reason += " (" + unraised + ")"
 	}
 	switch {
+	case warm:
+		// Placed for no waiting job, so there is nothing to say of theirs.
 	case enforce:
 		note := fmt.Sprintf("placed for the jobs waiting, which need %s", need)
 		if held := t.hosts.sortedPhrases(heldOff); held != "" {
@@ -1249,6 +1357,14 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 	}
 	t.dropHold(p)
 	action := Action{Kind: ActionCreate, PoolID: p.ID, PoolName: p.Name, HostID: placed[0].hostID, Reason: reason, Size: placed[0].size, SizedFromHistory: placed[0].raised, StartCharge: placed[0].charge}
+	if demandIndex >= 0 && demandIndex < len(plan.pending) {
+		plan.pending = slices.Delete(plan.pending, demandIndex, demandIndex+1)
+	}
+	if t.byRepository[p.ID] {
+		action.Repo = demand.job.Repo
+		action.Reason += " (registered on " + action.Repo + ")"
+		reason = action.Reason
+	}
 	plan.Actions = append(plan.Actions, action)
 	t.creates = append(t.creates, action)
 	t.budget--
@@ -1295,13 +1411,15 @@ func (t *tick) reap(p *store.Pool, runners []*store.Runner) (actions []Action, r
 			fails = append(fails, t.action(ActionFail, p, r, fmt.Sprintf(
 				"stuck in %s for %s, past the %s provision timeout; check the host's agent log",
 				r.State, formatDuration(age), formatDuration(pol.ProvisionTimeout))))
-		case r.State == store.RunnerDraining && r.CurrentJobID == "" &&
+		case r.State == store.RunnerDraining && r.CurrentJobID == "" && !r.DrainAfterJob &&
 			pol.DrainTimeout > 0 && drainingFor(r, t.now) > pol.DrainTimeout:
 			// Only a drain with nothing left to wait for. A runner draining
 			// with a job still on it is doing exactly what a drain asks, for
 			// as long as that job takes; there is no maximum job duration in
 			// this system by design, and inventing one here would kill
-			// somebody's build from the wrong end of the fleet.
+			// somebody's build from the wrong end of the fleet. A drain
+			// waiting on its job (DrainAfterJob) has had no stop issued yet;
+			// the controller's sweep owns it until it does.
 			fails = append(fails, t.action(ActionFail, p, r, fmt.Sprintf(
 				"draining with no job for %s, past the %s drain timeout; its stop was never carried out, so the slot is being taken back",
 				formatDuration(drainingFor(r, t.now)), formatDuration(pol.DrainTimeout))))
@@ -1408,12 +1526,7 @@ func (t *tick) disable(p *store.Pool, plan *PoolPlan, remaining []*store.Runner,
 // A starting row whose job is already in progress is excluded. The job event
 // normally advances that row to busy, but stillRunning is the durable guard
 // for the short window where the row has not caught up yet.
-func (t *tick) scaleDown(p *store.Pool, plan *PoolPlan, remaining []*store.Runner, live int) {
-	surplus := live - max(plan.Desired, p.MinRunners)
-	if surplus <= 0 {
-		return
-	}
-
+func (t *tick) scaleDown(p *store.Pool, plan *PoolPlan, remaining []*store.Runner, live, surplus int) {
 	starting := t.unneededStarting(remaining)
 	stopStarting := min(surplus, len(starting))
 	for _, r := range starting[:stopStarting] {
@@ -1518,13 +1631,17 @@ type hostSet struct {
 	readiness       map[string]map[string]time.Duration
 	preferReadiness bool
 	hosts           []*store.Host
+	platform        jobPlatform
 	free            map[string]int
 	observedCPU     map[string]float64
 	warming         map[string]int
 	// warmingDinD is the part of warming that waits in the DinD startup lane.
 	// readyDelay keeps the two lanes apart; the CPU-pressure rule still uses
-	// the whole count, because one warming runner of either kind is enough.
+	// the whole count, because it limits the runners starting of either kind.
 	warmingDinD map[string]int
+	// startsUnderPressure is how many runners a host under CPU pressure may
+	// have starting at once (Policy.StartsUnderPressure); zero is one.
+	startsUnderPressure int
 	// left is the room still unpromised on each host, and alloc what the host
 	// had to begin with. They are separate because the second says which
 	// figures were measured at all, and an unmeasured figure constrains
@@ -1541,7 +1658,7 @@ type hostSet struct {
 	ours           map[string]bool
 	now            time.Time
 	// cpuOvercommit says CPU is booked past the machine
-	// (Policy.CPUOvercommitPercent above 100); see cpuPressureHolds.
+	// (Policy.CPUOvercommitPercent above 100); see startsFull.
 	cpuOvercommit bool
 	// startChargePercent is Policy.StartChargePercent. bookedMemory is the
 	// memory still unpromised on each host by the booking alone, and
@@ -1590,7 +1707,35 @@ type hostSet struct {
 	// placed at a larger size for the jobs waiting on it
 	// (scheduler.history_raise): the memory they need. A host that cannot
 	// raise the runner, or has no room for it raised, is not eligible.
-	raise int64
+	raise          int64
+	raiseMaxFactor float64
+	// maxMultiple is how many times its slot's share of memory a runner sized from
+	// history may be given; see Snapshot.HistoryMaxMultiple.
+	maxMultiple int
+}
+
+// startingAtOnce sets how many runners a host under CPU pressure may have
+// starting at once; zero or less is one.
+func (hs *hostSet) startingAtOnce(n int) *hostSet {
+	hs.startsUnderPressure = max(n, 1)
+	return hs
+}
+
+// startingAtOnceReason is why a host under CPU pressure takes no other runner:
+// it is starting as many as scheduler.starts_under_pressure lets it, one unless
+// the operator raised it.
+func startingAtOnceReason(n int) string {
+	if n <= 1 {
+		return "starting one runner at a time while CPU is busy"
+	}
+	return fmt.Sprintf("starting %d runners at a time while CPU is busy", n)
+}
+
+// startsFull reports whether a host under CPU pressure already has as many
+// runners starting as it may have at once, so it takes no other until one of
+// them registers.
+func (hs *hostSet) startsFull(h *store.Host) bool {
+	return hostUnderCPUPressure(h, hs.now) && (hs.cpuOvercommit || hs.warming[h.ID] >= max(hs.startsUnderPressure, 1))
 }
 
 // newHostSet seeds each host with its allocatable resources less what the
@@ -2116,7 +2261,7 @@ func (hs *hostSet) placeAvoiding(p *store.Pool, n int, avoid map[string]bool) []
 		raised := false
 		if hs.need != nil {
 			before := size
-			res, size = sizeForNeed(p, h, res, size, *hs.need)
+			res, size = sizeForNeed(p, h, res, size, *hs.need, hs.historyCapMB(h))
 			raised = size != before
 		}
 		var raisedFor int64
@@ -2192,8 +2337,8 @@ func (hs *hostSet) pickReduced(p *store.Pool, avoid map[string]bool) (*store.Hos
 	}
 	var best, bestAvoided *option
 	for _, h := range hs.hosts {
-		if hs.free[h.ID] <= 0 || !HostCanRun(h, p, hs.now) ||
-			hs.cpuPressureHolds(h) ||
+		if hs.free[h.ID] <= 0 || !HostCanRun(h, p, hs.now) || !hs.platform.matches(p, h) ||
+			hs.startsFull(h) ||
 			(hs.need != nil && hs.shortOf(h, p, *hs.need) != "") {
 			continue
 		}
@@ -2310,16 +2455,8 @@ func (hs *hostSet) eligible(h *store.Host, p *store.Pool) bool {
 // eligibleAsSized is eligible without a job history's requirement: whether h
 // would take a runner of p at the pool's own size.
 func (hs *hostSet) eligibleAsSized(h *store.Host, p *store.Pool) bool {
-	return hs.free[h.ID] > 0 && hs.hasRoom(h, p) && HostCanRun(h, p, hs.now) &&
-		!hs.cpuPressureHolds(h)
-}
-
-// cpuPressureHolds reports whether the host's real CPU holds a new start.
-// At or above 85% busy, a host takes one start at a time: the next waits
-// until the one warming has settled. With CPU booked past the machine the
-// booking no longer says the host is full, so 85% real CPU holds every start.
-func (hs *hostSet) cpuPressureHolds(h *store.Host) bool {
-	return hostUnderCPUPressure(h, hs.now) && (hs.cpuOvercommit || hs.warming[h.ID] > 0)
+	return hs.free[h.ID] > 0 && hs.hasRoom(h, p) && HostCanRun(h, p, hs.now) && hs.platform.matches(p, h) &&
+		!hs.startsFull(h)
 }
 
 // hasRoom reports whether what is still unpromised on the host covers one more
@@ -2534,6 +2671,13 @@ func HostCouldRun(h *store.Host, p *store.Pool) bool {
 // with no platform still goes anywhere and a host whose agent has not reported
 // one is never ruled out.
 func HostIsPlatform(h *store.Host, p *store.Pool) bool {
+	// A pool that names no platform matches every host, so the host's platform
+	// is not worth working out. This is asked of every host for every pool on
+	// each pass, and normalising the host's fields (and both sides again inside
+	// Matches) was most of what it cost, spent on the commonest case.
+	if p.Platform.Empty() {
+		return true
+	}
 	return p.Platform.Matches(h.Platform())
 }
 
@@ -2636,7 +2780,8 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 		}
 	}
 	var unhealthy, cordoned, incompatible, backend, platform, noDevices, reserved, selector, profile, tooSmall, full int
-	var shortCPU, shortMemory, lowDisk, held, warming, throttled, committed int
+	var shortCPU, shortMemory, lowDisk, held, warming, throttled, committed, jobPlatformMismatch int
+	var lowDiskHosts []string
 	// candidates are the hosts that could run this pool whatever they are doing
 	// at the moment. Of those, waiting counts the ones that only need a job to
 	// finish (out of slots, or short of memory or CPU that runners of ours
@@ -2675,6 +2820,8 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 			reserved++
 		case !HostSelects(h, p):
 			selector++
+		case !hs.platform.matches(p, h):
+			jobPlatformMismatch++
 		case ExcludedBySize(h, p) != nil:
 			// What the host's runner profile and the pool's size say about each
 			// other, which no amount of waiting changes -- so it is asked before
@@ -2688,11 +2835,11 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 			if detail == "" {
 				detail = naming.ForSentence(h.Name) + ": " + HostAdmissionReason(h, hs.now)
 			}
-		case hs.cpuPressureHolds(h):
-			if hs.cpuOvercommit && hs.warming[h.ID] == 0 {
+		case hs.startsFull(h):
+			if hs.cpuOvercommit {
 				held++
 				if detail == "" {
-					detail = naming.ForSentence(h.Name) + ": new starts held while CPU usage is at or above 85% and CPU is booked past the machine"
+					detail = fmt.Sprintf("%s: new starts held while CPU usage is at or above %g%% and CPU is booked past the machine", naming.ForSentence(h.Name), h.Usage.Thresholds().PacedPercent)
 				}
 				continue
 			}
@@ -2716,6 +2863,7 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 			// host with a few GB free is short of disk, and freeing space on
 			// it does make room, unlike a machine that is too small.
 			lowDisk++
+			lowDiskHosts = append(lowDiskHosts, naming.ForSentence(h.Name))
 		case !HostFits(h, p):
 			// The machine itself is too small for one runner of this pool, so
 			// nothing finishing on it will ever make room. That is a different
@@ -2737,8 +2885,9 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 			// already run in.
 			left, alloc, want := hs.leftFor(h, p), hs.alloc[h.ID], MinimumReserve(p, h)
 			switch {
-			case alloc.DiskKnown && (alloc.DiskMB <= 0 || left.DiskMB < want.DiskMB):
+			case !diskFits(left, want, alloc):
 				lowDisk++
+				lowDiskHosts = append(lowDiskHosts, naming.ForSentence(h.Name))
 			case alloc.MemoryKnown && left.MemoryMB < want.MemoryMB:
 				shortMemory++
 				if detail == "" {
@@ -2789,13 +2938,14 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 	add(noDevices, "whose agent is not a current one reserved for device pools (agent.devices_only)")
 	add(reserved, "reserved for pools that map devices")
 	add(selector, "not matching the pool's host selector")
+	add(jobPlatformMismatch, "cannot supply job labels "+hs.platform.labels())
 	add(profile, "excluded by their runner profile")
 	add(tooSmall, "too small for this pool's limits")
 	add(shortMemory, "short of memory")
 	add(shortCPU, "short of CPU")
-	add(lowDisk, "low on disk")
+	add(lowDisk, "low on disk ("+strings.Join(lowDiskHosts, ", ")+")")
 	add(held, "holding new starts while host pressure clears")
-	add(warming, "starting one runner at a time while CPU is busy")
+	add(warming, startingAtOnceReason(hs.startsUnderPressure))
 	add(throttled, "throttled after sustained pressure")
 	add(full, "at capacity")
 	// onlyFull is the fleet whose every host that could run the pool is out of
@@ -2860,7 +3010,11 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 		// for the same machines from the other direction. Counted in neither,
 		// the pool is simply skipped and the next pass decides again, a minute
 		// older and usually clear.
-		noEligibleHost: full+throttled+committed+held+warming == 0,
+		//
+		// Nor is a host turned away for the platform a job asked for: the
+		// machine a provider would rent is judged against the pool alone, so
+		// arm64 jobs on an amd64 fleet rented amd64 machines they cannot use.
+		noEligibleHost: full+throttled+committed+held+warming+jobPlatformMismatch == 0,
 	}
 	if detail != "" {
 		// The agent's own words about the backend it could not use. They name
@@ -2920,6 +3074,8 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 		b.fix = "upgrade the agent on those hosts to this controller's release; their existing runners keep working and are drained as normal"
 	case unhealthy == len(hs.hosts):
 		b.fix = "check that the zoomies agent is running on those hosts and can reach this controller"
+	case jobPlatformMismatch > 0 && candidates == 0:
+		b.fix = "add a host that can run jobs requesting " + hs.platform.labels()
 	case platform > 0 && platform+unhealthy+cordoned == len(hs.hosts):
 		// Naming the platform is the difference between an operator adding a
 		// host and adding the *right* one: a pool that wants Ubuntu 24.04

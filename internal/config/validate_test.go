@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/eyupio/zoomies/internal/store"
 )
 
 // The web UI does not show bind.public_no_tls, because a fleet behind
@@ -1196,5 +1199,46 @@ func TestTheStartChargeIsRefusedOutsideItsRangeAndWarnedBelowOneHundred(t *testi
 		if got := hasCode(f, "scheduler.start_charge_reduced"); got != tc.warn {
 			t.Errorf("%d%% warned = %v, want %v", tc.percent, got, tc.warn)
 		}
+	}
+}
+
+func TestHistoryRaiseMaxFactor(t *testing.T) {
+	isolateEnvironment(t)
+	const key = "scheduler.history_raise_max_factor"
+	const env = "ZOOMIES_HISTORY_RAISE_MAX_FACTOR"
+	if got := Default().Scheduler.HistoryRaiseMaxFactor; got != 1.25 {
+		t.Fatalf("default = %g", got)
+	}
+	setting, ok := SettingForEnv(env)
+	if !ok || setting.Key != key || setting.Kind != KindFloat || !setting.Live {
+		t.Fatalf("unexpected registration: %+v", setting)
+	}
+	for _, v := range []float64{0, 0.99, 1, 1.25, 1.625, 2, 2.001, math.NaN(), math.Inf(1)} {
+		c := Default()
+		c.Scheduler.HistoryRaiseMaxFactor = v
+		if invalid := hasCode(c.Validate(), key); invalid == (v >= 1 && v <= 2) {
+			t.Errorf("factor %g: validation error = %v", v, invalid)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "zoomies.yaml")
+	if err := os.WriteFile(path, []byte("scheduler:\n  history_raise_max_factor: 1.375\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil || c.Scheduler.HistoryRaiseMaxFactor != 1.375 {
+		t.Fatalf("loading YAML factor: %v", err)
+	}
+	row, err := EncodeStored(setting, 1.5, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []store.InstanceSetting{row}
+	if _, err = c.Rebuild(rows, nil); err != nil || c.Scheduler.HistoryRaiseMaxFactor != 1.5 {
+		t.Fatalf("stored factor = %g, err = %v", c.Scheduler.HistoryRaiseMaxFactor, err)
+	}
+	t.Setenv(env, "1.625")
+	_, err = c.Rebuild(rows, nil)
+	if err != nil || c.Scheduler.HistoryRaiseMaxFactor != 1.625 {
+		t.Fatalf("loading override: %v", err)
 	}
 }

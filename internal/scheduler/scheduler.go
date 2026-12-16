@@ -171,7 +171,8 @@ type Policy struct {
 	// a typed memory size hold more than it where its job's history says the
 	// job needs more (see history_raise.go). Anything else, the zero value
 	// included, keeps every runner at its typed size.
-	HistoryRaise string
+	HistoryRaise          string
+	HistoryRaiseMaxFactor float64
 	// OldestFirst is scheduler.oldest_first: on holds room for the oldest
 	// waiting jobs across pools so younger work cannot keep overtaking them
 	// (see oldest_first.go). Anything else, the zero value included, hands
@@ -485,6 +486,7 @@ func Decide(s Snapshot) Plan {
 	book := newBooker(s.Policy.MemoryBooking, s.Policy.MemoryBookingHeadroomPercent, s.Booking, s.JobHistory, pools, demand)
 	if book != nil {
 		book.raise = s.Policy.historyRaise()
+		book.raiseMaxFactor = s.Policy.HistoryRaiseMaxFactor
 	}
 	t := &tick{
 		now:    s.Now,
@@ -506,6 +508,7 @@ func Decide(s Snapshot) Plan {
 		historyPercentile:  s.HistoryPercentile,
 		byRepository:       byRepository,
 	}
+	t.hosts.raiseMaxFactor = s.Policy.HistoryRaiseMaxFactor
 	t.hosts.maxMultiple = historyMaxMultiple(s.HistoryMaxMultiple)
 	t.hosts.readiness, t.hosts.preferReadiness = s.Readiness, s.PreferReadiness
 	t.hosts.order = s.HostOrder
@@ -1700,7 +1703,8 @@ type hostSet struct {
 	// placed at a larger size for the jobs waiting on it
 	// (scheduler.history_raise): the memory they need. A host that cannot
 	// raise the runner, or has no room for it raised, is not eligible.
-	raise int64
+	raise          int64
+	raiseMaxFactor float64
 	// maxMultiple is how many times its slot's share of memory a runner sized from
 	// history may be given; see Snapshot.HistoryMaxMultiple.
 	maxMultiple int

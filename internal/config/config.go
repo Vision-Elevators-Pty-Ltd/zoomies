@@ -897,13 +897,15 @@ type Scheduler struct {
 	// memory size may hold more than that size when its job's history says
 	// the job needs more (MemoryBookingHeadroomPercent on top of the larger of
 	// the ninetieth percentile of its peaks and the limit a run was killed
-	// at), up to twice the typed size and never past what its host can hold.
+	// at), up to HistoryRaiseMaxFactor times the typed size and never past what its host can hold.
 	// Runners are created at the larger size where a host has room (one per
 	// such job waiting, or every one while such a job waits for a pair held
 	// to one shared limit), and one whose job turns out heavier than it is
 	// given a memory-valve rule to grow into it. Off is the typed size,
 	// always.
 	HistoryRaise string `yaml:"history_raise"`
+	// HistoryRaiseMaxFactor bounds history raises relative to the typed memory.
+	HistoryRaiseMaxFactor float64 `yaml:"history_raise_max_factor"`
 	// OldestFirst is on or off: whether the room on a full fleet goes to the
 	// oldest waiting job first. On, each pass lines up every pool's oldest
 	// waiting job across all pools and holds room for it: where its runner
@@ -1486,7 +1488,8 @@ func Default() *Config {
 			ElasticCPUHistory:       "shadow",
 			// On, because it only ever acts for a job whose own history says the
 			// typed size kills it, and only on a host with room for the rest.
-			HistoryRaise: "on",
+			HistoryRaise:          "on",
+			HistoryRaiseMaxFactor: 1.25,
 			// On: a full fleet otherwise starves its largest runners (13 Nov
 			// 2026: a 24 GB job overtaken by 18-56 younger ones for 8-10 min).
 			OldestFirst:             "on",

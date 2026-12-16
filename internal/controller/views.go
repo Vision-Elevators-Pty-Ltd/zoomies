@@ -992,7 +992,8 @@ type RunnerRenderer struct {
 	// needs is what the last pass found each runner's job needs, for the
 	// memory a runner is raised to for its job's history (see
 	// Controller.runnerNeeds); nil with scheduler.history_raise off.
-	needs map[string]int64
+	needs          map[string]int64
+	raiseMaxFactor float64
 }
 
 // RunnerRenderer builds the index a page of runners is rendered from.
@@ -1005,7 +1006,7 @@ func (c *Controller) RunnerRenderer(ctx context.Context, runners []*store.Runner
 	if err != nil {
 		return nil, fmt.Errorf("listing hosts: %w", err)
 	}
-	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds()}
+	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds(), raiseMaxFactor: c.cfg().Scheduler.HistoryRaiseMaxFactor}
 	for _, p := range pools {
 		v.pools[p.ID] = p
 	}
@@ -1035,7 +1036,7 @@ func (c *Controller) RunnerRenderer(ctx context.Context, runners []*store.Runner
 
 // View renders one runner.
 func (v *RunnerRenderer) View(r *store.Runner) RunnerView {
-	return runnerView(r, v.pools[r.PoolID], v.hosts[r.HostID], v.jobs[r.CurrentJobID], v.needs[r.ID])
+	return runnerView(r, v.pools[r.PoolID], v.hosts[r.HostID], v.jobs[r.CurrentJobID], v.needs[r.ID], v.raiseMaxFactor)
 }
 
 // runnerView renders one runner from the rows that name it: its pool, its host
@@ -1045,7 +1046,7 @@ func (v *RunnerRenderer) View(r *store.Runner) RunnerView {
 //
 // needMB is what the runner's job is known to need where that is above what the
 // runner was created with (scheduler.history_raise), and zero otherwise.
-func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.Job, needMB int64) RunnerView {
+func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.Job, needMB int64, maxFactor float64) RunnerView {
 	poolName, hostName := "", ""
 	if pool != nil {
 		poolName = pool.Name
@@ -1081,7 +1082,7 @@ func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.
 		AllocatedMemoryMB:     r.AllocatedMemoryMB,
 		AllocationSource:      r.AllocationSource,
 		CPUResource:           cpuResourceView(r, pool, host),
-		MemoryResource:        memoryResourceViewFor(r, pool, host, needMB),
+		MemoryResource:        memoryResourceViewFor(r, pool, host, needMB, maxFactor),
 		Scratch:               scratchView(r),
 		CreatedAt:             r.CreatedAt,
 		CreateTaskIssuedAt:    r.CreateTaskIssuedAt,
@@ -1132,7 +1133,7 @@ func (c *Controller) RunnerViewIn(ctx context.Context, run *store.Runner, host *
 		}
 		job = j
 	}
-	return runnerView(run, pool, host, job, c.historyNeeds()[run.ID]), nil
+	return runnerView(run, pool, host, job, c.historyNeeds()[run.ID], c.cfg().Scheduler.HistoryRaiseMaxFactor), nil
 }
 
 func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResourceView {
@@ -1197,7 +1198,7 @@ func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResource
 // rather than two list queries, because a reconcile pass publishes one event
 // per runner it touched and the fleet may be large.
 func (c *Controller) runnerView(ctx context.Context, r *store.Runner) RunnerView {
-	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds()}
+	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds(), raiseMaxFactor: c.cfg().Scheduler.HistoryRaiseMaxFactor}
 	if p, err := c.st.GetPool(ctx, r.PoolID); err == nil {
 		v.pools[p.ID] = p
 	}

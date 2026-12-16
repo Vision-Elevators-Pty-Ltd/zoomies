@@ -1067,6 +1067,11 @@ func (c *Config) validateRunners(add func(Finding)) {
 
 // validateScheduler checks the scheduler's timers and limits.
 func (c *Config) validateScheduler(add func(Finding)) {
+	if v := c.Scheduler.HistoryRaiseMaxFactor; !(v >= 1 && v <= 2) {
+		add(Finding{Code: "scheduler.history_raise_max_factor", Severity: SeverityError, Setting: "scheduler.history_raise_max_factor",
+			Title: fmt.Sprintf("scheduler.history_raise_max_factor is %g, outside the range 1 to 2", v),
+			Fix:   "choose a factor from 1 to 2. The default is 1.25."})
+	}
 	if c.Scheduler.Interval <= 0 {
 		add(Finding{
 			Code: "scheduler.interval", Severity: SeverityError, Setting: "scheduler.interval",

@@ -1249,6 +1249,7 @@ func (c *Controller) policy() scheduler.Policy {
 		MemoryAdmission:              c.cfg().Scheduler.MemoryAdmission,
 		MachineLabel:                 c.cfg().Scheduler.MachineLabel,
 		HistoryRaise:                 c.cfg().Scheduler.HistoryRaise,
+		HistoryRaiseMaxFactor:        c.cfg().Scheduler.HistoryRaiseMaxFactor,
 		OldestFirst:                  c.cfg().Scheduler.OldestFirst,
 		MaxRunnerLifetime:            c.cfg().Scheduler.MaxRunnerLifetime,
 		ProvisionTimeout:             c.cfg().Scheduler.ProvisionTimeout,
@@ -1727,10 +1728,11 @@ func (c *Controller) historyNeeds() map[string]int64 {
 // setting is read again here, so turning it off stops every grant at the next
 // heartbeat rather than at the next pass.
 func (c *Controller) historyGrant(p *store.Pool, h *store.Host, r *store.Runner) (scheduler.HistoryGrant, bool) {
-	if r == nil || c.cfg().Scheduler.HistoryRaise != scheduler.HistoryRaiseOn {
+	s := c.cfg().Scheduler
+	if r == nil || s.HistoryRaise != scheduler.HistoryRaiseOn {
 		return scheduler.HistoryGrant{}, false
 	}
-	return scheduler.HistoryGrantFor(p, h, r, c.runnerNeed(r.ID))
+	return scheduler.HistoryGrantFor(p, h, r, c.runnerNeed(r.ID), s.HistoryRaiseMaxFactor)
 }
 
 // bookingOn is how the last pass booked a host's memory, nil where memory is

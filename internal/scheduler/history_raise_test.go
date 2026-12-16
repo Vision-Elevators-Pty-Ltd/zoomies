@@ -88,7 +88,7 @@ func TestAHistoryGrantIsTheJobsNeedAboveWhatTheRunnerWasGiven(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := typecheckOn("run_tc", tc.pool, h)
-			g, ok := HistoryGrantFor(tc.pool, h, r, tc.need)
+			g, ok := HistoryGrantFor(tc.pool, h, r, tc.need, 2)
 			if ok != tc.wantOK || g.CeilingMB != tc.wantCeiling {
 				t.Fatalf("grant = %+v (%v), want ceiling %d (%v)", g, ok, tc.wantCeiling, tc.wantOK)
 			}
@@ -104,7 +104,7 @@ func TestAHistoryGrantIsTheJobsNeedAboveWhatTheRunnerWasGiven(t *testing.T) {
 func TestAHistoryRaiseNeverPassesTwiceTheTypedSize(t *testing.T) {
 	p := nodockerPool()
 	h := sized("big", 16, 64, 512*gb, 500*gb)
-	g, ok := HistoryGrantFor(p, h, typecheckOn("run_tc", p, h), 80*gb)
+	g, ok := HistoryGrantFor(p, h, typecheckOn("run_tc", p, h), 80*gb, 2)
 	if !ok || g.TargetMB != 48*gb || g.CeilingMB != 48*gb {
 		t.Fatalf("a job said to need 80 GB is granted %+v (%v), want twice the typed 24 GB", g, ok)
 	}
@@ -115,20 +115,20 @@ func TestAHistoryRaiseNeverPassesTwiceTheTypedSize(t *testing.T) {
 func TestAHistoryRaiseNeverPassesWhatTheHostCanHold(t *testing.T) {
 	p := nodockerPool()
 	small := sized("small", 2, 8, 32*gb, 500*gb)
-	if got, want := HistoryRaiseCap(p, small), small.MemoryMB-MemoryPoolFloor(small); got != want || got >= 32*gb {
+	if got, want := HistoryRaiseCap(p, small, 2), small.MemoryMB-MemoryPoolFloor(small); got != want || got >= 32*gb {
 		t.Fatalf("a 32 GB host caps a raise at %d MB, want its memory less the floor, %d", got, want)
 	}
-	g, ok := HistoryGrantFor(p, small, typecheckOn("run_tc", p, small), 40*gb)
-	if !ok || g.TargetMB != HistoryRaiseCap(p, small) {
+	g, ok := HistoryGrantFor(p, small, typecheckOn("run_tc", p, small), 40*gb, 2)
+	if !ok || g.TargetMB != HistoryRaiseCap(p, small, 2) {
 		t.Fatalf("on a 32 GB host the grant is %+v (%v), want its cap", g, ok)
 	}
 	owned := sized("owned", 2, 8, 128*gb, 500*gb)
 	owned.RunnerProfile.Standard.BurstMaxMemoryMB = 28 * gb
-	if got := HistoryRaiseCap(p, owned); got != 28*gb {
+	if got := HistoryRaiseCap(p, owned, 2); got != 28*gb {
 		t.Fatalf("a host whose owner caps a runner at 28 GB caps a raise at %d MB", got)
 	}
 	tiny := sized("tiny", 2, 8, 24*gb, 500*gb)
-	if _, ok := HistoryGrantFor(p, tiny, typecheckOn("run_tc", p, tiny), 40*gb); ok {
+	if _, ok := HistoryGrantFor(p, tiny, typecheckOn("run_tc", p, tiny), 40*gb, 2); ok {
 		t.Fatal("a host that cannot hold more than the typed size gave a grant")
 	}
 }
@@ -511,6 +511,7 @@ func TestARaisedRunnerWithoutAJobIsNotRaisedAgainOnTheNextPass(t *testing.T) {
 func TestARaisedRunnerBelowTheNeedDoesNotCountAsWaiting(t *testing.T) {
 	p := nodockerPool()
 	s := heavyAndLight(p)
+	s.Policy.HistoryRaiseMaxFactor = 2
 	s.JobHistory[key("typecheck", p)] = append(typecheckRuns()[:18],
 		store.JobPeak{MemoryMB: 30079, OOMKilled: true, GrantedMemoryMB: 30080},
 		store.JobPeak{MemoryMB: 30079, OOMKilled: true, GrantedMemoryMB: 30080})
@@ -582,7 +583,7 @@ func TestEachKillAtTheRaisedSizeMovesTheNeedUpToTheCap(t *testing.T) {
 	for range 5 {
 		runs := append(peaksOf(18, 9*gb), store.JobPeak{MemoryMB: limit - 1, OOMKilled: true, GrantedMemoryMB: limit})
 		need, _ := raiseNeedMB(runs, 25)
-		limit = min(need, HistoryRaiseCap(p, h))
+		limit = min(need, HistoryRaiseCap(p, h, 2))
 		got = append(got, limit)
 	}
 	want := []int64{30 * gb, 38400, 48000, 48 * gb, 48 * gb}
@@ -613,7 +614,38 @@ func TestASharedPoolOnAHostWithoutSharedLimitsIsRaisedByTheValve(t *testing.T) {
 	if a := actionsOf(only(t, Decide(historyRaiseFleet(p, h, HistoryRaiseOn))).Actions, ActionCreate); len(a) != 1 || a[0].Size != nil {
 		t.Fatalf("creates = %+v, want the typed size", a)
 	}
-	if _, ok := HistoryGrantFor(p, h, typecheckOn("run_tc", p, h), typecheckNeed); !ok {
+	if _, ok := HistoryGrantFor(p, h, typecheckOn("run_tc", p, h), typecheckNeed, 1.25); !ok {
 		t.Fatal("no valve grant for a pair the host does not hold to one limit")
+	}
+}
+
+func TestRepeatedOOMCapsCreationAndBookingAtTheSameFactor(t *testing.T) {
+	for _, tc := range []struct {
+		factor float64
+		want   int64
+	}{{1.25, 30 * gb}, {1.5, 36 * gb}} {
+		split := nodockerPool()
+		split.DockerMode, split.Resources.PairSize = store.DockerDinD, true
+		for _, p := range []*store.Pool{trustedPool(), nodockerPool(), split} {
+			h := trustedAgent("host_a", 49*gb)
+			h.Features = append(h.Features, featurePairSize)
+			s := historyRaiseFleet(p, h, HistoryRaiseOn)
+			s.Policy.HistoryRaiseMaxFactor = tc.factor
+			k := key("typecheck", p)
+			s.JobHistory[k] = append(typecheckRuns(), store.JobPeak{OOMKilled: true, GrantedMemoryMB: 40 * gb})
+			a := actionsOf(only(t, Decide(s)).Actions, ActionCreate)
+			if len(a) != 1 || a[0].Size == nil || a[0].Size.MemoryMB != tc.want {
+				t.Fatalf("pool %s, factor %g: want %d MB, got %+v", p.Name, tc.factor, tc.want, a)
+			}
+			if !p.SharesPairLimit(h) {
+				r := typecheckOn("run_tc", p, h)
+				r.PairSized = p.Resources.PairSize
+				b := newBooker(BookingHistory, 25, &BookingInputs{RunnerJobs: map[string]store.JobUsageKey{r.ID: k}}, s.JobHistory, []*store.Pool{p}, nil)
+				b.raise, b.raiseMaxFactor = true, tc.factor
+				if got, _, _ := b.runner(p, h, r); got != tc.want {
+					t.Fatalf("booked %d MB, want %d", got, tc.want)
+				}
+			}
+		}
 	}
 }

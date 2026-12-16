@@ -16,6 +16,7 @@ import (
 // killed at its typed size by a job whose history says it needs more.
 func TestARunnerWhoseJobOutgrowsItIsLentTheDifferenceWithThePoolsValveOff(t *testing.T) {
 	h := newHarness(t)
+	h.c.UpdateConfig(func(c *config.Config) { c.Scheduler.HistoryRaiseMaxFactor = 2 })
 	_, pool, host := h.fleet()
 	h.valvePool(pool, store.MemoryBurstOff, 0)
 	heavy := h.valveRunner(pool, host, store.RunnerBusy)
@@ -67,6 +68,7 @@ func TestHistoryRaiseOffSendsNoGrant(t *testing.T) {
 // ceiling of the two.
 func TestAGrantOnAPoolWithTheValveOnTakesTheLargerCeiling(t *testing.T) {
 	h := newHarness(t)
+	h.c.UpdateConfig(func(c *config.Config) { c.Scheduler.HistoryRaiseMaxFactor = 2 })
 	_, pool, host := h.fleet()
 	h.valvePool(pool, store.MemoryBurstAutomatic, 1024)
 	heavy := h.valveRunner(pool, host, store.RunnerBusy)
@@ -113,6 +115,7 @@ func TestAPairHeldToOneLimitIsNotLentForItsJob(t *testing.T) {
 // The Runners page says why a runner may hold more than its pool's size.
 func TestARunnersMemoryViewSaysItWasRaisedForItsJobsHistory(t *testing.T) {
 	h := newHarness(t)
+	h.c.UpdateConfig(func(c *config.Config) { c.Scheduler.HistoryRaiseMaxFactor = 2 })
 	_, pool, host := h.fleet()
 	h.valvePool(pool, store.MemoryBurstOff, 0)
 	heavy := h.valveRunner(pool, host, store.RunnerBusy)
@@ -245,5 +248,41 @@ func TestAGrantOnAnObservingPoolShowsAndSendsTheGrantOnly(t *testing.T) {
 	v := h.c.runnerView(h.ctx, heavy).MemoryResource
 	if v == nil || v.CeilingMB != 5120 || v.SpillAllowedMB != 0 {
 		t.Fatalf("view = %+v, want the grant's 5120 ceiling and no swap allowance", v)
+	}
+}
+
+func TestHistoryRaiseMaxFactorChangesLive(t *testing.T) {
+	h := newHarness(t)
+	_, p, host := h.fleet()
+	h.valvePool(p, store.MemoryBurstOff, 0)
+	r := h.valveRunner(p, host, store.RunnerBusy)
+	for _, tc := range []struct {
+		name       string
+		factor     float64
+		need, want int64
+	}{
+		{"default", 0, 8192, 5120},
+		{"need below cap", 0, 4608, 4608},
+		{"custom", 1.5, 8192, 6144},
+		{"typed only", 1, 8192, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.factor != 0 {
+				h.c.UpdateConfig(func(c *config.Config) { c.Scheduler.HistoryRaiseMaxFactor = tc.factor })
+			}
+			h.c.setLastPlan(scheduler.Plan{RunnerNeeds: map[string]int64{r.ID: tc.need}})
+			directive := memoryBeat(h, host)
+			view := h.c.runnerView(h.ctx, r).MemoryResource
+			if tc.want == 0 {
+				if directive != nil || view != nil {
+					t.Fatalf("unexpected grant %+v or view %+v", directive, view)
+				}
+				return
+			}
+			rule, ok := ruleFor(directive, r.ID)
+			if !ok || rule.CeilingMB != tc.want || view == nil || view.CeilingMB != tc.want || view.HistoryNeedMB != tc.need {
+				t.Fatalf("need %d, want ceiling %d, got rule %+v and view %+v", tc.need, tc.want, rule, view)
+			}
+		})
 	}
 }

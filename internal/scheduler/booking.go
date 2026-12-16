@@ -153,7 +153,8 @@ type booker struct {
 	// raise is scheduler.history_raise on: a runner whose job needs more than
 	// its size, and that the memory valve will let grow into it, is booked at
 	// what it may grow to.
-	raise bool
+	raise          bool
+	raiseMaxFactor float64
 	// typical is, by pool ID, the median of the pool's recent measured runs:
 	// what a runner of it with no job yet is expected to use under measured
 	// admission's growth guard. A pool missing from it expects the size.
@@ -308,7 +309,7 @@ func (b *booker) runner(p *store.Pool, h *store.Host, r *store.Runner) (booked, 
 		if key, ok := b.runnerJobs[r.ID]; ok {
 			key.PoolID = p.ID
 			if need, known := raiseNeedMB(b.jobs[key], b.headroom); known {
-				if g, ok := HistoryGrantFor(p, h, r, need); ok && g.CeilingMB > charge {
+				if g, ok := HistoryGrantFor(p, h, r, need, b.raiseMaxFactor); ok && g.CeilingMB > charge {
 					return g.CeilingMB, charge, basisRaised
 				}
 			}

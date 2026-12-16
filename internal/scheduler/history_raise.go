@@ -24,7 +24,7 @@ import (
 //     rule whose ceiling is that job's need (HistoryGrantFor), for every runner
 //     with limits of its own, whatever its pool's own valve setting is.
 //
-// Both are bounded the same way: never more than HistoryRaiseMaxFactor times
+// Both are bounded the same way: never more than the configured factor times
 // the typed size, and never past what the host can hold (HistoryRaiseCap). The
 // figure is raiseNeedMB: the booking headroom on top of the larger of the
 // ninetieth percentile of the job's peaks and the limit a run was killed at,
@@ -89,14 +89,6 @@ func raiseNeedMB(peaks []store.JobPeak, headroomPercent int) (int64, bool) {
 	return int64(math.Ceil(scaled/profileMemoryStep)) * profileMemoryStep, true
 }
 
-// HistoryRaiseMaxFactor is the most a runner may be raised to for its job's
-// history, as a multiple of its pool's typed memory. A job whose history says
-// more than twice what the operator typed is not one a raise should follow
-// quietly: its history is more likely an outlier (a cold cache, a run the
-// kernel killed and counted half as much again) than a size, and a pool that
-// really needs more should say so.
-const HistoryRaiseMaxFactor = 2
-
 // historyRaise reports whether the policy raises typed runners for history.
 func (p Policy) historyRaise() bool { return p.HistoryRaise == HistoryRaiseOn }
 
@@ -127,17 +119,22 @@ func raiseByValve(p *store.Pool, h *store.Host) bool {
 }
 
 // HistoryRaiseCap is the most one container of a runner of p on h may be
-// raised to for its job's history: HistoryRaiseMaxFactor times the pool's
+// raised to for its job's history: the configured factor times the pool's
 // typed memory, lowered to what the host can hold. That is its memory less the
 // floor the valve keeps free (the reserve and a twentieth of the machine), its
 // allocatable memory, the memory of the daemon where that is a smaller machine,
 // and the ceiling the host's owner set for one runner, which has the last word
 // here as it does for every loan. Zero for a pool with no typed memory.
-func HistoryRaiseCap(p *store.Pool, h *store.Host) int64 {
+func HistoryRaiseCap(p *store.Pool, h *store.Host, maxFactor float64) int64 {
 	if p == nil || p.Resources.MemoryMB <= 0 {
 		return 0
 	}
-	ceiling := p.Resources.MemoryMB * HistoryRaiseMaxFactor
+	// Snapshots constructed outside the controller can omit the setting.
+	if !(maxFactor >= 1 && maxFactor <= 2) {
+		maxFactor = 1.25
+	}
+	// Truncate fractional MB so the final grant cannot exceed the cap.
+	ceiling := int64(float64(p.Resources.MemoryMB) * maxFactor)
 	if h == nil {
 		return ceiling
 	}
@@ -191,7 +188,7 @@ func (g HistoryGrant) Reason() string {
 // and the ceiling, which the valve holds both containers to together, is the
 // guarantee plus the difference. A grant never lowers anything: a raised
 // limit only ever goes up while the runner lives.
-func HistoryGrantFor(p *store.Pool, h *store.Host, r *store.Runner, needMB int64) (HistoryGrant, bool) {
+func HistoryGrantFor(p *store.Pool, h *store.Host, r *store.Runner, needMB int64, maxFactor float64) (HistoryGrant, bool) {
 	if needMB <= 0 || r == nil || r.AllocatedMemoryMB <= 0 || !raiseByValve(p, h) {
 		return HistoryGrant{}, false
 	}
@@ -199,7 +196,7 @@ func HistoryGrantFor(p *store.Pool, h *store.Host, r *store.Runner, needMB int64
 	if !ok || guarantee <= 0 {
 		return HistoryGrant{}, false
 	}
-	target := min(needMB, HistoryRaiseCap(p, h))
+	target := min(needMB, HistoryRaiseCap(p, h, maxFactor))
 	if target <= r.AllocatedMemoryMB {
 		return HistoryGrant{}, false
 	}
@@ -312,7 +309,7 @@ func (t *tick) raiseNeed(p *store.Pool, runners []*store.Runner, queued []*store
 			r.AllocationSource != store.AllocationHistory || r.AllocatedMemoryMB <= p.Resources.MemoryMB {
 			continue
 		}
-		if r.AllocatedMemoryMB < min(need, HistoryRaiseCap(p, t.hosts.host(r.HostID)))-profileMemoryStep {
+		if r.AllocatedMemoryMB < min(need, HistoryRaiseCap(p, t.hosts.host(r.HostID), t.policy.HistoryRaiseMaxFactor))-profileMemoryStep {
 			continue
 		}
 		switch r.State {
@@ -355,7 +352,7 @@ func (hs *hostSet) raiseTo(h *store.Host, p *store.Pool) int64 {
 	if hs.raise <= 0 || !raiseAtCreate(p, h) {
 		return 0
 	}
-	target := min(hs.raise, HistoryRaiseCap(p, h))
+	target := min(hs.raise, HistoryRaiseCap(p, h, hs.raiseMaxFactor))
 	if target <= Reserve(p, h).MemoryMB {
 		return 0
 	}

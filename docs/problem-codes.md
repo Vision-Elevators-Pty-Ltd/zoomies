@@ -174,6 +174,7 @@ than about what any one setting says.
 | `scheduler.history_percentile` | error | `scheduler.history_percentile` | Use a percentile from 1 to 100; 75 is the default and 100 sizes for the heaviest job waiting. |
 | `scheduler.history_max_multiple` | error | `scheduler.history_max_multiple` | Use a multiple from 1 to 8; 2 is the default and 1 never raises a runner above its share. |
 | `scheduler.elastic_cpu_history` | error | `scheduler.elastic_cpu_history` | Use `off`, `shadow` or `on`. |
+| `scheduler.history_raise_max_factor` | error | `scheduler.history_raise_max_factor` | Choose a factor from 1 to 2. The default is 1.25. |
 | `scheduler.history_raise` | error | `scheduler.history_raise` | Use `on` or `off`. |
 | `scheduler.oldest_first` | error | `scheduler.oldest_first` | Use `on` or `off`. |
 | `security.auto_apply_remedies` | error | `security.auto_apply_remedies` | Use `off`, `shadow` or `on` (`false` and `true` are still read as `off` and `on`). |

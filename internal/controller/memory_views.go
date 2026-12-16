@@ -109,17 +109,17 @@ func blockedCode(code string) bool {
 // runner it has nothing to say about: its pool does not have the valve on and it
 // holds no loan.
 func memoryResourceView(r *store.Runner, p *store.Pool, h *store.Host) *MemoryResourceView {
-	return memoryResourceViewFor(r, p, h, 0)
+	return memoryResourceViewFor(r, p, h, 0, 0)
 }
 
 // memoryResourceViewFor is memoryResourceView for a runner whose job is known to
 // need needMB (zero for none): a runner given a rule for its job's history is
 // one the valve watches, whatever its pool's own setting.
-func memoryResourceViewFor(r *store.Runner, p *store.Pool, h *store.Host, needMB int64) *MemoryResourceView {
+func memoryResourceViewFor(r *store.Runner, p *store.Pool, h *store.Host, needMB int64, maxFactor float64) *MemoryResourceView {
 	if r == nil || p == nil || r.AllocatedMemoryMB <= 0 {
 		return nil
 	}
-	grant, granted := scheduler.HistoryGrantFor(p, h, r, needMB)
+	grant, granted := scheduler.HistoryGrantFor(p, h, r, needMB, maxFactor)
 	var sample backend.Stats
 	if len(r.ResourceSample) > 0 {
 		_ = json.Unmarshal(r.ResourceSample, &sample)

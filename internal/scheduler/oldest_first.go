@@ -219,8 +219,8 @@ func (t *tick) newHold(p *store.Pool, job *store.Job, h *store.Host, fits bool, 
 	hs := t.hosts
 	res := Reserve(p, h)
 	typed := res.MemoryMB
-	if raise := t.raiseNeed(p, runners, queued); raise > typed {
-		typed = raise
+	if raise := t.raiseNeed(p, runners, queued); raise > typed && raiseAtCreate(p, h) {
+		typed = max(typed, min(raise, HistoryRaiseCap(p, h, t.policy.HistoryRaiseMaxFactor)))
 	}
 	book := typed
 	if hs.byHistory[h.ID] {

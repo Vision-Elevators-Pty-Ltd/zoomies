@@ -1098,8 +1098,6 @@ func (t *tick) shareAcrossTiers(tiers []*store.Pool, byID map[string]*PoolPlan, 
 		return p.Enabled && pp.Desired > pp.Current+creates(pp.Actions) && pp.Failing == "" && pp.Held == ""
 	}
 	top, found := 0, false
-	t.ignoreHigherTierHolds = true
-	defer func() { t.ignoreHigherTierHolds = false }()
 	for _, p := range tiers {
 		if wants(p) {
 			top, found = p.Priority, true

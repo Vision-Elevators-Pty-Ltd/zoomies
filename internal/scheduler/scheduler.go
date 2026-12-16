@@ -608,6 +608,10 @@ type tick struct {
 	// holds is the room oldest-first admission keeps for the oldest waiting
 	// jobs, oldest first (see oldest_first.go).
 	holds []*Hold
+	// ignoreHigherTierHolds is set while shareAcrossTiers grants a lower
+	// tier its turn, so higher-tier holds do not block that turn while
+	// same-tier oldest-first holds remain enforced.
+	ignoreHigherTierHolds bool
 }
 
 // assign maps every queued job onto the pool that will run it, and collects the
@@ -1012,12 +1016,10 @@ func (t *tick) allocate(pools []*store.Pool, plans []PoolPlan, runners map[strin
 		byID[plans[i].PoolID] = &plans[i]
 	}
 
-	// Grant the overdue tier share before reserving capacity. Otherwise
-	// the higher tier can hold the last free slot on every pass.
-	shared, floor := t.shareAcrossTiers(tiers, byID, runners, demand)
 	if t.policy.oldestFirst() {
 		t.reserveOldest(tiers, byID, runners, demand)
 	}
+	shared, floor := t.shareAcrossTiers(tiers, byID, runners, demand)
 	for start := 0; start < len(tiers); {
 		end := start + 1
 		for end < len(tiers) && tiers[end].Priority == tiers[start].Priority {
@@ -1096,6 +1098,8 @@ func (t *tick) shareAcrossTiers(tiers []*store.Pool, byID map[string]*PoolPlan, 
 		return p.Enabled && pp.Desired > pp.Current+creates(pp.Actions) && pp.Failing == "" && pp.Held == ""
 	}
 	top, found := 0, false
+	t.ignoreHigherTierHolds = true
+	defer func() { t.ignoreHigherTierHolds = false }()
 	for _, p := range tiers {
 		if wants(p) {
 			top, found = p.Priority, true
@@ -1105,6 +1109,8 @@ func (t *tick) shareAcrossTiers(tiers []*store.Pool, byID map[string]*PoolPlan, 
 	if !found {
 		return 0, 0
 	}
+	t.ignoreHigherTierHolds = true
+	defer func() { t.ignoreHigherTierHolds = false }()
 	for _, p := range tiers {
 		if t.budget == 0 {
 			break

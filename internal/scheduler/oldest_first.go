@@ -156,11 +156,17 @@ func (t *tick) reserveOldest(pools []*store.Pool, byID map[string]*PoolPlan, run
 		}
 		return cmp.Compare(a.p.ID, b.p.ID)
 	})
-	// reserved is every host of the machines a reservation's pool could run
-	// on: a younger job that could run on any of them gets no reservation of
-	// its own, because one already holds room back there.
-	reserved := map[string]bool{}
+	// reservedByPriority tracks, per priority tier, every host of the machines
+	// a reservation's pool could run on: a younger job in the same tier gets no
+	// reservation of its own, while a higher tier's reservation does not hide a
+	// lower tier's oldest job during shareAcrossTiers.
+	reservedByPriority := map[int]map[string]bool{}
 	for _, c := range line {
+		reserved := reservedByPriority[c.p.Priority]
+		if reserved == nil {
+			reserved = map[string]bool{}
+			reservedByPriority[c.p.Priority] = reserved
+		}
 		t.hosts.platform = placementFor(c.p, c.job).platform
 		applied := t.applyHolds(c.p, c.job)
 		var hold *Hold
@@ -236,11 +242,12 @@ func (t *tick) newHold(p *store.Pool, job *store.Job, h *store.Host, fits bool, 
 
 // holdsAgainst is every hold a runner of p must leave alone: those for jobs
 // older than p's own oldest unserved job (every hold, for a pool scaling for
-// its minimum alone), at p's priority or above.
+// its minimum alone), at p's priority or above (same tier only while
+// shareAcrossTiers grants a lower tier its turn).
 func (t *tick) holdsAgainst(p *store.Pool, mine *store.Job) []*Hold {
 	var out []*Hold
 	for _, h := range t.holds {
-		if h.PoolID == p.ID || h.priority < p.Priority {
+		if h.PoolID == p.ID || h.priority < p.Priority || (t.ignoreHigherTierHolds && h.priority > p.Priority) {
 			continue
 		}
 		if mine != nil && !olderThan(h.QueuedAt, h.JobID, mine.QueuedAt, mine.ID) {

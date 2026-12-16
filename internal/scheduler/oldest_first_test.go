@@ -380,3 +380,30 @@ func TestOldestFirstSharesTheLastSlotAcrossPriorities(t *testing.T) {
 		t.Fatalf("want the overdue lower tier to get the last slot, got %+v", plan.Actions)
 	}
 }
+
+// Even while a higher priority tier is waiting, shareAcrossTiers must keep
+// same-tier oldest-first holds intact so a younger small job cannot jump an
+// older heavy job held on a full host.
+func TestOldestFirstKeepsSameTierOrderDuringTierShare(t *testing.T) {
+	release := limited("release", 2, 24*gb)
+	release.Priority = 20
+	heavy := limited("heavy", 2, 24*gb)
+	light := limited("light", 2, 4*gb)
+	filler := limited("filler", 4, 20*gb)
+	h := fullHost("host_a", 1)
+	// Existing busy 20 GB runner leaves 12 GB free on the 32 GB host:
+	// enough for light (4 GB), not enough for heavy (24 GB) or release (24 GB).
+	busy := []*store.Runner{busyAt("run_busy", filler, h.ID)}
+	jobs := []*store.Job{
+		queued("rel1", 5*time.Minute, "release"),
+		queued("heavy1", 4*time.Minute, "heavy"),
+		queued("light1", 2*time.Minute, "light"),
+	}
+	s := oldestFirstSnap([]*store.Pool{release, heavy, light, filler}, busy, jobs, []*store.Host{h})
+	s.Policy.MaxCreatesPerTick = 2
+	s.Policy.Interval = 30 * time.Second
+	plan := Decide(s)
+	if got := createsFor(plan, light.ID); len(got) != 0 {
+		t.Fatalf("younger same-tier light job jumped older held heavy job during tier share: %+v", plan.Actions)
+	}
+}

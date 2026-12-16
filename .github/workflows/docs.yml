@@ -57,8 +57,8 @@ on:
       runner:
         description: "Where to build. github is the escape hatch from a single vendor."
         type: choice
-        default: blacksmith
-        options: [blacksmith, github]
+        default: zoomies
+        options: [zoomies, github]
 
 permissions:
   contents: read
@@ -77,8 +77,8 @@ jobs:
     # A release run belongs to its tag even if checkout selects main, so a
     # release asks for a new run whose ref really is main.
     # workflow_dispatch can be triggered by GITHUB_TOKEN.
-    if: github.event.action != 'closed' && github.event_name == 'release'
-    runs-on: zoomies-linux-x64
+    if: github.event.action != 'closed' && github.repository == 'eyupio/zoomies' && github.event_name == 'release'
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # the longest successful run seen was under a minute
     permissions:
       actions: write
@@ -101,7 +101,7 @@ jobs:
     # The site is a mkdocs build with no vendor-specific step in it, so the
     # escape hatch here is one expression: publishing documentation must not be
     # impossible because a runner vendor is having a bad day.
-    runs-on: ${{ inputs.runner == 'github' && 'ubuntu-latest' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    runs-on: ${{ inputs.runner == 'github' && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 15 # the longest successful run seen was 1 minute
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -329,9 +329,10 @@ jobs:
 
       # The site is served by the edge worker from this build's static assets.
       # Deploying from the job that built and checked it keeps one artefact:
-      # the upload is the publish.
+      # the upload is the publish. Forks validate the build without publishing
+      # upstream's site or submitting its URLs to search engines.
       - name: Deploy the site to the edge
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.repository == 'eyupio/zoomies' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         working-directory: site-worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -342,7 +343,7 @@ jobs:
       # deploy made from somewhere else can replace it between runs. The
       # published script is fetched the way a user's `curl -fsSL` fetches it.
       - name: The live site serves the installer scripts
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.repository == 'eyupio/zoomies' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           set -eu
           for f in install.sh install.ps1 connect-proxmox.sh; do
@@ -355,7 +356,7 @@ jobs:
           done
 
       - name: The published pages, sitemap and sharing image match the checked build
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.repository == 'eyupio/zoomies' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: python hooks/tests/check_live.py
 
       # After the deploy, not before: an engine told about a page fetches it
@@ -363,7 +364,7 @@ jobs:
       # reported and does not fail the deploy -- the site is up, and the
       # sitemap will get the pages found regardless.
       - name: Tell IndexNow which pages changed
-        if: steps.indexnow.outputs.payload != ''
+        if: github.repository == 'eyupio/zoomies' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.indexnow.outputs.payload != ''
         env:
           PAYLOAD: ${{ steps.indexnow.outputs.payload }}
         run: |

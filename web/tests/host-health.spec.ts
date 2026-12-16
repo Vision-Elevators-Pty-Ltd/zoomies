@@ -853,6 +853,128 @@ test('a macOS host and a container are told their report is read-only, not to tu
   }
 });
 
+// An in-page link is one landing. It fires popstate, which the router counts
+// as a navigation and the page schedules a landing for a frame later, and then
+// hashchange, which lands at once; the late one used to land again after the
+// person had moved on, and took focus and the scroll back to the row. A client
+// fast enough to move away inside that frame is what a fast CI machine is.
+test('an in-page link lands once, so moving away at once stays moved', async ({ page }) => {
+  const name = `health-once-${Date.now() % 1e6}`;
+  const credentials = await enrol(page, name);
+  const disk = check('disk.space', 'Work directory free space', 'safe', 'error', {
+    current: '3% free (11G)',
+  });
+  const watches = check('inotify.watches', 'File watches', 'safe', 'warn', { current: '8192' });
+  try {
+    await heartbeat(page, credentials, [watches, disk]);
+    await page.goto(`/hosts/${credentials.host_id}#disk.space`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('.health-content tr[id="disk.space"]')).toBeFocused();
+    // The click and the move away in one task, then two frames for anything late.
+    await page.evaluate(() => {
+      const link = [...document.querySelectorAll<HTMLAnchorElement>('.health-content a')].find(
+        (a) => a.textContent?.includes('File watches'),
+      );
+      link?.click();
+      setTimeout(() => (document.activeElement as HTMLElement | null)?.blur(), 0);
+    });
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+    await page.waitForTimeout(250);
+    expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('TR');
+  } finally {
+    await page.request.delete(`/api/v1/hosts/${credentials.host_id}?force=true`);
+  }
+});
+
+// On a busy machine hashchange and the next frame can come well after the
+// browser has focused the row it scrolled to. A landing left to either of them
+// then arrived after the person had moved on and took focus back (CI, 7 Nov:
+// the row was focused by the browser and only marked as landed 40 ms later,
+// after the test had blurred it). Here both are held from the click until the
+// test has moved away and lets them go: a link to a check must have landed in
+// its click, and nothing let go afterwards may land again.
+test('a link to a check lands in the click, so a slow machine cannot land it late', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    type Gate = {
+      held: boolean;
+      queue: Array<() => void>;
+      release: () => void;
+      frame: typeof requestAnimationFrame;
+    };
+    const raf = window.requestAnimationFrame.bind(window);
+    const gate: Gate = {
+      held: false,
+      queue: [],
+      frame: raf,
+      release() {
+        gate.held = false;
+        for (const run of gate.queue.splice(0)) run();
+      },
+    };
+    (window as unknown as { __landingGate: Gate }).__landingGate = gate;
+    const add = window.addEventListener.bind(window);
+    window.addEventListener = ((
+      type: string,
+      fn: EventListenerOrEventListenerObject,
+      opts?: unknown,
+    ) => {
+      if (type !== 'hashchange') return add(type, fn, opts as AddEventListenerOptions);
+      const call = (e: Event) => {
+        const run = () => (typeof fn === 'function' ? fn(e) : fn.handleEvent(e));
+        if (gate.held) gate.queue.push(run);
+        else run();
+      };
+      return add(type, call, opts as AddEventListenerOptions);
+    }) as typeof window.addEventListener;
+    window.requestAnimationFrame = (fn: FrameRequestCallback) => {
+      if (!gate.held) return raf(fn);
+      gate.queue.push(() => raf(fn));
+      return 0;
+    };
+  });
+  const name = `health-late-${Date.now() % 1e6}`;
+  const credentials = await enrol(page, name);
+  const disk = check('disk.space', 'Work directory free space', 'safe', 'error', {
+    current: '3% free (11G)',
+  });
+  const watches = check('inotify.watches', 'File watches', 'safe', 'warn', { current: '8192' });
+  try {
+    await heartbeat(page, credentials, [watches, disk]);
+    await page.goto(`/hosts/${credentials.host_id}#disk.space`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('.health-content tr[id="disk.space"]')).toBeFocused();
+    // From here every hashchange and frame waits until the test lets it go.
+    await page.evaluate(() => {
+      (window as unknown as { __landingGate: { held: boolean } }).__landingGate.held = true;
+    });
+    await page.locator('.health-content').getByRole('link', { name: 'File watches' }).click();
+    const watchesRow = page.locator('.health-content tr[id="inotify.watches"]');
+    await expect(watchesRow).toBeFocused();
+    // Move away, then let everything that was held run, and give it two frames.
+    await page.evaluate(async () => {
+      const gate = (
+        window as unknown as {
+          __landingGate: { release: () => void; frame: typeof requestAnimationFrame };
+        }
+      ).__landingGate;
+      (document.activeElement as HTMLElement | null)?.blur();
+      window.scrollTo(0, 0);
+      gate.release();
+      await new Promise((done) => gate.frame(() => gate.frame(done)));
+      await new Promise((done) => setTimeout(done, 100));
+    });
+    expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('TR');
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    // And it did land, in the click: marked, at the link's hash.
+    expect(await watchesRow.getAttribute('data-landed')).toBe('');
+    expect(new URL(page.url()).hash).toBe('#inotify.watches');
+  } finally {
+    await page.request.delete(`/api/v1/hosts/${credentials.host_id}?force=true`);
+  }
+});
+
 // A link that names a check is only useful if it lands on that check and a
 // keyboard user comes with it: focus left on the heading, or on <body>, makes
 // the click a scroll position and nothing more.

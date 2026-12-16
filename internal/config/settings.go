@@ -569,12 +569,20 @@ var registry = buildRegistry([]Setting{
 		Key: "agent.allow_insecure_http", Label: "Allow plain HTTP to the controller", Env: "ZOOMIES_AGENT_ALLOW_INSECURE_HTTP", Kind: KindBool, Scope: ScopeLocal,
 		Summary: "Let a standalone agent use a plain http:// controller URL off loopback, which puts its token and every runner credential on the wire in the clear. It is configured on that agent's own host.",
 	},
+	{
+		Key: "agent.devices_only", Label: "Only pools that map devices", Env: "ZOOMIES_AGENT_DEVICES_ONLY", Kind: KindBool, Scope: ScopeLocal,
+		Summary: "Reserve this agent for pools that map host devices (runner_settings.devices): only it takes them, no other pool is placed on it, and it refuses any other runner. The host stays reserved even if a later agent stops saying so. Set it in the YAML, which an older release refuses to start with. It is configured on that agent's own host.",
+	},
 
 	// ---------------------------------------------------------------------
 	// runners -- what every runner is started with. The controller writes
 	// these into each create task, so a change is in the next runner's
 	// environment without anything restarting.
 	// ---------------------------------------------------------------------
+	{
+		Key: "runners.shm_size_mb", Label: "Shared memory size", Env: "ZOOMIES_SHM_SIZE_MB", Kind: KindInt, Scope: ScopeInstance, Live: true,
+		Summary: "The size of /dev/shm in every runner container, in MB, unless a pool overrides it. Default 2048. Docker's own is 64 MB, where Chromium cannot keep its shared memory and can capture an empty screenshot. It is a tmpfs: only what a job writes is used, and that counts against the runner's memory limit. 0 leaves Docker's 64 MB.",
+	},
 	{
 		Key: "runners.docker_wait", Label: "Docker daemon wait", Env: "ZOOMIES_DOCKER_WAIT", Kind: KindDuration, Scope: ScopeInstance, Live: true,
 		Floor:   time.Second,
@@ -690,6 +698,16 @@ var registry = buildRegistry([]Setting{
 		Summary: "Stop lending CPU to a job whose recent runs were never held back by their quota. The runner's cgroup counts the periods its quota held it back, and a job held back in one run in four wants more CPU than it has, so a loan is not withheld from it; a job that never was has a ceiling a little above its heaviest ordinary run, and a loan above that is cores nobody uses. Shadow works out the ceiling and records it without applying it, and is the default; on applies it. It needs a pool with elastic CPU on automatic, and a job with enough measured runs.",
 	},
 	{
+		Key: "scheduler.history_raise", Label: "Raise typed sizes for job history", Env: "ZOOMIES_HISTORY_RAISE", Kind: KindEnum, Scope: ScopeInstance, Live: true,
+		Choices: []string{"on", "off"},
+		Summary: "Let a runner of a pool with a typed memory size hold more than that size when its job's recent runs say it needs more (the booking headroom on top of the larger of the ninetieth percentile of the job's peaks and the limit a run was killed at, from five runs), up to twice the typed size and never past what its host can hold. Runners are created at the larger size where a host has room (one per such job waiting where the memory valve can lend the rest later; every runner created while one waits for a pair held to one shared limit, which can only be raised then), and a runner whose job turns out heavier than it is lent the difference by the memory valve. Off keeps every runner at its pool's typed size.",
+	},
+	{
+		Key: "scheduler.oldest_first", Label: "Oldest job first", Env: "ZOOMIES_OLDEST_FIRST", Kind: KindEnum, Scope: ScopeInstance, Live: true,
+		Choices: []string{"on", "off"},
+		Summary: "Whether the room on a full fleet goes to the oldest waiting job first. On, each pass holds room for every pool's oldest waiting job, oldest first across all pools: where its runner fits, until it is placed; for the oldest job that fits nowhere, once it has waited two minutes, its whole size on the host it will fit on soonest (one such reservation among pools that share machines). Younger work starts only in what is left beside those holds, so a large old job is no longer overtaken by smaller younger ones each time a little room frees. Priority still comes first. Off hands room out as before: least recently served pool first. Pool sizes, host capacity and the hosts a pool may use are the same either way.",
+	},
+	{
 		Key: "scheduler.size_routing", Label: "Route jobs by size class", Env: "ZOOMIES_SIZE_ROUTING", Kind: KindEnum, Scope: ScopeInstance, Live: true,
 		Choices: []string{"off", "shadow", "on"},
 		Summary: "Class each job small, medium or large from what its recent runs used, and send it to the pool for that class, so light jobs land on small hosts and heavy ones on large hosts. A workflow that writes zoomies-large in runs-on is always honoured and never moved; a job that writes only zoomies is routed best effort, because GitHub, not Zoomies, decides which waiting job a runner takes. Shadow records each job's class and where it ran, and sends nothing anywhere; off classes nothing. Changing it puts the jobs already waiting through the new mode.",
@@ -785,6 +803,46 @@ var registry = buildRegistry([]Setting{
 	{
 		Key: "scheduler.auto_rerun_limit", Label: "Automatic re-runs per workflow run", Env: "ZOOMIES_AUTO_RERUN_LIMIT", Kind: KindInt, Scope: ScopeInstance, Live: true,
 		Summary: "How many times one workflow run may be re-run automatically (1-5), counted from GitHub's own run attempt. It bounds a fault the fleet causes every time.",
+	},
+	{
+		Key: "scheduler.start_charge_percent", Label: "Start charge", Env: "ZOOMIES_START_CHARGE_PERCENT", Kind: KindInt, Scope: ScopeInstance, Live: true,
+		Summary: "How much of a starting runner's size is held against a host's measured free memory and CPU until the host's next sample contains it, in percent (10-100). A job with a history is charged at least what it is known to need. 100 charges the whole size.",
+	},
+	{
+		Key: "scheduler.memory_booking", Label: "Memory booking", Env: "ZOOMIES_MEMORY_BOOKING", Kind: KindEnum, Scope: ScopeInstance, Live: true,
+		Choices: []string{"history", "typed"},
+		Summary: "What a runner is booked for where memory is overcommitted. History books it at what its job is known to use (the ninetieth percentile of the job's recent peaks plus the booking headroom, or before its job is known the larger of its pool's figure and the heaviest job waiting), never above its size, and at its size where fewer than five runs are known. Typed books every runner at its size.",
+	},
+	{
+		Key: "scheduler.memory_admission", Label: "Memory admission", Env: "ZOOMIES_MEMORY_ADMISSION", Kind: KindEnum, Scope: ScopeInstance, Live: true,
+		Choices: []string{"measured", "booked"},
+		Summary: "What decides whether a host has memory for one more runner where memory is overcommitted. Booked starts one where the booking ceiling has room for it and its start charge is measured free. Measured starts it there too, and also where the booking is full but the measured free memory covers its start charge and the growth guard: what every runner on the machine may still grow by to what its job typically peaks at, plus the most one of them may grow past that to its limit. It never starts fewer runners than booked. A runner's limit, the reserve, the pressure holds and the CPU holds are the same either way.",
+	},
+	{
+		Key: "scheduler.working_set_history", Label: "Job history from working set", Env: "ZOOMIES_WORKING_SET_HISTORY", Kind: KindEnum, Scope: ScopeInstance, Live: true,
+		Choices: []string{"off", "on"},
+		Summary: "Whether booking, history raise and profiles read a job's working-set peaks (its memory less reclaimable page cache) once five of its runs are measured: a trusted peak with the agent's final verdict on its coverage, of a job identified by its workflow file. Off, the default, reads the usage peaks exactly as before; the working set is still recorded. On, a switched job's other runs keep their usage peaks; only records older than every measured run are dropped. Leave it off until the operator has reviewed the history recorded since 1.4.1-vision.11, which marked every earlier peak untrusted.",
+	},
+	{
+		Key: "scheduler.working_set_sampling", Label: "Working-set sampling", Env: "ZOOMIES_WORKING_SET_SAMPLING", Kind: KindEnum, Scope: ScopeInstance, Live: true,
+		Choices: []string{"on", "off"},
+		Summary: "Whether agents read each running runner's working set every 10 seconds between their 30-second stats samples, so a short memory spike reaches the job's recorded working-set peak. Off stops the readings on every agent at its next heartbeat; the 30-second samples, the memory valve and everything else go on as before.",
+	},
+	{
+		Key: "scheduler.memory_booking_headroom_percent", Label: "Memory booking headroom", Env: "ZOOMIES_MEMORY_BOOKING_HEADROOM_PERCENT", Kind: KindInt, Scope: ScopeInstance, Live: true,
+		Summary: "How much more than the ninetieth percentile of a job's recent peaks a runner is booked for under history booking, in percent (0-100).",
+	},
+	{
+		Key: "scheduler.machine_label", Label: "Machine label", Env: "ZOOMIES_MACHINE_LABEL", Kind: KindString, Scope: ScopeInstance, Live: true,
+		Summary: "The host label whose value names the machine an agent runs on. Agents with the same value share one memory ceiling and one measured free memory, because each reports the whole machine. Empty treats every host as a machine of its own.",
+	},
+	{
+		Key: "scheduler.cpu_overcommit_percent", Label: "CPU overcommit", Env: "ZOOMIES_CPU_OVERCOMMIT_PERCENT", Kind: KindInt, Scope: ScopeInstance, Live: true,
+		Summary: "How much of each host's allocatable CPU may be booked, in percent (100-800). 100 books the machine once. Runners keep their real CPU quotas, and new starts are still held at scheduler.cpu_paced_percent (85% by default).",
+	},
+	{
+		Key: "scheduler.memory_overcommit_percent", Label: "Memory overcommit", Env: "ZOOMIES_MEMORY_OVERCOMMIT_PERCENT", Kind: KindInt, Scope: ScopeInstance, Live: true,
+		Summary: "How much of each host's allocatable memory may be booked, in percent (100-1000). 100 books the machine once. Above it, a runner still starts only where its size and the reserve are measured free on the real host, and containers keep their real limits.",
 	},
 
 	// ---------------------------------------------------------------------

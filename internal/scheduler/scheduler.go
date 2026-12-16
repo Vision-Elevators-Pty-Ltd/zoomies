@@ -87,6 +87,21 @@ type Snapshot struct {
 	// and HistoryDefaultMaxMultiple).
 	HistoryPercentile  int
 	HistoryMaxMultiple int
+	// Booking is the history scheduler.memory_booking=history books runners
+	// from: each pool's recent runs, and the job each runner is running, whose
+	// own runs are in JobHistory. Nil books every runner at its size.
+	Booking *BookingInputs
+	// StartCharges is, by runner ID, what each runner created by an earlier
+	// pass was charged against its host's measured free memory and CPU when it
+	// was placed (Action.StartCharge). Until a host sample contains a runner,
+	// the next passes charge it that much again: the start charge is the
+	// larger of a share of its size and what the jobs waiting were known to
+	// need, which a later pass cannot work out again from the runner alone.
+	// A runner absent from a non-nil map (one placed before the controller
+	// started) is charged its whole size, the safe answer. Nil, as a caller
+	// that keeps no record passes, charges every such runner the start
+	// charge's share of its size, as before the field existed.
+	StartCharges map[string]Reservation
 	// HostOrder is scheduler.host_order: the order placement prefers hosts that
 	// can all take a runner in -- see HostOrderHeadroom and the constants
 	// beside it. An empty value is headroom, which is what every fleet had
@@ -125,6 +140,47 @@ const (
 // Every duration here is disabled by a zero or negative value, so a caller that
 // leaves a field unset gets "no timeout" instead of a fleet that reaps itself.
 type Policy struct {
+	// MemoryOvercommitPercent scales the memory each host may be booked for
+	// (scheduler.memory_overcommit_percent). 100, or anything at or below it,
+	// books the machine once. See newHostSetWith for what still reads the real
+	// machine.
+	MemoryOvercommitPercent int
+	// CPUOvercommitPercent is the same for CPU (scheduler.cpu_overcommit_percent):
+	// it scales the CPUs each host may be booked for, never a quota.
+	CPUOvercommitPercent int
+	// StartChargePercent is how much of a starting runner's size the measured
+	// check charges before the host's sample can contain it
+	// (scheduler.start_charge_percent). 100, or anything outside 1-99, charges
+	// it whole. See startCharge.
+	StartChargePercent int
+	// MemoryBooking is scheduler.memory_booking: history books a runner in the
+	// overcommitted memory ledger at what its job is known to use, plus
+	// MemoryBookingHeadroomPercent, never above its size; typed, or anything
+	// else, books it at its size. It applies only where memory is overcommitted
+	// and the host has a fresh sample. See booker.
+	MemoryBooking                string
+	MemoryBookingHeadroomPercent int
+	// MemoryAdmission is scheduler.memory_admission: measured admits a start
+	// on an overcommitted, freshly sampled host on its measured free memory
+	// alone (less the reserve, the pending starts and the growth guard), and
+	// reads the booking only to order hosts; booked, or anything else, the
+	// zero value included, also holds it to the booking ceiling. See
+	// AdmissionMeasured.
+	MemoryAdmission string
+	// HistoryRaise is scheduler.history_raise: on lets a runner of a pool with
+	// a typed memory size hold more than it where its job's history says the
+	// job needs more (see history_raise.go). Anything else, the zero value
+	// included, keeps every runner at its typed size.
+	HistoryRaise string
+	// OldestFirst is scheduler.oldest_first: on holds room for the oldest
+	// waiting jobs across pools so younger work cannot keep overtaking them
+	// (see oldest_first.go). Anything else, the zero value included, hands
+	// room out as before: least recently served pool first.
+	OldestFirst string
+	// MachineLabel is scheduler.machine_label: hosts carrying the same value of
+	// this label are agents on one machine, and share its memory ceiling and
+	// its measured free memory. Empty treats every host as a machine of its own.
+	MachineLabel string
 	// ScaleUpDelay is how long a job must have been queued before it counts as
 	// demand, which damps churn when jobs arrive in bursts.
 	ScaleUpDelay time.Duration
@@ -234,6 +290,11 @@ type Action struct {
 	// Empty for every other pool, whose runners belong to its installation's
 	// target.
 	Repo string `json:"repo,omitempty"`
+	// StartCharge is, for an ActionCreate, what the runner was charged against
+	// its host's measured free memory and CPU when it was placed. The caller
+	// hands it back in Snapshot.StartCharges until a host sample contains the
+	// runner, so the passes in between charge it the same.
+	StartCharge Reservation `json:"-"`
 }
 
 // sizePhrase says a runner size the way the reason for a create does.
@@ -280,6 +341,20 @@ type PoolPlan struct {
 	// warm is how many of this pass's creates top up the minimum rather than
 	// serve a queued job; they are not counted as serving one.
 	warm int
+	// waiting is the jobs that drove Desired, oldest first: the order the
+	// pool's runners take them in, which is what oldest-first admission lines
+	// pools up by.
+	waiting []*store.Job
+	// Reserved is, under scheduler.oldest_first, the room held this pass for
+	// this pool's oldest waiting job, which fits nowhere yet: younger work
+	// starts on that host only in what is left beside it. WaitingFor is the
+	// other side: the older job whose hold kept this pool's runner out.
+	Reserved   *Hold `json:"reserved,omitempty"`
+	WaitingFor *Hold `json:"waiting_for,omitempty"`
+	// WaitingJobID is the job of this pool's that WaitingFor kept waiting: its
+	// oldest one no runner is on its way for. Empty for a pool scaling for its
+	// minimum alone.
+	WaitingJobID string `json:"waiting_job_id,omitempty"`
 	// Unserved is how many of the queued jobs that drove Desired have no runner
 	// idle, starting or created for them this pass: the pool is at its maximum,
 	// or no host has room. A pool held back by a start failure or a rate limit
@@ -371,6 +446,23 @@ type Plan struct {
 	// nearest pool refused it. They will never run, so the UI surfaces them as
 	// a configuration problem.
 	Unmatched []UnmatchedJob `json:"unmatched,omitempty"`
+	// Bookings is how the overcommitted memory ledger saw each host when the
+	// pass began, by host ID: what its runners are booked for against their
+	// sizes, and the machine they count against. Nil with memory overcommit
+	// off, where every runner is booked its size against its own host.
+	Bookings map[string]*HostBooking `json:"-"`
+	// RunnerNeeds is, by runner ID, what the history of the job each live
+	// runner is running says it needs, for the runners whose need is above
+	// what they were created with (scheduler.history_raise). The controller
+	// turns each into a memory-valve rule (HistoryGrantFor). Nil with
+	// history_raise off, and where the snapshot had no Booking to say which
+	// job each runner runs; empty where it did and no runner needs more.
+	RunnerNeeds map[string]int64 `json:"-"`
+	// Holds is, under scheduler.oldest_first, the room the pass kept for the
+	// oldest waiting jobs and had not yet handed to them when it ended. A hold
+	// with Fits false is a job that fits nowhere yet, reserved on the host it
+	// will fit on soonest.
+	Holds []Hold `json:"holds,omitempty"`
 }
 
 // UnmatchedJob is a queued job no pool claimed, and why.
@@ -390,10 +482,18 @@ func Decide(s Snapshot) Plan {
 	pools, byRepository := poolsByRepository(sortedPools(s.Pools), s.Installations)
 	demand, unmatched := assign(pools, s.Jobs, targetsOf(s.Installations))
 
+	book := newBooker(s.Policy.MemoryBooking, s.Policy.MemoryBookingHeadroomPercent, s.Booking, s.JobHistory, pools, demand)
+	if book != nil {
+		book.raise = s.Policy.historyRaise()
+	}
 	t := &tick{
-		now:                s.Now,
-		policy:             s.Policy,
-		hosts:              newHostSet(s.Hosts, pools, s.Runners, s.Now).startingAtOnce(s.Policy.StartsUnderPressure),
+		now:    s.Now,
+		policy: s.Policy,
+		hosts: newHostSetFrom(s.Hosts, pools, s.Runners, s.Now, ledger{
+			overcommitPercent: s.Policy.MemoryOvercommitPercent, cpuOvercommitPercent: s.Policy.CPUOvercommitPercent,
+			startChargePercent: s.Policy.StartChargePercent, machineLabel: s.Policy.MachineLabel,
+			book: book, admitByMeasure: s.Policy.admitByMeasure(), startCharges: s.StartCharges,
+		}).startingAtOnce(s.Policy.StartsUnderPressure),
 		budget:             s.Policy.MaxCreatesPerTick,
 		activeByRepository: s.ActiveByRepository,
 		poolCount:          len(pools),
@@ -414,10 +514,19 @@ func Decide(s Snapshot) Plan {
 		t.budget = math.MaxInt
 	}
 
-	plan := Plan{Pools: make([]PoolPlan, 0, len(pools)), Unmatched: unmatched}
+	plan := Plan{Pools: make([]PoolPlan, 0, len(pools)), Unmatched: unmatched, Bookings: t.hosts.bookings, RunnerNeeds: runnerNeeds(s)}
 	for _, p := range pools {
 		pp := t.decidePool(p, s.Runners[p.ID], demand[p.ID])
 		plan.Pools = append(plan.Pools, pp)
+		for _, a := range pp.Actions {
+			if a.RunnerID == "" {
+				continue
+			}
+			if t.acted == nil {
+				t.acted = map[string]bool{}
+			}
+			t.acted[a.RunnerID] = true
+		}
 	}
 	if limit := s.Policy.MaxRunners; limit > 0 {
 		// Counted after the reap, from what each pool still holds, so a runner
@@ -432,6 +541,15 @@ func Decide(s Snapshot) Plan {
 		}
 	}
 	t.allocate(pools, plan.Pools, s.Runners, demand)
+	for _, h := range t.holds {
+		plan.Holds = append(plan.Holds, *h)
+		for i := range plan.Pools {
+			if pp := &plan.Pools[i]; pp.PoolID == h.PoolID && !h.Fits {
+				c := *h
+				pp.Reserved = &c
+			}
+		}
+	}
 	for i := range plan.Pools {
 		pp := &plan.Pools[i]
 		pp.Unserved = max(0, pp.eligible-pp.supply-(creates(pp.Actions)-pp.warm))
@@ -478,6 +596,15 @@ type tick struct {
 	// byRepository is every pool, by ID, whose runners are registered a
 	// repository at a time because its installation is a personal account.
 	byRepository map[string]bool
+	// raised counts, by pool ID, the runners this pass has created above their
+	// typed size for the jobs waiting (scheduler.history_raise), and acted is
+	// every runner this pass reaps, fails, drains or removes: neither is one a
+	// waiting job can still be handed.
+	raised map[string]int
+	acted  map[string]bool
+	// holds is the room oldest-first admission keeps for the oldest waiting
+	// jobs, oldest first (see oldest_first.go).
+	holds []*Hold
 }
 
 // assign maps every queued job onto the pool that will run it, and collects the
@@ -606,7 +733,10 @@ func (t *tick) decidePool(p *store.Pool, runners []*store.Runner, queued []*stor
 		// read "3 jobs deferred by the repository limit for acme/widgets"
 		// about jobs the next few seconds were going to release anyway --
 		// and sent an operator to change a setting that was not the cause.
-		if !j.ProvisionNow && t.now.Sub(j.QueuedAt) < t.policy.For(p).ScaleUpDelay {
+		// A job queued in the future has waited for a time nobody can measure,
+		// not for none: holding it to the delay would hold it until GitHub's
+		// clock and ours agree, which is how a pool sat idle under a queue.
+		if !j.ProvisionNow && !j.QueuedInFuture(t.now) && j.QueuedAge(t.now) < t.policy.For(p).ScaleUpDelay {
 			continue
 		}
 		if p.RepositoryScaleUpLimit > 0 && t.activeByRepository[p.ID+"\x00"+j.Repo]+admitted[j.Repo] >= p.RepositoryScaleUpLimit {
@@ -617,7 +747,9 @@ func (t *tick) decidePool(p *store.Pool, runners []*store.Runner, queued []*stor
 		eligible++
 		admitted[j.Repo]++
 		eligibleJobs = append(eligibleJobs, placementFor(p, j))
+		plan.waiting = append(plan.waiting, j)
 	}
+	sortWaiting(plan.waiting)
 	for repo := range quotaRepositories {
 		plan.QuotaDeferredRepositories = append(plan.QuotaDeferredRepositories, repo)
 	}
@@ -879,6 +1011,9 @@ func (t *tick) allocate(pools []*store.Pool, plans []PoolPlan, runners map[strin
 
 	// The share across tiers is granted before any tier is served, so that
 	// what is left is what priority then decides.
+	if t.policy.oldestFirst() {
+		t.reserveOldest(tiers, byID, runners, demand)
+	}
 	shared, floor := t.shareAcrossTiers(tiers, byID, runners, demand)
 	for start := 0; start < len(tiers); {
 		end := start + 1
@@ -987,7 +1122,7 @@ func (t *tick) shareAcrossTiers(tiers []*store.Pool, byID map[string]*PoolPlan, 
 // least one reconcile interval, measured against the snapshot's time.
 func (t *tick) waitedAnInterval(queued []*store.Job) bool {
 	for _, j := range queued {
-		if !j.QueuedAt.IsZero() && t.now.Sub(j.QueuedAt) >= t.policy.Interval {
+		if !j.QueuedAt.IsZero() && (j.QueuedInFuture(t.now) || j.QueuedAge(t.now) >= t.policy.Interval) {
 			return true
 		}
 	}
@@ -1014,6 +1149,11 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 	}
 	enforce := t.historySizing == HistoryOn && need.Known()
 	avoid := recentBusyHosts(runners, t.now)
+	// Under oldest-first admission the room held for older jobs is taken out
+	// while this pool is placed, and put back after: a younger request starts
+	// only in what is left beside them.
+	applied := t.applyHolds(p, oldestUnserved(plan))
+	raiseMB, unraised := t.raiseNeed(p, runners, queued), ""
 	var placed []placement
 	var heldOff map[string]string
 	var demand placementDemand
@@ -1037,7 +1177,24 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 		if enforce {
 			t.hosts.need = &need
 		}
-		placed = t.hosts.placeAvoiding(p, 1, avoid)
+		if raiseMB > 0 {
+			t.hosts.raise = raiseMB
+			placed = t.hosts.placeAvoiding(p, 1, avoid)
+			t.hosts.raise = 0
+			if len(placed) > 0 {
+				if t.raised == nil {
+					t.raised = map[string]int{}
+				}
+				t.raised[p.ID]++
+			} else {
+				unraised = fmt.Sprintf("not raised for job history: the jobs waiting need ~%s, above the pool's %s, and no host has room for that now",
+					formatMB(raiseMB), formatMB(p.Resources.MemoryMB))
+			}
+		}
+		if len(placed) == 0 {
+			placed = t.hosts.placeAvoiding(p, 1, avoid)
+		}
+
 		t.hosts.need = nil
 		if len(placed) != 0 {
 			demand, demandIndex = next, i
@@ -1084,7 +1241,26 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 			warm = len(placed) != 0
 		}
 	}
+	t.releaseHolds(applied)
+	if len(placed) == 0 {
+		if hold := t.heldBy(p, avoid, applied); hold != nil {
+			what := "waiting: " + hold.Phrase(t.now)
+			c := *hold
+			plan.WaitingFor = &c
+			if j := oldestUnserved(plan); j != nil {
+				plan.WaitingJobID = j.ID
+			}
+			plan.Reason = cannotScale(p.Name, plan.Current+creates(plan.Actions), plan.Desired, what)
+			plan.Blocked = what
+			plan.BlockedFix = "wait: the older job starts there first and younger work uses what is left beside it (scheduler.oldest_first); nothing needs changing"
+			plan.BlockedAtCapacity = true
+			return false
+		}
+	}
 	if len(placed) == 0 || warm {
+		if hold := t.holdOf(p); hold != nil && !hold.Fits {
+			blocked.what += fmt.Sprintf("; %s is reserved for its oldest job %s, so younger work starts there only in what is left beside it", naming.ForSentence(hold.HostName), hold.JobID)
+		}
 		// A warm runner placed here serves none of the pending jobs, so what
 		// blocks them is still reported.
 		plan.Blocked, plan.BlockedFix = blocked.what, blocked.fix
@@ -1129,7 +1305,10 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 		// operator reads has to say which.
 		reason = fmt.Sprintf("pool minimum is %s", plural(p.MinRunners, "runner"))
 	}
-	if size := placed[0].size; size != nil && placed[0].raised {
+	if size := placed[0].size; size != nil && placed[0].raisedFor > 0 {
+		reason += fmt.Sprintf(" (raised to %s for job history: the jobs waiting need ~%s, above the pool's %s)",
+			sizePhrase(size.CPUs, size.MemoryMB), formatMB(placed[0].raisedFor), formatMB(p.Resources.MemoryMB))
+	} else if size != nil && placed[0].raised {
 		reason += fmt.Sprintf(" (sized to %s)", sizePhrase(size.CPUs, size.MemoryMB))
 	} else if size != nil {
 		// Said in the reason as well as carried, so the Runners page and the
@@ -1144,6 +1323,12 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 			reason += fmt.Sprintf(" (reduced to %s: no host had room for the standard %s)",
 				sizePhrase(size.CPUs, size.MemoryMB), sizePhrase(p.Resources.CPUs, p.Resources.MemoryMB))
 		}
+	}
+	if b := placed[0].booking; b != "" {
+		reason += " (" + b + ")"
+	}
+	if unraised != "" {
+		reason += " (" + unraised + ")"
 	}
 	switch {
 	case warm:
@@ -1163,7 +1348,8 @@ func (t *tick) grant(p *store.Pool, plan *PoolPlan, runners []*store.Runner, que
 			plan.History = "shadow: history sizing would have " + held
 		}
 	}
-	action := Action{Kind: ActionCreate, PoolID: p.ID, PoolName: p.Name, HostID: placed[0].hostID, Reason: reason, Size: placed[0].size, SizedFromHistory: placed[0].raised}
+	t.dropHold(p)
+	action := Action{Kind: ActionCreate, PoolID: p.ID, PoolName: p.Name, HostID: placed[0].hostID, Reason: reason, Size: placed[0].size, SizedFromHistory: placed[0].raised, StartCharge: placed[0].charge}
 	if demandIndex >= 0 && demandIndex < len(plan.pending) {
 		plan.pending = slices.Delete(plan.pending, demandIndex, demandIndex+1)
 	}
@@ -1245,6 +1431,14 @@ func (t *tick) reap(p *store.Pool, runners []*store.Runner) (actions []Action, r
 			// same tick when the pool still wants it.
 			retires = append(retires, t.action(ActionDrain, p, r, fmt.Sprintf(
 				"pool image is now %s; this runner was made from %s", p.Image, r.Image)))
+		case staleDevices(p, r, t.hosts.byID(r.HostID)) != "" && r.State != store.RunnerBusy && r.State != store.RunnerDraining && !t.stillRunning[r.ID]:
+			// A container keeps the devices it was created with. A runner
+			// made before its pool's devices changed, or one on a host its
+			// device pool no longer selects (the kvm=ok label removed), would
+			// take the next job under a policy that no longer allows it.
+			// Busy, it finishes its job (an ephemeral runner then ends); idle
+			// or starting, it is replaced now.
+			retires = append(retires, t.action(ActionDrain, p, r, staleDevices(p, r, t.hosts.byID(r.HostID))))
 		default:
 			remaining = append(remaining, r)
 		}
@@ -1255,6 +1449,39 @@ func (t *tick) reap(p *store.Pool, runners []*store.Runner) (actions []Action, r
 	actions = append(actions, fails...)
 	actions = append(actions, retires...)
 	return actions, remaining
+}
+
+// staleDevices says why a runner can no longer be trusted with its pool's
+// device policy, or "" where it can: it was created before the pool's devices
+// last changed (store.RunnerSettings.DevicesChangedAt), or its host no longer
+// takes the pool (HostTakesDevicesOf, or the pool's host_selector, for a pool
+// that maps devices), or it is a general runner on a host reserved for device
+// pools. A pool that maps nothing, and never changed its devices, on a host
+// that is not reserved is never touched by this.
+func staleDevices(p *store.Pool, r *store.Runner, h *store.Host) string {
+	if at := p.RunnerSettings.DevicesChangedAt; at != nil && r.CreatedAt.Before(*at) {
+		return "the pool's devices changed after this runner was made, and a container keeps the devices it was created with"
+	}
+	if h == nil {
+		return ""
+	}
+	switch {
+	case p.MapsDevices() && !HostSelects(h, p):
+		return fmt.Sprintf("the pool maps %s and %s no longer takes it (its labels or agent changed)", strings.Join(p.RunnerSettings.Devices, ", "), h.Name)
+	case !p.MapsDevices() && h.Supports(store.FeatureDevicesOnly):
+		return fmt.Sprintf("%s is reserved for pools that map devices", h.Name)
+	}
+	return ""
+}
+
+// byID is the host with that ID, or nil.
+func (s *hostSet) byID(id string) *store.Host {
+	for _, h := range s.hosts {
+		if h.ID == id {
+			return h
+		}
+	}
+	return nil
 }
 
 // staleImage reports whether a runner was made from an image other than the
@@ -1423,12 +1650,57 @@ type hostSet struct {
 	promisedMemory map[string]int64
 	ours           map[string]bool
 	now            time.Time
+	// cpuOvercommit says CPU is booked past the machine
+	// (Policy.CPUOvercommitPercent above 100); see startsFull.
+	cpuOvercommit bool
+	// startChargePercent is Policy.StartChargePercent. bookedMemory is the
+	// memory still unpromised on each host by the booking alone, and
+	// measuredMemory, for a host with a fresh sample, what that sample says is
+	// free less what the starts it cannot yet contain are charged. Memory left
+	// is the tighter of the two. They are kept apart because a start is charged
+	// its whole size against the booking and only its start charge against the
+	// measurement.
+	startChargePercent int
+	bookedMemory       map[string]int64
+	measuredMemory     map[string]int64
+	// book books runners by their jobs' history in the overcommitted ledger
+	// (scheduler.memory_booking=history); nil books every runner whole.
+	// byHistory is the hosts whose memory is booked in that ledger: memory
+	// overcommit is on and the host has a fresh sample. siblings is, for a host
+	// that is one of several agents on one machine (scheduler.machine_label),
+	// the other agents there with a fresh sample: they share one booking
+	// ceiling and one measurement, so what is placed on one is taken from all.
+	// bookings is what the pass started from, for the Hosts page and reasons;
+	// it is kept only with memory overcommit on. All four are nil where unused.
+	book      *booker
+	byHistory map[string]bool
+	siblings  map[string][]string
+	bookings  map[string]*HostBooking
+	// byMeasure is scheduler.memory_admission=measured with memory overcommit
+	// on: a host in the overcommitted ledger (byHistory) may also admit a
+	// start on its measurement less the growth guard, and its booking only
+	// orders it against the others. growthSum and growthMax are, by host (the
+	// machine's, for an agent sharing one), the two parts of that guard:
+	// what every runner there may still grow by to its job's ninetieth
+	// percentile, and the most one of them may grow past that to its limit
+	// (HostBooking.ExpectedGrowthMB and LimitGrowthMB). Each start placed
+	// adds its own.
+	byMeasure bool
+	growthSum map[string]int64
+	growthMax map[string]int64
+	// startCharges is Snapshot.StartCharges, nil where none is recorded.
+	startCharges map[string]Reservation
 	// order is scheduler.host_order; see Snapshot.HostOrder.
 	order string
 	// need is set while a runner is being placed for a known requirement
 	// under scheduler.history_sizing=on: a host that cannot hold it is not
 	// eligible, and the runner is sized up to it where its pool allows.
 	need *Requirement
+	// raise is set while a runner of a pool with a typed memory size is being
+	// placed at a larger size for the jobs waiting on it
+	// (scheduler.history_raise): the memory they need. A host that cannot
+	// raise the runner, or has no room for it raised, is not eligible.
+	raise int64
 	// maxMultiple is how many times its slot's share of memory a runner sized from
 	// history may be given; see Snapshot.HistoryMaxMultiple.
 	maxMultiple int
@@ -1455,7 +1727,7 @@ func startingAtOnceReason(n int) string {
 // runners starting as it may have at once, so it takes no other until one of
 // them registers.
 func (hs *hostSet) startsFull(h *store.Host) bool {
-	return hostUnderCPUPressure(h, hs.now) && hs.warming[h.ID] >= max(hs.startsUnderPressure, 1)
+	return hostUnderCPUPressure(h, hs.now) && (hs.cpuOvercommit || hs.warming[h.ID] >= max(hs.startsUnderPressure, 1))
 }
 
 // newHostSet seeds each host with its allocatable resources less what the
@@ -1471,17 +1743,161 @@ func (hs *hostSet) startsFull(h *store.Host) bool {
 // same bytes twice. It is charged only for the runners this pass adds, which
 // have written nothing yet.
 func newHostSet(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, now time.Time) *hostSet {
+	return newHostSetWith(hosts, pools, runners, now, 100)
+}
+
+// BookingMemoryMB is the memory a host may be booked for at an overcommit of
+// percent: its allocatable memory, scaled. Zero for a host that has not
+// reported its memory, which constrains nothing.
+func BookingMemoryMB(h *store.Host, percent int) int64 {
+	a := h.Allocatable()
+	if !a.MemoryKnown {
+		return 0
+	}
+	if percent <= 100 {
+		return a.MemoryMB
+	}
+	return a.MemoryMB * int64(percent) / 100
+}
+
+// newHostSetWith is newHostSet at a memory overcommit of overcommitPercent.
+//
+// Only the ledger is overcommitted: what is left to book on a host starts from
+// BookingMemoryMB rather than its allocatable memory. Everything that asks what
+// the machine really has is unchanged, and above 100 one of them is tightened:
+//
+//   - the measured check below takes the tighter of the ledger and the host's
+//     measured available memory, and with overcommit on it holds the host's
+//     reserve back from that measurement too, so a runner starts only where
+//     its size and the reserve are measured free;
+//   - a host with no fresh measurement is not overcommitted at all, because
+//     the measurement is what bounds the booking;
+//   - the idle-host path (memoryLeft) reads the real ledger, as before;
+//   - HostFits, the pressure holds (HostAdmissionReason), throttling and slot
+//     sizes read the host's real figures and never see the factor.
+func newHostSetWith(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, now time.Time, overcommitPercent int) *hostSet {
+	return newHostSetOvercommitted(hosts, pools, runners, now, overcommitPercent, 100)
+}
+
+// BookingCPUs is the CPU a host may be booked for at an overcommit of percent:
+// its allocatable CPUs, scaled. Zero for a host that has not reported its CPUs.
+func BookingCPUs(h *store.Host, percent int) float64 {
+	a := h.Allocatable()
+	if !a.CPUsKnown {
+		return 0
+	}
+	if percent <= 100 {
+		return a.CPUs
+	}
+	return a.CPUs * float64(percent) / 100
+}
+
+// newHostSetOvercommitted is newHostSetWith with CPU overcommitted as well.
+//
+// CPU is booked from BookingCPUs, and only booked: every runner keeps the
+// cpu.max quota its size gives it, and what holds a busy machine is unchanged
+// and reads the real one. The 85% admission hold and the sustained-pressure
+// hold (HostAdmissionReason), host throttling on load and CPU, and HostFits
+// all see the host's real CPUs, as do the measured free CPUs the score ranks
+// hosts by. A host with no fresh CPU sample is booked once: nothing would
+// notice it was full.
+func newHostSetOvercommitted(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, now time.Time, overcommitPercent, cpuOvercommitPercent int) *hostSet {
+	return newHostSetCharged(hosts, pools, runners, now, overcommitPercent, cpuOvercommitPercent, 100)
+}
+
+// chargePercent is a start charge read as a percentage, with anything that is
+// not one (zero from a policy that predates it, or a figure past 100) read as
+// the whole size.
+func chargePercent(percent int) int64 {
+	if percent <= 0 || percent > 100 {
+		return 100
+	}
+	return int64(percent)
+}
+
+// startCharge is what one runner of size typedMB, still starting, is charged
+// against a host's measured free memory: percent of its size, raised to what
+// its job is known to need (needMB, from the job history; zero for none) and
+// never above the size itself.
+//
+// A starting runner uses next to nothing until its job runs, and its job uses
+// what the job uses, not what the pool typed: trusted runners typed at 24 GB
+// whose jobs peak at 2-6 GB were each charged 24 GB, so a 60 GB host admitted
+// one or two starts at a time and never filled. The booking still charges the
+// whole size; this is only the measured half.
+func startCharge(typedMB, needMB int64, percent int) int64 {
+	pct := chargePercent(percent)
+	if typedMB <= 0 || pct == 100 {
+		return typedMB
+	}
+	return min(max(typedMB*pct/100, needMB), typedMB)
+}
+
+// newHostSetCharged is newHostSetOvercommitted with starts charged
+// startChargePercent of their size against the measured check (startCharge).
+// The host's reserve, the CPU holds, throttling and the booking are untouched.
+func newHostSetCharged(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, now time.Time, overcommitPercent, cpuOvercommitPercent, startChargePercent int) *hostSet {
+	return newHostSetFrom(hosts, pools, runners, now, ledger{
+		overcommitPercent: overcommitPercent, cpuOvercommitPercent: cpuOvercommitPercent, startChargePercent: startChargePercent,
+	})
+}
+
+// ledger is how a pass books memory and CPU: the overcommits, the start charge,
+// how runners are booked in the overcommitted memory ledger (book; nil books
+// each whole) and the label that says which hosts are agents on one machine.
+type ledger struct {
+	overcommitPercent, cpuOvercommitPercent, startChargePercent int
+	book                                                        *booker
+	machineLabel                                                string
+	// admitByMeasure is scheduler.memory_admission=measured: see
+	// hostSet.byMeasure. It changes nothing below 100% overcommit.
+	admitByMeasure bool
+	// startCharges is Snapshot.StartCharges: what a runner still pending was
+	// charged when it was placed. Nil charges each the start charge's share of
+	// its size.
+	startCharges map[string]Reservation
+}
+
+// newHostSetFrom is the host set a pass places against.
+//
+// With memory overcommit on, two things are added to newHostSetCharged's
+// ledger, and both apply only to hosts with a fresh sample, which is what the
+// overcommitted ledger has always required:
+//
+//   - a runner is booked at what its job is known to use, not its size, where
+//     scheduler.memory_booking=history says so (booker.runner); and
+//   - agents on one machine (the same value of scheduler.machine_label) share
+//     one ceiling, the machine's booking memory once, against what all their
+//     runners are booked for, and one measurement: the lowest free memory any
+//     of them sampled, less every start on the machine that sample cannot
+//     contain. Each agent reports the whole machine, so without this each was
+//     booked for all of it, and two agents on one box booked it twice.
+//
+// The measurement is shared whether memory is overcommitted or not, because it
+// is a fact about the machine; the ledger is shared only when overcommitted,
+// because a machine booked once per agent at 100% is what an operator who
+// split it by reserve asked for. A host with no label, or the only one with
+// its value, is placed exactly as before.
+func newHostSetFrom(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, now time.Time, opts ledger) *hostSet {
+	overcommitPercent, cpuOvercommitPercent := opts.overcommitPercent, opts.cpuOvercommitPercent
+	overcommit := overcommitPercent > 100
+	cpuOvercommit := cpuOvercommitPercent > 100
+	pct := chargePercent(opts.startChargePercent)
 	hs := &hostSet{
-		hosts:          sortedHosts(hosts),
-		free:           make(map[string]int, len(hosts)),
-		observedCPU:    make(map[string]float64, len(hosts)),
-		warming:        make(map[string]int, len(hosts)),
-		warmingDinD:    make(map[string]int, len(hosts)),
-		left:           make(map[string]Reservation, len(hosts)),
-		alloc:          make(map[string]store.HostAllocation, len(hosts)),
-		promisedMemory: make(map[string]int64, len(hosts)),
-		ours:           make(map[string]bool, len(hosts)),
-		now:            now,
+		cpuOvercommit:      cpuOvercommit,
+		startChargePercent: int(pct),
+		bookedMemory:       make(map[string]int64, len(hosts)),
+		measuredMemory:     make(map[string]int64, len(hosts)),
+		hosts:              sortedHosts(hosts),
+		free:               make(map[string]int, len(hosts)),
+		observedCPU:        make(map[string]float64, len(hosts)),
+		warming:            make(map[string]int, len(hosts)),
+		warmingDinD:        make(map[string]int, len(hosts)),
+		left:               make(map[string]Reservation, len(hosts)),
+		alloc:              make(map[string]store.HostAllocation, len(hosts)),
+		promisedMemory:     make(map[string]int64, len(hosts)),
+		ours:               make(map[string]bool, len(hosts)),
+		now:                now,
 	}
 	for _, h := range hs.hosts {
 		hs.free[h.ID] = h.Free()
@@ -1494,7 +1910,22 @@ func newHostSet(hosts []*store.Host, pools []*store.Pool, runners map[string][]*
 	// every pool and every runner for the ones on it, which is hosts times runners
 	// three times over: 73% of Decide on a quiet fleet of a hundred pools in a
 	// profile.
-	totals := totalsByHost(hs.hosts, pools, runners)
+	hs.startCharges = opts.startCharges
+	totals := totalsByHostCharged(hs.hosts, pools, runners, opts.startCharges, pct)
+	// What they are booked for in the overcommitted ledger, where it differs
+	// from what they are charged: by history, or across a machine's agents.
+	groups := machineGroups(hs.hosts, opts.machineLabel)
+	var booked map[string]*HostBooking
+	if overcommit {
+		hs.book = opts.book
+		booked = bookingTotals(hs.hosts, pools, runners, opts.book, opts.startCharges, pct, machineSamples(groups, now))
+		hs.bookings = booked
+		if opts.admitByMeasure {
+			hs.byMeasure = true
+			hs.growthSum = make(map[string]int64, len(hs.hosts))
+			hs.growthMax = make(map[string]int64, len(hs.hosts))
+		}
+	}
 	for i, h := range hs.hosts {
 		t := totals[i]
 		// One sum, shared with the host view: what the page shows a host has
@@ -1507,6 +1938,31 @@ func newHostSet(hosts []*store.Host, pools []*store.Pool, runners map[string][]*
 			l.DiskMB -= t.reserved.DiskMB
 		}
 		hs.promisedMemory[h.ID] = l.MemoryMB
+		measured := h.Usage.Fresh(now) && h.Usage.MemoryAvailableMB != nil
+		if overcommit && measured {
+			l.MemoryMB = BookingMemoryMB(h, overcommitPercent) - booked[h.ID].BookedMemoryMB
+			if hs.byHistory == nil {
+				hs.byHistory = map[string]bool{}
+			}
+			hs.byHistory[h.ID] = true
+		}
+		if overcommit {
+			hb := booked[h.ID]
+			hb.Mode = BookingTyped
+			if opts.book != nil {
+				hb.Mode = BookingHistory
+			}
+			hb.Overcommitted = measured
+			hb.MachineBookedMemoryMB, hb.MachineTypedMemoryMB = hb.BookedMemoryMB, hb.TypedMemoryMB
+			hb.MachineCeilingMB = BookingMemoryMB(h, overcommitPercent)
+			hb.Admission = AdmissionBooked
+			if hs.byMeasure {
+				hb.Admission = AdmissionMeasured
+			}
+		}
+		if cpuOvercommit && h.Usage.Fresh(now) && h.Usage.UnlentCPUPercent() != nil {
+			l.CPUs = BookingCPUs(h, cpuOvercommitPercent) - t.reserved.CPUs
+		}
 		hs.ours[h.ID] = t.ours
 		if t.warming > 0 {
 			hs.warming[h.ID] += t.warming
@@ -1514,7 +1970,13 @@ func newHostSet(hosts []*store.Host, pools []*store.Pool, runners map[string][]*
 		if t.warmingDinD > 0 {
 			hs.warmingDinD[h.ID] += t.warmingDinD
 		}
-		pending := t.pending
+		// Starts the sample cannot contain yet are charged what they were
+		// charged when they were placed (Snapshot.StartCharges), which can be
+		// a job's whole need rather than the percentage; one with no record,
+		// where records are kept, its whole size. Never less than the
+		// percentage of them all, as a pass with no records charges.
+		pending := pendingDebit(t.pending, t.pendingCharged, opts.startCharges != nil, pct)
+		hs.bookedMemory[h.ID] = l.MemoryMB
 		if h.Usage.Fresh(now) {
 			if v := h.Usage.MemoryAvailableMB; v != nil {
 				// The host sample already includes running work, and what the
@@ -1531,7 +1993,23 @@ func newHostSet(hosts []*store.Host, pools []*store.Pool, runners map[string][]*
 				// contain, then take the tighter of measured headroom and
 				// reservation headroom.
 				available := *v - pending.MemoryMB
+				if overcommit {
+					available -= h.MemoryReserve()
+				}
+				hs.measuredMemory[h.ID] = max(available, 0)
 				l.MemoryMB = min(l.MemoryMB, max(available, 0))
+				if hs.byMeasure {
+					// The booking no longer has to bound what starts here,
+					// so the most one runner already here may still grow
+					// by is held back from the measurement instead. It is
+					// taken after the floor at zero, so that the guard
+					// added back (measuredOnly's booked rule) is exactly
+					// the figure the booked admission reads.
+					hs.growthSum[h.ID] = booked[h.ID].ExpectedGrowthMB
+					hs.growthMax[h.ID] = booked[h.ID].LimitGrowthMB
+					hs.measuredMemory[h.ID] -= hs.guard(h.ID)
+					l.MemoryMB = hs.measuredLeft(h.ID)
+				}
 			}
 			// CPU runners are using because it was lent them is not
 			// taken: the next elastic plan gives it back to a start.
@@ -1541,7 +2019,169 @@ func newHostSet(hosts []*store.Host, pools []*store.Pool, runners map[string][]*
 		}
 		hs.left[h.ID] = l
 	}
+	for _, m := range slices.Sorted(maps.Keys(groups)) {
+		hs.shareMachine(m, groups[m], pools, runners, overcommit, overcommitPercent, pct, booked)
+	}
 	return hs
+}
+
+// shareMachine puts the agents of one machine on one ceiling and one
+// measurement (see newHostSetFrom). Only agents with a fresh sample share
+// them; one without is booked on its own, as any unmeasured host is, but its
+// runners still count against the machine.
+func (hs *hostSet) shareMachine(machine string, members []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner,
+	overcommit bool, overcommitPercent int, pct int64, booked map[string]*HostBooking) {
+	fresh, sample := machineSample(members, hs.now)
+	if sample == nil {
+		return
+	}
+	// One measurement: the lowest any agent sampled, less every start on the
+	// machine that sample cannot contain yet, and, overcommitted, the largest
+	// of the agents' reserves.
+	full, charged := pendingAgainst(members, pools, runners, sample, hs.startCharges, pct)
+	pending := pendingDebit(Reservation{MemoryMB: full}, Reservation{MemoryMB: charged}, hs.startCharges != nil, pct).MemoryMB
+	available := *sample.Usage.MemoryAvailableMB - pending
+	if overcommit {
+		var reserve int64
+		for _, h := range fresh {
+			reserve = max(reserve, h.MemoryReserve())
+		}
+		available -= reserve
+	}
+	available = max(available, 0)
+	// Under measured admission, the machine's growth guard: what every runner
+	// on any of its agents may still grow by to its job's ninetieth
+	// percentile, and the most one of them may grow past that to its limit,
+	// held back after the floor at zero as on a machine of one agent.
+	var growthSum, growthMax int64
+	if hs.byMeasure {
+		for _, h := range members {
+			growthSum += booked[h.ID].ExpectedGrowthMB
+			growthMax = max(growthMax, booked[h.ID].LimitGrowthMB)
+		}
+		available -= growthSum + growthMax
+	}
+	// One ceiling: the machine's booking memory once, against what every agent
+	// on it is booked for.
+	var ceiling, sum, typed int64
+	var names []string
+	if overcommit {
+		for i, h := range fresh {
+			c := BookingMemoryMB(h, overcommitPercent)
+			if i == 0 || c < ceiling {
+				ceiling = c
+			}
+		}
+		for _, h := range members {
+			sum += booked[h.ID].BookedMemoryMB
+			typed += booked[h.ID].TypedMemoryMB
+			names = append(names, hostName(h))
+		}
+	}
+	if hs.siblings == nil {
+		hs.siblings = map[string][]string{}
+	}
+	for _, h := range fresh {
+		for _, o := range fresh {
+			if o.ID != h.ID {
+				hs.siblings[h.ID] = append(hs.siblings[h.ID], o.ID)
+			}
+		}
+		hs.measuredMemory[h.ID] = available
+		if hs.byMeasure {
+			hs.growthSum[h.ID], hs.growthMax[h.ID] = growthSum, growthMax
+		}
+		if overcommit {
+			hs.bookedMemory[h.ID] = ceiling - sum
+		}
+		hs.syncMemory(h.ID)
+	}
+	if overcommit {
+		for _, h := range members {
+			hb := booked[h.ID]
+			hb.Machine, hb.MachineHosts = machine, names
+			if hb.Overcommitted {
+				hb.MachineBookedMemoryMB, hb.MachineTypedMemoryMB, hb.MachineCeilingMB = sum, typed, ceiling
+				if hs.byMeasure {
+					hb.ExpectedGrowthMB, hb.LimitGrowthMB = growthSum, growthMax
+					hb.GrowthReserveMB = growthSum + growthMax
+				}
+			}
+		}
+	}
+}
+
+// syncMemory sets the memory left on h to the tighter of its booking and its
+// measurement, as every change to either does; to its measurement alone where
+// starts are admitted by measurement (hostSet.byMeasure).
+func (hs *hostSet) syncMemory(id string) {
+	l := hs.left[id]
+	l.MemoryMB = hs.bookedMemory[id]
+	if m, ok := hs.measuredMemory[id]; ok {
+		l.MemoryMB = min(l.MemoryMB, m)
+		if hs.measuredOnly(id) {
+			l.MemoryMB = hs.measuredLeft(id)
+		}
+	}
+	hs.left[id] = l
+}
+
+// measuredOnly reports whether a start on host id is admitted under measured
+// admission: memory overcommit on, and a host in the overcommitted ledger.
+// There, measuredMemory is the measurement less the growth guard, and the
+// measurement booked admission reads is that plus the guard.
+func (hs *hostSet) measuredOnly(id string) bool {
+	return hs.byMeasure && hs.byHistory[id]
+}
+
+// guard is the growth guard held back from host id's measurement: what every
+// runner on its machine may still grow by to its job's ninetieth percentile,
+// and the most one of them may grow past that to its limit.
+func (hs *hostSet) guard(id string) int64 {
+	return hs.growthSum[id] + hs.growthMax[id]
+}
+
+// measuredLeft is the memory left on a host admitted by measurement, as the
+// headroom score reads it: the larger of what booked admission would leave (the
+// tighter of booking and the measurement) and what the measurement leaves
+// past the growth guard. Measured admission admits wherever either does.
+func (hs *hostSet) measuredLeft(id string) int64 {
+	m := hs.measuredMemory[id]
+	return max(min(hs.bookedMemory[id], m+hs.guard(id)), m)
+}
+
+// startGrowth is what one start of p at typedMB, charged chargeMB against the
+// measurement, adds to the growth guard: how far it may grow past its charge
+// to what its jobs typically use (expected), and how far past that to its
+// limit (toLimit). Before GitHub hands it a job, what it typically uses is its
+// pool's median run (booker.typicalStart), or what the jobs waiting need where
+// the pass places for that; its size where neither is known.
+func (hs *hostSet) startGrowth(p *store.Pool, typedMB, chargeMB int64) (expected, toLimit int64) {
+	e := hs.book.typicalStart(p, typedMB, hs.need)
+	expected = max(e-chargeMB, 0)
+	toLimit = max(typedMB-max(e, chargeMB), 0)
+	return expected, toLimit
+}
+
+// raiseGrowth adds a start just placed on h, with the growth startGrowth
+// gives it, to the guard of h and of every agent sharing its machine, and takes
+// what that adds to the guard from their measurements.
+func (hs *hostSet) raiseGrowth(h *store.Host, expected, toLimit int64) {
+	if !hs.measuredOnly(h.ID) {
+		return
+	}
+	for _, id := range append([]string{h.ID}, hs.siblings[h.ID]...) {
+		if !hs.measuredOnly(id) {
+			continue
+		}
+		before := hs.guard(id)
+		hs.growthSum[id] += expected
+		hs.growthMax[id] = max(hs.growthMax[id], toLimit)
+		if m, ok := hs.measuredMemory[id]; ok {
+			hs.measuredMemory[id] = m - (hs.guard(id) - before)
+		}
+		hs.syncMemory(id)
+	}
 }
 
 // placement is one runner placed by a pass: the host it goes on and, where no
@@ -1553,6 +2193,16 @@ type placement struct {
 	// raised says size is larger than the standard, not smaller: the runner
 	// was sized up to what the jobs waiting are known to need.
 	raised bool
+	// raisedFor is, for a runner of a typed pool created above its typed
+	// memory (scheduler.history_raise), the need it was raised for; zero
+	// otherwise.
+	raisedFor int64
+	// booking says how the runner was booked in the overcommitted ledger, for
+	// the reason; empty where it was booked its size against its own host.
+	booking string
+	// charge is what the runner was charged against the host's measured free
+	// memory and CPU (Action.StartCharge).
+	charge Reservation
 }
 
 // place reserves up to n slots for the pool and returns the chosen host IDs.
@@ -1588,6 +2238,10 @@ func (hs *hostSet) placeAvoiding(p *store.Pool, n int, avoid map[string]bool) []
 		res := Reservation{}
 		if h != nil {
 			res = Reserve(p, h)
+		} else if hs.raise > 0 {
+			// A raise is the pool's size and more, never less: a host with no
+			// room for the raise is one the unraised placement asks again.
+			break
 		} else {
 			var grant store.Resources
 			h, res, grant = hs.pickReduced(p, avoid)
@@ -1599,8 +2253,15 @@ func (hs *hostSet) placeAvoiding(p *store.Pool, n int, avoid map[string]bool) []
 		raised := false
 		if hs.need != nil {
 			before := size
-			res, size = sizeForNeed(p, res, size, *hs.need, hs.historyCapMB(h))
+			res, size = sizeForNeed(p, h, res, size, *hs.need, hs.historyCapMB(h))
 			raised = size != before
+		}
+		var raisedFor int64
+		if target := hs.raiseTo(h, p); target > 0 {
+			// Charged, booked and measured at the larger size below, exactly as
+			// a runner of a pool typed that large would be.
+			res.MemoryMB = target
+			size, raised, raisedFor = raisedSize(p, h, res, size, target), true, hs.raise
 		}
 		hs.free[h.ID]--
 		hs.warming[h.ID]++
@@ -1609,15 +2270,45 @@ func (hs *hostSet) placeAvoiding(p *store.Pool, n int, avoid map[string]bool) []
 		}
 		l := hs.left[h.ID]
 		l.CPUs -= res.CPUs
-		l.MemoryMB -= res.MemoryMB
 		l.DiskMB -= res.DiskMB
+		// The booking is charged the whole size, the measurement the start
+		// charge, and what is left is the tighter of the two, as it began.
+		var needMB int64
+		var needCPUs float64
+		if hs.need != nil {
+			needMB, needCPUs = hs.need.MemoryMB, hs.need.CPUs
+		}
+		// In the overcommitted ledger the booking is what the runner is
+		// booked for (booker.start), and on a machine of several agents both
+		// figures are the machine's, so they are taken from every agent there.
+		book := res.MemoryMB
+		if hs.byHistory[h.ID] {
+			book = hs.book.start(p, res.MemoryMB, hs.need)
+		}
+		charge := startCharge(res.MemoryMB, needMB, hs.startChargePercent)
 		hs.left[h.ID] = l
+		for _, id := range append([]string{h.ID}, hs.siblings[h.ID]...) {
+			if id == h.ID || hs.byHistory[id] {
+				hs.bookedMemory[id] -= book
+			}
+			if m, ok := hs.measuredMemory[id]; ok {
+				hs.measuredMemory[id] = m - charge
+			}
+			hs.syncMemory(id)
+		}
+		expected, toLimit := hs.startGrowth(p, res.MemoryMB, charge)
+		hs.raiseGrowth(h, expected, toLimit)
 		hs.promisedMemory[h.ID] -= res.MemoryMB
 		hs.ours[h.ID] = true
-		if cpu, ok := hs.observedCPU[h.ID]; ok {
-			hs.observedCPU[h.ID] = max(cpu-res.CPUs, 0)
+		cpuCharge := res.CPUs
+		if hs.startChargePercent < 100 && res.CPUs > 0 {
+			cpuCharge = min(max(res.CPUs*float64(hs.startChargePercent)/100, needCPUs), res.CPUs)
 		}
-		out = append(out, placement{hostID: h.ID, size: size, raised: raised})
+		if cpu, ok := hs.observedCPU[h.ID]; ok {
+			hs.observedCPU[h.ID] = max(cpu-cpuCharge, 0)
+		}
+		out = append(out, placement{hostID: h.ID, size: size, raised: raised, raisedFor: raisedFor, booking: hs.bookingPhrase(h, book, res.MemoryMB),
+			charge: Reservation{CPUs: cpuCharge, MemoryMB: charge}})
 	}
 	return out
 }
@@ -1645,6 +2336,9 @@ func (hs *hostSet) pickReduced(p *store.Pool, avoid map[string]bool) (*store.Hos
 		}
 		charge, grant, ok := ReducedSize(p, h, hs.leftFor(h, p), hs.alloc[h.ID])
 		if !ok {
+			continue
+		}
+		if charge, grant, ok = hs.admitReduced(h, p, charge, grant); !ok {
 			continue
 		}
 		// How much of the standard this host can give, as a share of it: the
@@ -1676,6 +2370,40 @@ func (hs *hostSet) pickReduced(p *store.Pool, avoid map[string]bool) (*store.Hos
 		return nil, Reservation{}, store.Resources{}
 	}
 	return best.h, best.charge, best.grant
+}
+
+// admitReduced asks the memory admission again of a reduced runner, at its
+// reduced size: the room ReducedSize was given was worked out for a start of
+// the pool's standard size, whose start charge, booking and growth differ, so a
+// smaller runner it seemed to fit may not. It returns the largest size, from
+// the one proposed down to the pool's minimum, that the host admits as a start
+// of its own (memoryLeftAt asked of that size), or false where not even the
+// minimum is admitted. Admission only tightens as the size grows, so the
+// largest is found by halving.
+func (hs *hostSet) admitReduced(h *store.Host, p *store.Pool, charge Reservation, grant store.Resources) (Reservation, store.Resources, bool) {
+	if !hs.alloc[h.ID].MemoryKnown || charge.MemoryMB <= 0 || grant.MemoryMB <= 0 {
+		return charge, grant, true
+	}
+	admits := func(mb int64) bool { return hs.memoryLeftAt(h, p, mb) >= mb }
+	if admits(charge.MemoryMB) {
+		return charge, grant, true
+	}
+	factor := max(charge.MemoryMB/grant.MemoryMB, 1)
+	floor := MinimumReserve(sizedOn(p, h), h).MemoryMB
+	lo, hi := (floor+factor-1)/factor, grant.MemoryMB-1 // in units of one container's MB
+	if lo <= 0 || lo > hi || !admits(lo*factor) {
+		return Reservation{}, store.Resources{}, false
+	}
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if admits(mid * factor) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	charge.MemoryMB, grant.MemoryMB = lo*factor, lo
+	return charge, grant, true
 }
 
 // pick prefers the host with the most proportional headroom after placing
@@ -1712,7 +2440,8 @@ func (hs *hostSet) pick(p *store.Pool, avoid map[string]bool) *store.Host {
 }
 
 func (hs *hostSet) eligible(h *store.Host, p *store.Pool) bool {
-	return hs.eligibleAsSized(h, p) && (hs.need == nil || hs.shortOf(h, p, *hs.need) == "")
+	return hs.eligibleAsSized(h, p) && (hs.need == nil || hs.shortOf(h, p, *hs.need) == "") &&
+		(hs.raise <= 0 || hs.raiseFits(h, p))
 }
 
 // eligibleAsSized is eligible without a job history's requirement: whether h
@@ -1759,10 +2488,147 @@ func (hs *hostSet) leftFor(h *store.Host, p *store.Pool) Reservation {
 // A stated size keeps the measured check even on an idle host. An operator
 // who wrote 8 GB meant the job needs it, and 6 GB free is not 8.
 func (hs *hostSet) memoryLeft(h *store.Host, p *store.Pool) int64 {
+	return hs.memoryLeftAt(h, p, Reserve(p, h).MemoryMB)
+}
+
+// memoryLeftAt is memoryLeft for a runner of p created at typed MB rather than
+// at its pool's size: a runner raised for its jobs' history asks the booking
+// and the measurement for its raised size, charged the way a runner of a pool
+// typed that large would be.
+func (hs *hostSet) memoryLeftAt(h *store.Host, p *store.Pool, typed int64) int64 {
 	if p.Resources.MemoryMB <= 0 && !hs.ours[h.ID] {
 		return hs.promisedMemory[h.ID]
 	}
-	return hs.left[h.ID].MemoryMB
+	// A start is held to its start charge against the measurement, not its
+	// size, so the measured half is read as that much larger for the runner
+	// asking: comparing it with the size is then asking whether the charge
+	// fits. The booking is still asked for the whole size. At a charge of 100
+	// this is exactly the room left.
+	//
+	// The overcommitted ledger is read the same way: a runner booked for less
+	// than its size by its pool's history (scheduler.memory_booking=history)
+	// asks the booking for that much, so the booking is read as larger by the
+	// difference. With every runner booked whole and charged whole this is
+	// exactly the room left.
+	if hs.measuredOnly(h.ID) {
+		// Measured admission admits a start wherever either of two rules
+		// does, so it never refuses one booked admission takes:
+		//
+		//   - booked: the booking has room for what the start books, and the
+		//     measurement (without the guard) for its charge, as below;
+		//   - measured: the measurement less the growth guard has room for its
+		//     charge, the booking unasked. The guard includes the start's own
+		//     growth (startGrowth), so that is asked too.
+		var needMB int64
+		if hs.need != nil {
+			needMB = hs.need.MemoryMB
+		}
+		book := hs.book.start(p, typed, hs.need)
+		charge := startCharge(typed, needMB, hs.startChargePercent)
+		expected, toLimit := hs.startGrowth(p, typed, charge)
+		unguarded := hs.measuredMemory[h.ID] + hs.guard(h.ID)
+		bookedRule := min(hs.bookedMemory[h.ID]+typed-book, unguarded+typed-charge)
+		guardAfter := hs.growthSum[h.ID] + expected + max(hs.growthMax[h.ID], toLimit)
+		measuredRule := unguarded - charge - guardAfter + typed
+		return max(bookedRule, measuredRule)
+	}
+	var cheaper int64
+	if hs.byHistory[h.ID] {
+		cheaper = typed - hs.book.start(p, typed, hs.need)
+	}
+	m, ok := hs.measuredMemory[h.ID]
+	if cheaper <= 0 && (!ok || hs.startChargePercent >= 100) {
+		return hs.left[h.ID].MemoryMB
+	}
+	booked := hs.bookedMemory[h.ID] + cheaper
+	if !ok {
+		return booked
+	}
+	if hs.startChargePercent < 100 {
+		var needMB int64
+		if hs.need != nil {
+			needMB = hs.need.MemoryMB
+		}
+		m += typed - startCharge(typed, needMB, hs.startChargePercent)
+	}
+	return min(booked, m)
+}
+
+// shortOfMemory says, of a host short of memory for a runner of p, which half
+// ran out: the booking, with what it is booked for and how, or the measured
+// free memory. Empty where neither says more than "short of memory".
+func (hs *hostSet) shortOfMemory(h *store.Host, p *store.Pool) string {
+	typed := Reserve(p, h).MemoryMB
+	if hs.measuredOnly(h.ID) {
+		var needMB int64
+		if hs.need != nil {
+			needMB = hs.need.MemoryMB
+		}
+		charge := startCharge(typed, needMB, hs.startChargePercent)
+		book := hs.book.start(p, typed, hs.need)
+		expected, toLimit := hs.startGrowth(p, typed, charge)
+		unguarded := hs.measuredMemory[h.ID] + hs.guard(h.ID)
+		if unguarded < charge {
+			return fmt.Sprintf("%s: it has %s measured free past its reserve and pending starts, and a start is charged %s",
+				naming.ForSentence(h.Name), formatMB(max(unguarded, 0)), formatMB(charge))
+		}
+		booked := ""
+		if hb := hs.bookings[h.ID]; hb != nil {
+			booked = fmt.Sprintf("; nor has its booking room, with %s of %s left where a new runner books %s",
+				formatMB(max(hs.bookedMemory[h.ID], 0)), formatMB(hb.MachineCeilingMB), formatMB(book))
+		}
+		sum := hs.growthSum[h.ID] + expected
+		return fmt.Sprintf("%s: it has %s measured free past its reserve and pending starts, and a start needs %s of it plus the growth guard: %s its runners and the start may still grow by to what their jobs typically use, and %s one of them may grow past that to its limit%s",
+			naming.ForSentence(h.Name), formatMB(unguarded), formatMB(charge), formatMB(sum), formatMB(max(hs.growthMax[h.ID], toLimit)), booked)
+	}
+	if hb := hs.bookings[h.ID]; hb != nil && hs.byHistory[h.ID] {
+		book := hs.book.start(p, typed, hs.need)
+		where := "it"
+		if hb.Machine != "" && len(hs.siblings[h.ID]) > 0 {
+			where = "machine " + naming.ForSentence(hb.Machine)
+		}
+		booked := hb.MachineCeilingMB - hs.bookedMemory[h.ID]
+		if hs.bookedMemory[h.ID] < book {
+			how := ""
+			if hb.Mode == BookingHistory {
+				how = fmt.Sprintf(" by job history (%s typed)", formatMB(hb.MachineTypedMemoryMB))
+			}
+			return fmt.Sprintf("%s: %s has %s of %s booked%s, and a new runner books %s of its %s",
+				naming.ForSentence(h.Name), where, formatMB(max(booked, 0)), formatMB(hb.MachineCeilingMB), how, formatMB(book), formatMB(typed))
+		}
+	}
+	if m, ok := hs.measuredMemory[h.ID]; ok {
+		var needMB int64
+		if hs.need != nil {
+			needMB = hs.need.MemoryMB
+		}
+		if charge := startCharge(typed, needMB, hs.startChargePercent); m < charge {
+			return fmt.Sprintf("%s: it has %s measured free past its reserve and pending starts, and a start is charged %s",
+				naming.ForSentence(h.Name), formatMB(max(m, 0)), formatMB(charge))
+		}
+	}
+	return ""
+}
+
+// bookingPhrase says, for the reason of a runner just placed on h, how it was
+// booked and how much of the ceiling is now booked: "booked 10 GB of its 32 GB
+// by job history; 150 GB of 185 GB booked on machine ci-nl-01". Empty where the
+// host is not booked in the overcommitted ledger.
+func (hs *hostSet) bookingPhrase(h *store.Host, book, size int64) string {
+	hb := hs.bookings[h.ID]
+	if hb == nil || !hs.byHistory[h.ID] {
+		return ""
+	}
+	where := "on " + hostName(h)
+	if hb.Machine != "" && len(hs.siblings[h.ID]) > 0 {
+		where = "on machine " + hb.Machine
+	}
+	ceiling := hb.MachineCeilingMB
+	now := fmt.Sprintf("%s of %s booked %s", formatMB(max(ceiling-hs.bookedMemory[h.ID], 0)), formatMB(ceiling), where)
+	if book < size {
+		return fmt.Sprintf("booked %s of its %s by job history; %s", formatMB(book), formatMB(size), now)
+	}
+	return fmt.Sprintf("booked its %s; %s", formatMB(size), now)
 }
 
 // HostCanRun is the placement rule, in one place: a host may take a runner for
@@ -1842,12 +2708,30 @@ func HostOffers(h *store.Host, p *store.Pool) bool {
 // for arm64 or windows across a fleet nobody has labelled, which is the case
 // this indirection exists for.
 func HostSelects(h *store.Host, p *store.Pool) bool {
+	if !HostTakesDevicesOf(h, p) {
+		return false
+	}
 	for k, v := range p.HostSelector {
 		if h.SelectorValue(k) != v {
 			return false
 		}
 	}
 	return true
+}
+
+// HostTakesDevicesOf is the device half of HostSelects. A pool that maps host
+// devices goes only to a host that is reserved for device pools
+// (store.FeatureDevicesOnly, which the controller keeps once a host has said
+// it) and whose agent maps devices now (store.FeatureDevices; an older agent
+// would ignore the field and start a runner without the device). An ordinary
+// agent never takes one, whatever its labels. A reserved host takes no other
+// pool, even once an older agent there stops saying so. A pool that maps
+// nothing on a host that is not reserved is untouched by this.
+func HostTakesDevicesOf(h *store.Host, p *store.Pool) bool {
+	if p.MapsDevices() {
+		return h.Supports(store.FeatureDevices) && h.Supports(store.FeatureDevicesOnly)
+	}
+	return !h.Supports(store.FeatureDevicesOnly)
 }
 
 // blockage is why one pool could not be placed: what is true, what to change,
@@ -1887,7 +2771,7 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 			noEligibleHost: true,
 		}
 	}
-	var unhealthy, cordoned, incompatible, backend, platform, selector, profile, tooSmall, full int
+	var unhealthy, cordoned, incompatible, backend, platform, noDevices, reserved, selector, profile, tooSmall, full int
 	var shortCPU, shortMemory, lowDisk, held, warming, throttled, committed, jobPlatformMismatch int
 	var lowDiskHosts []string
 	// candidates are the hosts that could run this pool whatever they are doing
@@ -1922,6 +2806,10 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 			}
 		case !HostIsPlatform(h, p):
 			platform++
+		case p.MapsDevices() && !(h.Supports(store.FeatureDevices) && h.Supports(store.FeatureDevicesOnly)):
+			noDevices++
+		case !p.MapsDevices() && h.Supports(store.FeatureDevicesOnly):
+			reserved++
 		case !HostSelects(h, p):
 			selector++
 		case !hs.platform.matches(p, h):
@@ -1940,6 +2828,13 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 				detail = naming.ForSentence(h.Name) + ": " + HostAdmissionReason(h, hs.now)
 			}
 		case hs.startsFull(h):
+			if hs.cpuOvercommit {
+				held++
+				if detail == "" {
+					detail = fmt.Sprintf("%s: new starts held while CPU usage is at or above %g%% and CPU is booked past the machine", naming.ForSentence(h.Name), h.Usage.Thresholds().PacedPercent)
+				}
+				continue
+			}
 			warming++
 		case h.Throttle.Active() && hs.free[h.ID] <= 0 && h.ActiveRunners < h.Slots():
 			// Slots the operator configured and the throttle has taken back.
@@ -1987,6 +2882,9 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 				lowDiskHosts = append(lowDiskHosts, naming.ForSentence(h.Name))
 			case alloc.MemoryKnown && left.MemoryMB < want.MemoryMB:
 				shortMemory++
+				if detail == "" {
+					detail = hs.shortOfMemory(h, p)
+				}
 				if hs.ours[h.ID] {
 					committed++
 					waits = true
@@ -2029,6 +2927,8 @@ func (hs *hostSet) why(p *store.Pool) blockage {
 	add(incompatible, "running an agent this controller cannot talk to")
 	add(backend, "without the "+string(p.Backend)+" backend")
 	add(platform, "not "+p.Platform.Describe())
+	add(noDevices, "whose agent is not a current one reserved for device pools (agent.devices_only)")
+	add(reserved, "reserved for pools that map devices")
 	add(selector, "not matching the pool's host selector")
 	add(jobPlatformMismatch, "cannot supply job labels "+hs.platform.labels())
 	add(profile, "excluded by their runner profile")

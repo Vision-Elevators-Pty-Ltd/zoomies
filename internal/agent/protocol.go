@@ -25,6 +25,10 @@ const ProtocolVersion = 1
 // claiming a live quota moved when that agent could not understand the order.
 const FeatureElasticCPU = "elastic-cpu"
 
+// FeatureIdleWorkerGuard means scheduler idle stops refuse an active or
+// unmeasurable Runner.Worker. Older agents must never receive that task.
+const FeatureIdleWorkerGuard = "idle-worker-guard"
+
 // FeatureElasticMemory is advertised by an agent that can lend memory to a
 // runner while its job runs: it watches the runner's memory itself and raises
 // the limit of a live container, within the rules each heartbeat hands it. An
@@ -76,6 +80,23 @@ const FeaturePairSize = "pair-size"
 // as a failed task, so the controller asks for this flag before it queues a
 // merge and never starts one that no host can carry out.
 const FeatureMergeWorker = "merge-worker"
+
+// FeatureDinDSharedLimit is advertised by an agent that holds a docker-in-docker
+// pair to its pool's typed size between them, under one parent cgroup. An older
+// agent ignores the spec's field and gives each container the whole figure,
+// which is why the scheduler reads this flag and charges such a host for both.
+const FeatureDinDSharedLimit = store.FeatureDinDSharedLimit
+
+// FeatureDevices is advertised by an agent that maps a pool's
+// runner_settings.devices into its runners. An older agent decodes a spec's
+// devices as an unknown field, ignores it and starts an ordinary runner, so the
+// scheduler places a pool that maps devices only on hosts that say this.
+const FeatureDevices = store.FeatureDevices
+
+// FeatureDevicesOnly is advertised by an agent started with
+// agent.devices_only, which takes runners of pools that map devices and no
+// others.
+const FeatureDevicesOnly = store.FeatureDevicesOnly
 
 // FeatureSelfUpdate is advertised by an agent that understands TaskUpdateAgent
 // and can carry it out on this host. An older agent does not ignore the kind, it
@@ -415,6 +436,10 @@ type HeartbeatResponse struct {
 	// controller sends nothing here, and an agent that receives nothing simply
 	// keeps what it adopted, which is the safe direction.
 	UnknownRunners []string `json:"unknown_runners,omitempty"`
+	// WorkingSetSamplingOff stops the agent's 10-second working-set readings
+	// (scheduler.working_set_sampling = off). A controller older than the
+	// field never sends it, and the readings run.
+	WorkingSetSamplingOff bool `json:"working_set_sampling_off,omitempty"`
 }
 
 // ElasticCPUDirective lends otherwise idle CPU to one runner. The factor is
@@ -491,6 +516,12 @@ type RunnerReport struct {
 	// and exactly what it knew before.
 	Fault store.FaultKind `json:"fault,omitempty"`
 	Stats backend.Stats   `json:"stats,omitempty"`
+	// WorkingSet is the runner's kept working-set peak and whether its
+	// readings covered its life (workingset.go), on every report of a runner
+	// the agent tracks. It is apart from Stats so that nothing that reads a
+	// runner's sample sees anything new. Nil before the first reading, and
+	// from an agent older than the field.
+	WorkingSet *WorkingSetReport `json:"working_set,omitempty"`
 	// OutputTail is the runner's last lines when it ended in a fault or with
 	// a non-zero code, sent with that one report. The container is removed
 	// soon after, and these lines are the only evidence of what it said that
@@ -511,6 +542,9 @@ const (
 	// TaskStopRunner asks the agent to let the runner finish its current job
 	// and then exit. This is what a drain becomes on the host.
 	TaskStopRunner TaskKind = "stop_runner"
+	// TaskStopIdleRunner stops only after the backend confirms no Runner.Worker.
+	// A refusal leaves the runner live and its capacity booked.
+	TaskStopIdleRunner TaskKind = "stop_idle_runner"
 	// TaskRemoveRunner tears the workload down immediately.
 	TaskRemoveRunner TaskKind = "remove_runner"
 	// TaskStreamLogs opens an outbound log relay for a UI viewer.
@@ -613,8 +647,13 @@ type TaskResult struct {
 	Doctor *hosttune.Report `json:"doctor,omitempty"`
 	// Stuck is what a TaskUpdateAgent found wrong with the update helper, and
 	// what was done about it. Additive, like Doctor.
-	Stuck  *UpdateStuck `json:"update_stuck,omitempty"`
-	TaskID string       `json:"task_id"`
+	Stuck *UpdateStuck `json:"update_stuck,omitempty"`
+	// WorkingSet is the final working set of a runner a TaskRemoveRunner
+	// removed: its kept peak and verdict, which no runner report will carry
+	// once the runner is no longer tracked. The agent keeps it until a result
+	// carrying it is accepted. Additive, like Doctor.
+	WorkingSet *WorkingSetReport `json:"working_set,omitempty"`
+	TaskID     string            `json:"task_id"`
 	// Kind is the kind of the task this answers. The controller uses it to
 	// tell a lifecycle task that failed -- which leaves the runner unusable --
 	// from a log relay that could not be opened, which leaves it exactly as it
@@ -722,3 +761,24 @@ const DefaultStopTimeout = 5 * time.Minute
 // possibly a write behind the single writer, so an unbounded array is a way
 // for one host to hold the writer for every other host.
 const MaxRunnersPerReport = 1000
+
+// WorkingSetReport is a runner's working set as the agent kept it.
+type WorkingSetReport struct {
+	// PeakBytes is the most working set any reading of the runner saw, its
+	// 10-second ones and its full samples, over its whole life (an ephemeral
+	// runner's life is its job).
+	PeakBytes int64 `json:"peak_bytes"`
+	// Incomplete says the readings may have missed part of the runner's life:
+	// more than 45 seconds while it ran without a reading, a reading that
+	// failed or came back unknown, or a runner this agent adopted rather than
+	// watched from its start. The controller never counts such a run as
+	// measured the new way.
+	Incomplete bool `json:"incomplete,omitempty"`
+	// Final says the runner's end has been judged: its container has ended,
+	// or this agent removed it, and the coverage up to that end is in
+	// Incomplete. Only a final verdict lets the controller count the run as
+	// measured the new way; an earlier report, however good, may yet be
+	// followed by a gap. Additive: an older agent never sends it, and its
+	// runs never count.
+	Final bool `json:"final,omitempty"`
+}

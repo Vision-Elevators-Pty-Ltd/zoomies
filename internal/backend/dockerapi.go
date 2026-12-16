@@ -512,7 +512,19 @@ type HostConfig struct {
 	ShmSize        int64             `json:"ShmSize,omitempty"`
 	Tmpfs          map[string]string `json:"Tmpfs,omitempty"`
 	Mounts         []Mount           `json:"Mounts,omitempty"`
+	Devices        []DeviceMapping   `json:"Devices,omitempty"`
 	RestartPolicy  RestartPolicy     `json:"RestartPolicy"`
+	// CgroupParent is the slice a shared-limit docker-in-docker pair is
+	// created under (see sharedlimit.go). Empty leaves the daemon's default.
+	CgroupParent string `json:"CgroupParent,omitempty"`
+}
+
+// DeviceMapping is one entry of HostConfig.Devices: a host device node made
+// available inside the container.
+type DeviceMapping struct {
+	PathOnHost        string `json:"PathOnHost"`
+	PathInContainer   string `json:"PathInContainer"`
+	CgroupPermissions string `json:"CgroupPermissions"`
 }
 
 // Mount is one entry of HostConfig.Mounts. The agent uses it for one thing: an
@@ -909,6 +921,52 @@ type UpdateConfig struct {
 // and neither is a throttle.
 func (c *APIClient) ContainerUpdate(ctx context.Context, id string, cfg UpdateConfig) error {
 	return c.do(ctx, http.MethodPost, "/containers/"+id+"/update", nil, cfg, nil)
+}
+
+// RunnerWorkerPresent requests process names and PIDs: arguments can carry secrets.
+// Docker needs the PID column to identify the container's processes. A bounded,
+// recognised process table is required before absence is trusted.
+func (c *APIClient) RunnerWorkerPresent(ctx context.Context, id string) (bool, error) {
+	resp, err := c.doRaw(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/top", url.Values{"ps_args": {"-eo pid,comm"}}, nil, nil, false)
+	if err != nil {
+		return false, errors.New("docker api: cannot inspect runner process names")
+	}
+	defer resp.Body.Close()
+	// Only a complete answer can prove absence. doRaw lets every status below
+	// 400 through, so a 206 (or any response describing itself as a range)
+	// would otherwise be read as the whole table, and a subset that leaves out
+	// the Worker's row looks exactly like a runner with no Worker.
+	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Range")) > 0 {
+		return false, errors.New("docker api: runner process table is not a complete response")
+	}
+	const limit = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		return false, errors.New("docker api: runner process table is unreadable or too large")
+	}
+	var table struct {
+		Titles    []string   `json:"Titles"`
+		Processes [][]string `json:"Processes"`
+	}
+	if err := json.Unmarshal(raw, &table); err != nil || len(table.Titles) != 2 ||
+		!strings.EqualFold(strings.TrimSpace(table.Titles[0]), "PID") ||
+		!strings.EqualFold(strings.TrimSpace(table.Titles[1]), "COMMAND") || len(table.Processes) == 0 {
+		return false, errors.New("docker api: runner process table has an unrecognised shape")
+	}
+	present := false
+	for _, row := range table.Processes {
+		if len(row) != 2 || strings.TrimSpace(row[1]) == "" || strings.ContainsAny(strings.TrimSpace(row[1]), " /\t\r\n") {
+			return false, errors.New("docker api: runner process table has an incomplete row")
+		}
+		pid, err := strconv.ParseUint(strings.TrimSpace(row[0]), 10, 32)
+		if err != nil || pid == 0 {
+			return false, errors.New("docker api: runner process table has an invalid PID")
+		}
+		if strings.TrimSpace(row[1]) == "Runner.Worker" {
+			present = true
+		}
+	}
+	return present, nil
 }
 
 // ContainerInspect returns the full state of one container.
@@ -1429,7 +1487,60 @@ func (s statsJSON) sample() StatsSample {
 		mem -= v
 	}
 	out.MemoryBytes = int64(mem)
+	out.WorkingSetBytes = WorkingSetOf(s.MemoryStats.Usage, s.MemoryStats.Stats)
 	return out
+}
+
+// WorkingSetOf is a cgroup's working set from its usage and its memory.stat, as
+// a Docker engine reports them: the usage less all of its file cache on the
+// LRU lists (active_file and inactive_file) and its reclaimable slab, with the
+// dirty and writeback file pages put back, because those cannot be dropped
+// without writing them out first. It is what is left when the kernel has
+// reclaimed everything it can without killing anything:
+//
+//   - anonymous memory, the processes' own;
+//   - shmem, which is /dev/shm and every tmpfs (a pool's in-memory work
+//     folder, a daemon's image store in memory). Shmem pages are swap-backed
+//     and live on the anon LRU lists, not the file ones, so nothing here
+//     subtracts them;
+//   - unevictable pages, kernel stacks, page tables, unreclaimable slab and
+//     socket buffers.
+//
+// Docker's own figure, and MemoryBytes, subtracts inactive_file only. That
+// is enough for a container that read a file once, and not for a build,
+// which reads its sources and toolchain again and again and moves them to
+// the active list. The keys are the same for a rootful and a rootless engine
+// on cgroup v2. Zero, meaning unknown, unless the map is positively cgroup
+// v2's (cgroupV2Stats), and never more than the usage.
+func WorkingSetOf(usage uint64, stats map[string]uint64) int64 {
+	if usage == 0 || !cgroupV2Stats(stats) {
+		return 0
+	}
+	active, inactive := stats["active_file"], stats["inactive_file"]
+	drop := active + inactive + stats["slab_reclaimable"]
+	keep := stats["file_dirty"] + stats["file_writeback"]
+	ws := int64(usage) - int64(drop) + int64(keep)
+	return min(max(ws, 0), int64(usage))
+}
+
+// cgroupV2Stats reports whether a Docker memory.stat map is cgroup v2's. A v1
+// map has active_file and inactive_file too, with its dirty pages under
+// "dirty" and "writeback" and hierarchical totals under total_*, so the file
+// lists alone prove nothing: read as v2, a v1 map's dirty pages would never be
+// added back. v2 is recognised by keys v1 never has (anon, file, file_dirty,
+// file_writeback, slab_reclaimable) and the absence of every total_* key.
+func cgroupV2Stats(stats map[string]uint64) bool {
+	for _, k := range []string{"anon", "file", "active_file", "inactive_file", "file_dirty", "file_writeback", "slab_reclaimable"} {
+		if _, ok := stats[k]; !ok {
+			return false
+		}
+	}
+	for k := range stats {
+		if strings.HasPrefix(k, "total_") {
+			return false
+		}
+	}
+	return true
 }
 
 // splitImageRef separates an image reference into the name the API wants in

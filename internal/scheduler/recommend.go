@@ -62,7 +62,7 @@ func AskOf(pools []*store.Pool, fleetCPUs float64, fleetMemoryMB int64) RunnerAs
 		// own limits for each; a pool that leaves its size to the host, or
 		// makes a typed figure the pair's (pair_size), puts the pair in one
 		// slot between them and asks for no more than anybody else.
-		cpuPerContainer, memoryPerContainer := p.TypedCPUPerContainer(), p.TypedMemoryPerContainer()
+		cpuPerContainer, memoryPerContainer := p.TypedCPUPerContainer() && !p.SharesPairLimit(nil), p.TypedMemoryPerContainer() && !p.SharesPairLimit(nil)
 		anyPair = anyPair || cpuPerContainer || memoryPerContainer
 		wantCPUs, wantMemory := p.Resources.CPUs, p.Resources.MemoryMB
 		if cpuPerContainer {

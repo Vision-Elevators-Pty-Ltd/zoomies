@@ -221,6 +221,17 @@ type HostView struct {
 	AllocatableCPUs     float64 `json:"allocatable_cpus,omitempty"`
 	AllocatableMemoryMB int64   `json:"allocatable_memory_mb,omitempty"`
 	AllocatableDiskMB   int64   `json:"allocatable_disk_mb,omitempty"`
+	// BookingMemoryMB is the memory the scheduler may book on this host, its
+	// allocatable memory times MemoryOvercommitPercent
+	// (scheduler.memory_overcommit_percent). It equals AllocatableMemoryMB at
+	// 100. Only the booking reads it: a runner still starts only where its
+	// size and the reserve are measured free on the real machine.
+	BookingMemoryMB         int64 `json:"booking_memory_mb,omitempty"`
+	MemoryOvercommitPercent int   `json:"memory_overcommit_percent,omitempty"`
+	// BookingCPUs and CPUOvercommitPercent are the same for CPU
+	// (scheduler.cpu_overcommit_percent): AllocatableCPUs times the overcommit.
+	BookingCPUs          float64 `json:"booking_cpus,omitempty"`
+	CPUOvercommitPercent int     `json:"cpu_overcommit_percent,omitempty"`
 	// ReservedCPUs and ReservedMemoryMB are what the runners already on this
 	// host have promised away, as of the last scheduling pass and from the
 	// snapshot that pass decided on. Disk is deliberately absent: free disk is
@@ -237,6 +248,12 @@ type HostView struct {
 	// once while its CPU is under pressure (scheduler.starts_under_pressure), so
 	// a page that explains the rule says the figure the scheduler uses.
 	StartsUnderPressure int `json:"starts_under_pressure"`
+	// MemoryBooking is how the last pass's overcommitted memory ledger saw
+	// this host: what its runners are booked for (by job history, under
+	// scheduler.memory_booking=history) against their sizes, and the machine
+	// (scheduler.machine_label) whose one ceiling they count against with the
+	// other agents there. Absent with memory overcommit off.
+	MemoryBooking *scheduler.HostBooking `json:"memory_booking,omitempty"`
 	// ResourcesKnown is whether this host has reported what machine it is at
 	// all. An agent too old to say is placed by slots alone, which is what
 	// keeps an upgrade from emptying a fleet -- and the page has to say so,
@@ -406,6 +423,10 @@ func (c *Controller) HostView(h *store.Host) HostView {
 	out.AllocatableCPUs = alloc.CPUs
 	out.AllocatableMemoryMB = alloc.MemoryMB
 	out.AllocatableDiskMB = alloc.DiskMB
+	out.MemoryOvercommitPercent = max(c.cfg().Scheduler.MemoryOvercommitPercent, 100)
+	out.BookingMemoryMB = scheduler.BookingMemoryMB(h, out.MemoryOvercommitPercent)
+	out.CPUOvercommitPercent = max(c.cfg().Scheduler.CPUOvercommitPercent, 100)
+	out.BookingCPUs = scheduler.BookingCPUs(h, out.CPUOvercommitPercent)
 	out.ResourcesKnown = alloc.CPUsKnown || alloc.MemoryKnown || alloc.DiskKnown
 	out.StartsUnderPressure = max(c.cfg().Scheduler.StartsUnderPressure, 1)
 	if res, ok := c.reservedOn(h.ID); ok {
@@ -413,6 +434,7 @@ func (c *Controller) HostView(h *store.Host) HostView {
 		out.ReservedMemoryMB = res.MemoryMB
 		out.ReservedKnown = true
 	}
+	out.MemoryBooking = c.bookingOn(h.ID)
 	if len(h.BackendInfo) > 0 {
 		out.BackendInfo = make([]BackendInfoView, 0, len(h.BackendInfo))
 		for _, b := range h.BackendInfo {
@@ -967,6 +989,10 @@ type RunnerRenderer struct {
 	pools map[string]*store.Pool
 	hosts map[string]*store.Host
 	jobs  map[string]*store.Job
+	// needs is what the last pass found each runner's job needs, for the
+	// memory a runner is raised to for its job's history (see
+	// Controller.runnerNeeds); nil with scheduler.history_raise off.
+	needs map[string]int64
 }
 
 // RunnerRenderer builds the index a page of runners is rendered from.
@@ -979,7 +1005,7 @@ func (c *Controller) RunnerRenderer(ctx context.Context, runners []*store.Runner
 	if err != nil {
 		return nil, fmt.Errorf("listing hosts: %w", err)
 	}
-	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}}
+	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds()}
 	for _, p := range pools {
 		v.pools[p.ID] = p
 	}
@@ -1009,14 +1035,17 @@ func (c *Controller) RunnerRenderer(ctx context.Context, runners []*store.Runner
 
 // View renders one runner.
 func (v *RunnerRenderer) View(r *store.Runner) RunnerView {
-	return runnerView(r, v.pools[r.PoolID], v.hosts[r.HostID], v.jobs[r.CurrentJobID])
+	return runnerView(r, v.pools[r.PoolID], v.hosts[r.HostID], v.jobs[r.CurrentJobID], v.needs[r.ID])
 }
 
 // runnerView renders one runner from the rows that name it: its pool, its host
 // and, when it is busy, the job it is executing. It is RunnerRenderer.View
 // for a caller that holds one runner's rows already, which is what a detail
 // route is; the renderer's maps are the same three rows for a whole page.
-func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.Job) RunnerView {
+//
+// needMB is what the runner's job is known to need where that is above what the
+// runner was created with (scheduler.history_raise), and zero otherwise.
+func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.Job, needMB int64) RunnerView {
 	poolName, hostName := "", ""
 	if pool != nil {
 		poolName = pool.Name
@@ -1052,7 +1081,7 @@ func runnerView(r *store.Runner, pool *store.Pool, host *store.Host, job *store.
 		AllocatedMemoryMB:     r.AllocatedMemoryMB,
 		AllocationSource:      r.AllocationSource,
 		CPUResource:           cpuResourceView(r, pool, host),
-		MemoryResource:        memoryResourceView(r, pool, host),
+		MemoryResource:        memoryResourceViewFor(r, pool, host, needMB),
 		Scratch:               scratchView(r),
 		CreatedAt:             r.CreatedAt,
 		CreateTaskIssuedAt:    r.CreateTaskIssuedAt,
@@ -1103,7 +1132,7 @@ func (c *Controller) RunnerViewIn(ctx context.Context, run *store.Runner, host *
 		}
 		job = j
 	}
-	return runnerView(run, pool, host, job), nil
+	return runnerView(run, pool, host, job, c.historyNeeds()[run.ID]), nil
 }
 
 func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResourceView {
@@ -1112,7 +1141,7 @@ func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResource
 	}
 	guaranteed := r.AllocatedCPUs
 	p = p.AsCreated(r)
-	if p.DockerMode == store.DockerDinD && !p.Resources.SplitsTypedCPU() && (r.AllocationSource == store.AllocationFromPool ||
+	if p.DockerMode == store.DockerDinD && !p.SharesPairLimit(h) && !p.Resources.SplitsTypedCPU() && (r.AllocationSource == store.AllocationFromPool ||
 		((r.AllocationSource == store.AllocationReduced || r.AllocationSource == store.AllocationHistory) && p.Resources.CPUs > 0)) {
 		// A fixed DinD allocation is per container and the host ledger charges
 		// both halves. An automatic allocation -- reduced or not -- is already
@@ -1168,7 +1197,7 @@ func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResource
 // rather than two list queries, because a reconcile pass publishes one event
 // per runner it touched and the fleet may be large.
 func (c *Controller) runnerView(ctx context.Context, r *store.Runner) RunnerView {
-	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}}
+	v := &RunnerRenderer{pools: map[string]*store.Pool{}, hosts: map[string]*store.Host{}, jobs: map[string]*store.Job{}, needs: c.historyNeeds()}
 	if p, err := c.st.GetPool(ctx, r.PoolID); err == nil {
 		v.pools[p.ID] = p
 	}

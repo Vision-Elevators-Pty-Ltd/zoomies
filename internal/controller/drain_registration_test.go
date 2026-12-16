@@ -58,7 +58,7 @@ func TestADrainIsRefusedWhenGitHubHasGivenTheRunnerAJobNothingHereHasSeen(t *tes
 	if after.State != store.RunnerIdle {
 		t.Fatalf("runner = %s, want it left idle for the next sweep to find its job", after.State)
 	}
-	if h.hasTaskOfKind(host.ID, agent.TaskStopRunner) {
+	if h.hasTaskOfKind(host.ID, agent.TaskStopRunner) || h.hasTaskOfKind(host.ID, agent.TaskStopIdleRunner) {
 		t.Fatal("a stop was sent to a runner GitHub says is running a job")
 	}
 	if !h.registered(after.Name) {
@@ -77,10 +77,10 @@ func TestADrainThatGoesAheadLeavesNoRegistrationToAssignAJobTo(t *testing.T) {
 	if h.registered(after.Name) {
 		t.Fatal("the runner was stopped while GitHub could still assign it a job")
 	}
-	if after.State != store.RunnerDraining {
-		t.Fatalf("runner = %s, want it draining", after.State)
+	if after.State != store.RunnerIdle {
+		t.Fatalf("runner = %s, want it booked until an actual exit", after.State)
 	}
-	if !h.hasTaskOfKind(host.ID, agent.TaskStopRunner) {
+	if !h.hasTaskOfKind(host.ID, agent.TaskStopIdleRunner) {
 		t.Fatal("nothing was asked to stop the drained runner")
 	}
 }
@@ -96,7 +96,7 @@ func TestADrainWaitsWhenGitHubCannotBeAsked(t *testing.T) {
 	if after.State != store.RunnerIdle {
 		t.Fatalf("runner = %s, want it left idle until GitHub answers", after.State)
 	}
-	if h.hasTaskOfKind(host.ID, agent.TaskStopRunner) {
+	if h.hasTaskOfKind(host.ID, agent.TaskStopRunner) || h.hasTaskOfKind(host.ID, agent.TaskStopIdleRunner) {
 		t.Fatal("a stop was sent to a runner whose registration could not be withdrawn")
 	}
 	if !h.registered(after.Name) {
@@ -158,7 +158,7 @@ func TestAPassWithdrawsOnlyAFewRegistrationsAndLeavesTheRestForTheNext(t *testin
 	draining := func() int {
 		n := 0
 		for _, id := range ids {
-			if h.runnerByID(t, id).State == store.RunnerDraining {
+			if h.c.queues.get(host.ID).outstanding(agent.Task{Kind: agent.TaskStopIdleRunner, RunnerID: id}) {
 				n++
 			}
 		}
@@ -441,5 +441,55 @@ func TestAJobADrainedRunnerTakesAfterTheDrainGetsAGraceOfItsOwn(t *testing.T) {
 	h.c.finishDrainsAfterJobs(h.ctx)
 	if !h.hasTaskOfKind(host.ID, agent.TaskStopRunner) {
 		t.Fatal("the later job outlasted its own grace and was never stopped")
+	}
+}
+
+// An idle stop is refused for a host whose agent has no Worker guard before
+// GitHub is asked anything, so the refusal must not spend the pass's
+// withdrawal budget. Otherwise a handful of idle runners on not-yet-upgraded
+// agents, decided again every pass, would leave no budget for a guarded
+// host's drain after them, and that drain would never be issued.
+func TestRefusedLegacyIdleDrainsDoNotStarveAGuardedHostsDrain(t *testing.T) {
+	h := newHarness(t)
+	_, pool, oldHost := h.fleet()
+	oldHost.Features = nil
+	if err := h.st.SetHostReported(h.ctx, oldHost); err != nil {
+		t.Fatal(err)
+	}
+	guarded := h.host("guarded-emulator")
+	var actions []scheduler.Action
+	legacy := make([]*store.Runner, 0, maxWithdrawalsPerPass)
+	for range maxWithdrawalsPerPass {
+		r := h.runnerRow(pool, oldHost, store.RunnerIdle)
+		h.gh.AddRunner(r.Name, pool.Labels)
+		legacy = append(legacy, r)
+		actions = append(actions, scheduler.Action{Kind: scheduler.ActionDrain, PoolID: pool.ID, RunnerID: r.ID, Reason: "idle surplus"})
+	}
+	target := h.runnerRow(pool, guarded, store.RunnerIdle)
+	h.gh.AddRunner(target.Name, pool.Labels)
+	actions = append(actions, scheduler.Action{Kind: scheduler.ActionDrain, PoolID: pool.ID, RunnerID: target.ID, Reason: "idle surplus"})
+
+	snap, err := h.c.snapshot(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.c.apply(h.ctx, snap, scheduler.Plan{Actions: actions})
+
+	if !h.c.queues.get(guarded.ID).outstanding(agent.Task{Kind: agent.TaskStopIdleRunner, RunnerID: target.ID}) {
+		t.Fatal("refused idle drains on an unguarded host spent the pass's budget and starved the guarded host's drain")
+	}
+	if h.registered(target.Name) {
+		t.Fatal("the guarded runner was asked to stop while GitHub could still assign it a job")
+	}
+	if tasks := h.tasksFor(oldHost.ID); len(tasks) != 0 {
+		t.Fatalf("the unguarded host was given tasks: %+v", tasks)
+	}
+	for _, r := range legacy {
+		if !h.registered(r.Name) {
+			t.Fatalf("the registration of %s was withdrawn although its host cannot guard the stop", r.Name)
+		}
+		if got := h.runnerByID(t, r.ID); got.State != store.RunnerIdle {
+			t.Fatalf("runner %s = %s, want it left idle", r.Name, got.State)
+		}
 	}
 }

@@ -18,8 +18,8 @@ on:
       runner:
         description: "Where to build. github is the escape hatch from a single vendor, and from the fleet: nothing in the run waits on either."
         type: choice
-        default: blacksmith
-        options: [blacksmith, github]
+        default: zoomies
+        options: [zoomies, github]
 
 # Nothing by default. Each job asks for what it needs and no more: only the
 # binaries job writes a release, and only the image jobs write packages, so
@@ -60,7 +60,7 @@ jobs:
           # The published release's tag, or the explicit recovery tag when this
           # workflow is dispatched by hand.
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
-          RUNNER: ${{ inputs.runner || 'blacksmith' }}
+          RUNNER: ${{ inputs.runner || 'zoomies' }}
         # bash, not the runner's default, for the regular expression below.
         shell: bash
         run: |
@@ -105,7 +105,7 @@ jobs:
           if [ "$RUNNER" = "github" ]; then
             echo "runs-on=ubuntu-latest" >> "$GITHUB_OUTPUT"
           else
-            echo "runs-on=blacksmith-4vcpu-ubuntu-2404" >> "$GITHUB_OUTPUT"
+            echo "runs-on=zoomies-linux-x64" >> "$GITHUB_OUTPUT"
           fi
 
       # A published release event has to be allowed to attach the generated
@@ -242,26 +242,12 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    env:
-      BLACKSMITH: ${{ needs.setup.outputs.runs-on != 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: "${{ needs.setup.outputs.tag }}" }
 
-      # Two builders, one of which runs. The vendor's is the fast path and the
-      # standard one is the escape hatch: a release must not be impossible
-      # because a runner vendor is having a bad day. Only the setup differs --
-      # both leave a buildx builder that the same build step drives.
-      - name: Set up the builder (Blacksmith)
-        if: env.BLACKSMITH == 'true'
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
-        with:
-          # The same key as ci.yml's controller image on purpose: a tagged build
-          # should reuse the layers main has already built rather than start cold.
-          cache-key: deploy/Dockerfile
-          nofallback: true
-      - name: Set up the builder (GitHub-hosted)
-        if: env.BLACKSMITH != 'true'
+      # Use the same standard builder on Zoomies and GitHub-hosted recovery runs.
+      - name: Set up the builder
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -324,32 +310,8 @@ jobs:
             echo "$REF is a prerelease, so :latest was left where it is." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # The build is written twice rather than once with a swapped action,
-      # because the path that works today has to stay byte for byte what it
-      # was: this workflow only ever runs on a tag, so CI cannot tell anybody
-      # it has been broken until the moment somebody needs a release.
+      # Both runner choices use the same build arguments and provenance steps.
       - id: build
-        if: env.BLACKSMITH == 'true'
-        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
-        with:
-          context: .
-          file: deploy/Dockerfile
-          target: controller
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            RUNNER_IMAGE_TAG=${{ needs.setup.outputs.tag }}
-            VERSION=${{ needs.setup.outputs.version }}
-            COMMIT=${{ github.sha }}
-            DATE=${{ steps.release.outputs.date }}
-          tags: ${{ steps.tags.outputs.controller }}
-          annotations: |
-            index:org.opencontainers.image.description=Self-hosted GitHub Actions runner fleet controller
-            index:org.opencontainers.image.source=https://github.com/eyupio/zoomies
-            index:org.opencontainers.image.url=https://zoomies.sh
-            index:org.opencontainers.image.licenses=AGPL-3.0-only
-      - id: build-github
-        if: env.BLACKSMITH != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -374,34 +336,11 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/eyupio/zoomies
-          subject-digest: ${{ steps.build.outputs.digest || steps.build-github.outputs.digest }}
+          subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
-      # The agent image, on the same terms. Written twice for the same reason
-      # the controller's is: this workflow only ever runs on a tag, so nothing
-      # tells anybody it is broken until somebody needs a release.
+      # Build and attest the agent image on the same terms as the controller.
       - id: build-agent
-        if: env.BLACKSMITH == 'true'
-        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
-        with:
-          context: .
-          file: deploy/Dockerfile
-          target: agent
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            RUNNER_IMAGE_TAG=${{ needs.setup.outputs.tag }}
-            VERSION=${{ needs.setup.outputs.version }}
-            COMMIT=${{ github.sha }}
-            DATE=${{ steps.release.outputs.date }}
-          tags: ${{ steps.tags.outputs.agent }}
-          annotations: |
-            index:org.opencontainers.image.description=Zoomies agent: runs a runner fleet on one host for a controller
-            index:org.opencontainers.image.source=https://github.com/eyupio/zoomies
-            index:org.opencontainers.image.url=https://zoomies.sh
-            index:org.opencontainers.image.licenses=AGPL-3.0-only
-      - id: build-agent-github
-        if: env.BLACKSMITH != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -424,30 +363,10 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/eyupio/zoomies-agent
-          subject-digest: ${{ steps.build-agent.outputs.digest || steps.build-agent-github.outputs.digest }}
+          subject-digest: ${{ steps.build-agent.outputs.digest }}
           push-to-registry: true
 
       - id: build-gitworker
-        if: env.BLACKSMITH == 'true'
-        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
-        with:
-          context: .
-          file: deploy/Dockerfile
-          target: gitworker
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            VERSION=${{ needs.setup.outputs.version }}
-            COMMIT=${{ github.sha }}
-            DATE=${{ steps.release.outputs.date }}
-          tags: ${{ steps.tags.outputs.gitworker }}
-          annotations: |
-            index:org.opencontainers.image.description=Zoomies Git worker: the bounded merge that conflict repair runs, holding no credentials
-            index:org.opencontainers.image.source=https://github.com/eyupio/zoomies
-            index:org.opencontainers.image.url=https://zoomies.sh
-            index:org.opencontainers.image.licenses=AGPL-3.0-only
-      - id: build-gitworker-github
-        if: env.BLACKSMITH != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -469,7 +388,7 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/eyupio/zoomies-git
-          subject-digest: ${{ steps.build-gitworker.outputs.digest || steps.build-gitworker-github.outputs.digest }}
+          subject-digest: ${{ steps.build-gitworker.outputs.digest }}
           push-to-registry: true
 
   # One job per operating system in internal/naming's catalogue and per
@@ -493,8 +412,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    env:
-      BLACKSMITH: ${{ matrix.arch != 'arm64' && needs.setup.outputs.runs-on != 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -521,14 +438,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: "${{ needs.setup.outputs.tag }}" }
 
-      - name: Set up the builder (Blacksmith)
-        if: env.BLACKSMITH == 'true'
-        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
-        with:
-          cache-key: deploy/Dockerfile.runner-${{ matrix.tag }}
-          nofallback: true
-      - name: Set up the builder (GitHub-hosted)
-        if: env.BLACKSMITH != 'true'
+      - name: Set up the builder
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -590,24 +500,6 @@ jobs:
           done
 
       - id: runner
-        if: env.BLACKSMITH == 'true'
-        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
-        with:
-          context: .
-          file: deploy/Dockerfile.runner
-          target: runner
-          platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=ghcr.io/eyupio/zoomies-runner,push-by-digest=true,name-canonical=true,push=true
-          build-args: |
-            BASE=${{ matrix.base }}
-            OS_FAMILY=${{ matrix.family }}
-            OS_ID=${{ matrix.os }}
-            OS_VERSION=${{ matrix.version }}
-            VERSION=${{ needs.setup.outputs.version }}
-            COMMIT=${{ github.sha }}
-            DATE=${{ steps.release.outputs.date }}
-      - id: runner-github
-        if: env.BLACKSMITH != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -628,24 +520,6 @@ jobs:
       # whose docker_mode gives jobs a daemon to talk to. It shares every layer
       # below the client, so the second build is cheap.
       - id: runner-docker
-        if: env.BLACKSMITH == 'true'
-        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
-        with:
-          context: .
-          file: deploy/Dockerfile.runner
-          target: runner-docker
-          platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=ghcr.io/eyupio/zoomies-runner-docker,push-by-digest=true,name-canonical=true,push=true
-          build-args: |
-            BASE=${{ matrix.base }}
-            OS_FAMILY=${{ matrix.family }}
-            OS_ID=${{ matrix.os }}
-            OS_VERSION=${{ matrix.version }}
-            VERSION=${{ needs.setup.outputs.version }}
-            COMMIT=${{ github.sha }}
-            DATE=${{ steps.release.outputs.date }}
-      - id: runner-docker-github
-        if: env.BLACKSMITH != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -665,24 +539,7 @@ jobs:
       # runner-docker plus the language toolchains, for the catalogue's Full
       # rows. Everything beneath the toolchains is the build above.
       - id: runner-full
-        if: matrix.full && env.BLACKSMITH == 'true'
-        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2.3.0
-        with:
-          context: .
-          file: deploy/Dockerfile.runner
-          target: runner-full
-          platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=ghcr.io/eyupio/zoomies-runner-full,push-by-digest=true,name-canonical=true,push=true
-          build-args: |
-            BASE=${{ matrix.base }}
-            OS_FAMILY=${{ matrix.family }}
-            OS_ID=${{ matrix.os }}
-            OS_VERSION=${{ matrix.version }}
-            VERSION=${{ needs.setup.outputs.version }}
-            COMMIT=${{ github.sha }}
-            DATE=${{ steps.release.outputs.date }}
-      - id: runner-full-github
-        if: matrix.full && env.BLACKSMITH != 'true'
+        if: matrix.full
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -709,9 +566,9 @@ jobs:
           OS_VERSION: ${{ matrix.version }}
           ARCH: ${{ matrix.arch }}
           IS_FULL: ${{ matrix.full && 'true' || 'false' }}
-          RUNNER_DIGEST: ${{ steps.runner.outputs.digest || steps.runner-github.outputs.digest }}
-          RUNNER_DOCKER_DIGEST: ${{ steps.runner-docker.outputs.digest || steps.runner-docker-github.outputs.digest }}
-          RUNNER_FULL_DIGEST: ${{ steps.runner-full.outputs.digest || steps.runner-full-github.outputs.digest }}
+          RUNNER_DIGEST: ${{ steps.runner.outputs.digest }}
+          RUNNER_DOCKER_DIGEST: ${{ steps.runner-docker.outputs.digest }}
+          RUNNER_FULL_DIGEST: ${{ steps.runner-full.outputs.digest }}
         run: |
           set -eu
           runner="ghcr.io/eyupio/zoomies-runner@$RUNNER_DIGEST"
@@ -731,9 +588,9 @@ jobs:
           TAG: ${{ matrix.tag }}
           ARCH: ${{ matrix.arch }}
           IS_FULL: ${{ matrix.full && 'true' || 'false' }}
-          RUNNER_DIGEST: ${{ steps.runner.outputs.digest || steps.runner-github.outputs.digest }}
-          RUNNER_DOCKER_DIGEST: ${{ steps.runner-docker.outputs.digest || steps.runner-docker-github.outputs.digest }}
-          RUNNER_FULL_DIGEST: ${{ steps.runner-full.outputs.digest || steps.runner-full-github.outputs.digest }}
+          RUNNER_DIGEST: ${{ steps.runner.outputs.digest }}
+          RUNNER_DOCKER_DIGEST: ${{ steps.runner-docker.outputs.digest }}
+          RUNNER_FULL_DIGEST: ${{ steps.runner-full.outputs.digest }}
         run: |
           set -eu
           test -n "$RUNNER_DIGEST" && test -n "$RUNNER_DOCKER_DIGEST"

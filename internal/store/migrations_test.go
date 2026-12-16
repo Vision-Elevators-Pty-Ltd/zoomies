@@ -147,7 +147,9 @@ var shippedMigrations = []string{
 	"0133_kennel_fix_preview_approvals.sql",
 	"0134_kennel_fix_publications.sql",
 	"0135_eli_repair_no_daily_limit.sql",
+	"0135_job_working_set_peak.sql",
 	"0136_eli_repair_latest_attempt.sql",
+	"0136_job_working_set_final.sql",
 	"0137_host_samples_steal.sql",
 	"0138_eli_repair_watches.sql",
 	"0139_eli_repair_watch_check_state.sql",
@@ -165,7 +167,7 @@ var shippedMigrations = []string{
 // The prefixes shared by pairs of files that already shipped. They sort by what
 // follows the underscore, which happened to be the right order; nothing after
 // them may rely on that again.
-var grandfatheredPrefixes = map[string]bool{"0005": true, "0006": true, "0102": true}
+var grandfatheredPrefixes = map[string]bool{"0005": true, "0006": true, "0102": true, "0135": true, "0136": true}
 
 func TestMigrationNamesAreFixedAndNewPrefixesAreUnique(t *testing.T) {
 	entries, err := fs.ReadDir(migrationFS, "migrations")

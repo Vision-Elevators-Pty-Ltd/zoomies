@@ -81,6 +81,15 @@ const MaxQuietHeartbeatInterval = HostUnhealthyAfter / 2
 // be told without being one.
 var euid = os.Geteuid
 
+// DefaultShmSizeMB is runners.shm_size_mb unset: 2 GB of /dev/shm in a runner
+// container, enough for a browser's shared memory.
+const DefaultShmSizeMB = 2048
+
+// MaxShmSizeMB is the largest /dev/shm a runner container may be given, for
+// the fleet or one pool: 64 GB. It is a ceiling on a tmpfs, not a
+// reservation, but a figure past any CI machine's memory is a typing mistake.
+const MaxShmSizeMB = 64 * 1024
+
 // MaxDockerWait is the longest runners.docker_wait the runner image accepts.
 // The entrypoint refuses anything past 3600 seconds, and a value it refuses
 // starts no runner.
@@ -363,6 +372,8 @@ func (c *Config) validateChoicesAndBounds(add func(Finding)) {
 			Fix:   "use a multiple from 1 to 8; 2 is the default and 1 never raises a runner above its share."})
 	}
 	c.refuseUnknownChoice(add, Finding{Code: "scheduler.elastic_cpu_history", Severity: SeverityError, Setting: "scheduler.elastic_cpu_history", Title: "unknown elastic CPU history mode"}, c.Scheduler.ElasticCPUHistory)
+	c.refuseUnknownChoice(add, Finding{Code: "scheduler.history_raise", Severity: SeverityError, Setting: "scheduler.history_raise", Title: "unknown history raise mode"}, c.Scheduler.HistoryRaise)
+	c.refuseUnknownChoice(add, Finding{Code: "scheduler.oldest_first", Severity: SeverityError, Setting: "scheduler.oldest_first", Title: "unknown oldest-first mode"}, c.Scheduler.OldestFirst)
 	// Read as the runtime reads it, trimmed and in lower case (Security.AutoApplyMode).
 	c.refuseUnknownChoice(add, Finding{Code: "security.auto_apply_remedies", Severity: SeverityError, Setting: "security.auto_apply_remedies", Title: "unknown automatic-apply mode"},
 		strings.ToLower(strings.TrimSpace(c.Security.AutoApplyRemedies)))
@@ -1005,6 +1016,13 @@ func (c *Config) validateAgent(add func(Finding)) {
 
 // validateRunners checks the runners' own settings, and the warning for running them as root.
 func (c *Config) validateRunners(add func(Finding)) {
+	if c.Runners.ShmSizeMB < 0 || c.Runners.ShmSizeMB > MaxShmSizeMB {
+		add(Finding{
+			Code: "runners.shm_size_mb", Severity: SeverityError, Setting: "runners.shm_size_mb",
+			Title: fmt.Sprintf("runners.shm_size_mb is %d, outside 0-%d", c.Runners.ShmSizeMB, MaxShmSizeMB),
+			Fix:   "use 2048 for room for a browser's shared memory, or 0 to leave Docker's 64 MB.",
+		})
+	}
 	if c.Runners.DockerWait < 0 || c.Runners.DockerWait > MaxDockerWait {
 		// The runner image refuses anything outside 1..3600 seconds with a
 		// configuration exit, so a value it would refuse is a fleet whose
@@ -1104,6 +1122,63 @@ func (c *Config) validateScheduler(add func(Finding)) {
 			Code: "scheduler.auto_rerun_limit", Severity: SeverityError, Setting: "scheduler.auto_rerun_limit",
 			Title: "auto_rerun_limit must be between 1 and 5",
 			Fix:   "use 1 to re-run a broken run once, or turn scheduler.auto_rerun off.",
+		})
+	}
+	if c.Scheduler.MemoryOvercommitPercent < 100 || c.Scheduler.MemoryOvercommitPercent > 1000 {
+		// Below 100 would book less than the machine, which the reserve already
+		// does with a name; past 1000 the booking says nothing about the machine.
+		// High values hand the decision to the measured check (real free memory,
+		// reserve) and the configured CPU hold - a fill-to-target mode.
+		add(Finding{
+			Code: "scheduler.memory_overcommit_percent", Severity: SeverityError, Setting: "scheduler.memory_overcommit_percent",
+			Title: "memory_overcommit_percent must be between 100 and 1000",
+			Fix:   "use 100 to book each host's memory once, or up to 1000 to let the measured check decide.",
+		})
+	} else if c.Scheduler.MemoryOvercommitPercent > 100 {
+		add(Finding{
+			Code: "scheduler.memory_overcommit_on", Severity: SeverityWarning, Setting: "scheduler.memory_overcommit_percent",
+			Title:  "hosts' memory is booked more than once",
+			Detail: fmt.Sprintf("the scheduler books up to %d%% of each host's allocatable memory. A runner still starts only where its size and the reserve are measured free, but runners already placed can grow into each other: if enough of them reach their limits at once, the kernel kills one.", c.Scheduler.MemoryOvercommitPercent),
+			Fix:    "set scheduler.memory_overcommit_percent back to 100 to book each host's memory once.",
+		})
+	}
+	c.refuseUnknownChoice(add, Finding{Code: "scheduler.memory_booking", Severity: SeverityError, Setting: "scheduler.memory_booking", Title: "unknown memory booking mode"}, c.Scheduler.MemoryBooking)
+	c.refuseUnknownChoice(add, Finding{Code: "scheduler.memory_admission", Severity: SeverityError, Setting: "scheduler.memory_admission", Title: "unknown memory admission mode"}, c.Scheduler.MemoryAdmission)
+	c.refuseUnknownChoice(add, Finding{Code: "scheduler.working_set_history", Severity: SeverityError, Setting: "scheduler.working_set_history", Title: "unknown working-set history mode"}, c.Scheduler.WorkingSetHistory)
+	c.refuseUnknownChoice(add, Finding{Code: "scheduler.working_set_sampling", Severity: SeverityError, Setting: "scheduler.working_set_sampling", Title: "unknown working-set sampling mode"}, c.Scheduler.WorkingSetSampling)
+	if c.Scheduler.MemoryBookingHeadroomPercent < 0 || c.Scheduler.MemoryBookingHeadroomPercent > 100 {
+		add(Finding{
+			Code: "scheduler.memory_booking_headroom_percent", Severity: SeverityError, Setting: "scheduler.memory_booking_headroom_percent",
+			Title: "memory_booking_headroom_percent must be between 0 and 100",
+			Fix:   "use 25 to book a runner a fourth more than its job's ninetieth-percentile peak.",
+		})
+	}
+	if c.Scheduler.StartChargePercent < 10 || c.Scheduler.StartChargePercent > 100 {
+		add(Finding{
+			Code: "scheduler.start_charge_percent", Severity: SeverityError, Setting: "scheduler.start_charge_percent",
+			Title: "start_charge_percent must be between 10 and 100",
+			Fix:   "use 100 to hold a starting runner's whole size against the host, or as little as 10.",
+		})
+	} else if c.Scheduler.StartChargePercent < 100 {
+		add(Finding{
+			Code: "scheduler.start_charge_reduced", Severity: SeverityWarning, Setting: "scheduler.start_charge_percent",
+			Title:  "starting runners are charged less than their size",
+			Detail: fmt.Sprintf("a runner that is still starting is held against its host's measured free memory and CPU at %d%% of its size, or what its job is known to need. Several started together can then reach more than the host has free once their jobs run.", c.Scheduler.StartChargePercent),
+			Fix:    "set scheduler.start_charge_percent back to 100 to charge each start its whole size.",
+		})
+	}
+	if c.Scheduler.CPUOvercommitPercent < 100 || c.Scheduler.CPUOvercommitPercent > 800 {
+		add(Finding{
+			Code: "scheduler.cpu_overcommit_percent", Severity: SeverityError, Setting: "scheduler.cpu_overcommit_percent",
+			Title: "cpu_overcommit_percent must be between 100 and 800",
+			Fix:   "use 100 to book each host's CPUs once, or up to 800 to let the configured CPU hold decide.",
+		})
+	} else if c.Scheduler.CPUOvercommitPercent > 100 {
+		add(Finding{
+			Code: "scheduler.cpu_overcommit_on", Severity: SeverityWarning, Setting: "scheduler.cpu_overcommit_percent",
+			Title:  "hosts' CPUs are booked more than once",
+			Detail: fmt.Sprintf("the scheduler books up to %d%% of each host's allocatable CPU. Each runner keeps its own quota and new starts are held at scheduler.cpu_paced_percent, but runners already placed share the cores when they are busy at once, and each job runs slower than its size says.", c.Scheduler.CPUOvercommitPercent),
+			Fix:    "set scheduler.cpu_overcommit_percent back to 100 to book each host's CPUs once.",
 		})
 	}
 	// A runner's start is bounded three times over, and this is the only one

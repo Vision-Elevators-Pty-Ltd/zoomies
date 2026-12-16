@@ -54,7 +54,7 @@ func TestThePairSizedFiguresOfARunnerCountItsTypedSizeOnce(t *testing.T) {
 				t.Errorf("cpuResourceView = %+v; want a guarantee of %g CPUs", view, tc.guaranteed)
 			}
 
-			if got, ok := scheduler.LaunchedMemoryMB(p, r); !ok || got != tc.launched {
+			if got, ok := scheduler.LaunchedMemoryMB(p, nil, r); !ok || got != tc.launched {
 				t.Errorf("LaunchedMemoryMB = %d, %v; want %d", got, ok, tc.launched)
 			}
 

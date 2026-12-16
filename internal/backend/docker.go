@@ -415,6 +415,9 @@ type DockerBackend struct {
 	// Podman embeds this backend and inherits it.
 	abandonedMu sync.Mutex
 	abandoned   map[string]time.Time
+	// sharedSlices is the slice manager a shared-limit pair is limited through.
+	// Nil finds it from the daemon on each create (defaultSlices); a test sets it.
+	sharedSlices sliceLimiter
 }
 
 var _ Backend = (*DockerBackend)(nil)
@@ -704,6 +707,12 @@ type containerOptions struct {
 	// sidecar is not to be given it (see registryMirrorFor). It is only used
 	// when building a sidecar config.
 	RegistryMirrorURL string
+	// SharedSlice is the systemd slice a shared-limit docker-in-docker pair is
+	// created under, both halves of it; empty for every other runner.
+	SharedSlice string
+	// DeviceGroups are the supplementary groups, as the daemon names them,
+	// the runner needs to open the spec's devices (devices.go).
+	DeviceGroups []string
 }
 
 // extraCABind is the read-only mount for the extra CA bundle. The Podman
@@ -759,6 +768,25 @@ func pairLimits(spec Spec) (runner, daemon store.Resources) {
 // which records the runner's own half and must not work it out a second way.
 func PairLimits(spec Spec) (runner, daemon store.Resources) { return pairLimits(spec) }
 
+// runnerShmBytes is the runner container's /dev/shm in bytes: shmMB, held to
+// the runner's memory limit (limitMB, zero for none) because a tmpfs's pages
+// are charged to the container that writes them, so more than the limit could
+// never be used. Zero leaves the engine's default, 64 MB.
+//
+// Docker's 64 MB is too little for Chromium, which keeps its shared memory
+// there: it falls back to /tmp on disk, and a Playwright screenshot taken in
+// the runner container itself came back empty. Only the pages a job writes
+// are used, so a large size costs nothing a job does not use.
+func runnerShmBytes(shmMB, limitMB int64) int64 {
+	if shmMB <= 0 {
+		return 0
+	}
+	if limitMB > 0 {
+		shmMB = min(shmMB, limitMB)
+	}
+	return shmMB << 20
+}
+
 func buildRunnerConfig(spec Spec, fl flavor, o containerOptions) ContainerCreateRequest {
 	labels := spec.Labels(o.Now)
 	labels[LabelRole] = roleRunner
@@ -778,6 +806,9 @@ func buildRunnerConfig(spec Spec, fl flavor, o containerOptions) ContainerCreate
 		runnerRes, _ = pairLimits(spec)
 	}
 	stampResourceLabels(labels, spec, runnerRes)
+	if o.SharedSlice != "" {
+		labels[LabelSharedSlice] = o.SharedSlice
+	}
 
 	cfg := ContainerCreateRequest{
 		Image: spec.Image,
@@ -820,6 +851,7 @@ func buildRunnerConfig(spec Spec, fl flavor, o containerOptions) ContainerCreate
 	}
 
 	hc := cfg.HostConfig
+	hc.CgroupParent = o.SharedSlice
 	res := runnerRes
 	if res.CPUs > 0 {
 		hc.NanoCPUs = nanoCPUs(res.CPUs)
@@ -841,6 +873,9 @@ func buildRunnerConfig(spec Spec, fl flavor, o containerOptions) ContainerCreate
 	if o.VolumesFrom != "" {
 		hc.VolumesFrom = []string{o.VolumesFrom}
 	}
+	hc.ShmSize = runnerShmBytes(spec.ShmSizeMB, res.MemoryMB)
+	hc.Devices = deviceMappings(spec.Devices)
+	hc.GroupAdd = append(hc.GroupAdd, o.DeviceGroups...)
 
 	if o.HostSocket != "" {
 		// No relabel suffix here. ":z" relabels the *source*, and the source
@@ -1028,6 +1063,9 @@ func buildDinDConfig(spec Spec, fl flavor, o containerOptions) ContainerCreateRe
 	labels[LabelName] = dindName(spec.Name)
 	_, daemonRes := pairLimits(spec)
 	stampResourceLabels(labels, spec, daemonRes)
+	if o.SharedSlice != "" {
+		labels[LabelSharedSlice] = o.SharedSlice
+	}
 
 	cfg := ContainerCreateRequest{
 		Image: o.DinDImage,
@@ -1054,6 +1092,9 @@ func buildDinDConfig(spec Spec, fl flavor, o containerOptions) ContainerCreateRe
 	// not the runner, so a pool's memory, CPU and pids limits are worth nothing
 	// unless they bind the sidecar too.
 	hc := cfg.HostConfig
+	// A shared limit is this slice: the sidecar and the runner beside it are
+	// held to the pool's size between them, and each still to it on its own.
+	hc.CgroupParent = o.SharedSlice
 	res := daemonRes
 	if res.CPUs > 0 {
 		hc.NanoCPUs = nanoCPUs(res.CPUs)
@@ -1345,10 +1386,8 @@ func (b *DockerBackend) MemoryUsage(ctx context.Context, container string) (Memo
 		}
 		return MemoryReading{}, fmt.Errorf("backend: reading the memory of container %s: %w", shortID(container), err)
 	}
-	// The guard looks at a busy container every second, which is as close to a
-	// kill as anything in the agent gets, so the kernel's count is read here.
 	b.noteOOMKills(ctx, container)
-	return MemoryReading{UsageBytes: s.MemoryBytes, LimitBytes: s.MemoryLimit, SampledAt: time.Now()}, nil
+	return MemoryReading{UsageBytes: s.MemoryBytes, LimitBytes: s.MemoryLimit, WorkingSetBytes: s.WorkingSetBytes, SampledAt: time.Now()}, nil
 }
 
 // RaiseMemory raises a live container's memory limit, and the swap it may use
@@ -1469,6 +1508,12 @@ func (b *DockerBackend) CreateWithResult(ctx context.Context, spec Spec) (result
 	if spec.DockerMode == store.DockerDinD && !b.fl.supportsDinD {
 		return CreateResult{}, fmt.Errorf("backend: the %s backend cannot run docker-in-docker", b.fl.kind)
 	}
+	// Before anything is pulled or removed: a host that cannot give the
+	// runner its devices says so at once, and changes nothing.
+	devices, err := b.devicesOnThisHost(spec)
+	if err != nil {
+		return CreateResult{}, err
+	}
 
 	name := containerName(spec.Name)
 	if err := b.removeOwnedForCreate(ctx, spec, false); err != nil {
@@ -1491,7 +1536,8 @@ func (b *DockerBackend) CreateWithResult(ctx context.Context, spec Spec) (result
 	createStarted := time.Now()
 
 	dindImage := b.sidecarImage(spec)
-	opts := containerOptions{Now: time.Now(), DinDImage: dindImage, ProxyEnv: inheritedProxyEnv(os.LookupEnv, spec.Env), ExtraCAFile: b.extraCA}
+	opts := containerOptions{Now: time.Now(), DinDImage: dindImage, ProxyEnv: inheritedProxyEnv(os.LookupEnv, spec.Env), ExtraCAFile: b.extraCA,
+		DeviceGroups: devices.groups}
 	network := firstNonEmpty(strings.TrimSpace(spec.Network), b.network)
 	if network != "" {
 		if err := b.ensureNetwork(ctx, network); err != nil {
@@ -1516,6 +1562,12 @@ func (b *DockerBackend) CreateWithResult(ctx context.Context, spec Spec) (result
 			if err := b.cleanupFailedCreate(ctx, spec, createErr, dindID, workDir, owned); err != nil {
 				createErr = errors.Join(createErr, err)
 			}
+			// After the containers, so the slice is let go empty. A conflict
+			// over the name leaves a contested occupant, which may be the same
+			// runner's own pair under this slice; it keeps it.
+			if opts.SharedSlice != "" && !errors.Is(createErr, ErrContainerConflict) {
+				b.releaseSharedSlice(ctx, opts.SharedSlice)
+			}
 			if opts.ToolFarmDir != "" {
 				if err := os.RemoveAll(opts.ToolFarmDir); err != nil {
 					createErr = errors.Join(createErr, fmt.Errorf("cleaning failed runner tool cache: %w", err))
@@ -1538,6 +1590,13 @@ func (b *DockerBackend) CreateWithResult(ctx context.Context, spec Spec) (result
 	case store.DockerDinD:
 		if _, err := b.ensureImage(ctx, dindImage); err != nil {
 			return CreateResult{}, err
+		}
+		if spec.DinDSharedLimit {
+			unit, err := b.limitSharedSlice(ctx, spec)
+			if err != nil {
+				return CreateResult{}, err
+			}
+			opts.SharedSlice = unit
 		}
 		if vol, err := b.ensureExternalsVolume(ctx, requested, spec.Image, digest); err != nil {
 			b.log.Warn("could not share the runner's externals with the docker-in-docker sidecar; jobs in a container: block will fail", "runner", spec.Name, "image", spec.Image, "error", err)
@@ -2099,6 +2158,12 @@ func (b *DockerBackend) Stats(ctx context.Context, h Handle) (Stats, error) {
 		r := <-runner
 		if r.err == nil {
 			r.stats.Scratch, r.stats.ScratchUnmeasured = collectScratch(measured)
+			r.stats.Containers = []string{string(h)}
+			if err != nil || insp.Config == nil {
+				// Whether this runner is half of a pair is not known, so
+				// neither is its working set: the sidecar may hold most of it.
+				r.stats.WorkingSetBytes = 0
+			}
 		}
 		return r.stats, r.err
 	}
@@ -2107,6 +2172,8 @@ func (b *DockerBackend) Stats(ctx context.Context, h Handle) (Stats, error) {
 		r := <-runner
 		if r.err == nil {
 			r.stats.Scratch, r.stats.ScratchUnmeasured = collectScratch(measured)
+			r.stats.Containers = []string{string(h)}
+			r.stats.WorkingSetBytes = 0 // a pair whose sidecar cannot be found
 		}
 		return r.stats, r.err
 	}
@@ -2119,8 +2186,13 @@ func (b *DockerBackend) Stats(ctx context.Context, h Handle) (Stats, error) {
 	type half struct {
 		stats  Stats
 		labels map[string]string
+		id     string
 	}
 	var halves []half
+	// A pair's working set is the runner's and its sidecar's together, so
+	// it is known only when the sidecar was found and read. Everything else
+	// in the sample is what it always was.
+	sidecarMissing := len(sidecars) == 0
 	for _, sidecar := range sidecars {
 		b.noteOOMKills(ctx, sidecar.ID)
 		// The image store is the sidecar's folder, measured in the sidecar. One
@@ -2131,12 +2203,13 @@ func (b *DockerBackend) Stats(ctx context.Context, h Handle) (Stats, error) {
 		}
 		sampled, err := b.api.ContainerStats(ctx, sidecar.ID)
 		if errors.Is(err, ErrNotFound) {
+			sidecarMissing = true
 			continue
 		}
 		if err != nil {
 			return Stats{}, err
 		}
-		halves = append(halves, half{Stats(sampled), sidecar.Labels})
+		halves = append(halves, half{Stats(sampled), sidecar.Labels, sidecar.ID})
 	}
 	r := <-runner
 	if r.err != nil {
@@ -2144,6 +2217,7 @@ func (b *DockerBackend) Stats(ctx context.Context, h Handle) (Stats, error) {
 	}
 	out := r.stats
 	out.Scratch, out.ScratchUnmeasured = collectScratch(measured)
+	out.Containers = []string{string(h)}
 	busiest := halfPercent(out.CPUPercent, insp.Config.Labels)
 	runnerHalf := halfUse(out, insp.Config.Labels)
 	var daemonHalf *HalfUse
@@ -2152,8 +2226,12 @@ func (b *DockerBackend) Stats(ctx context.Context, h Handle) (Stats, error) {
 		use := halfUse(h.stats, h.labels)
 		daemonHalf = &use
 		out = addStats(out, h.stats)
+		out.Containers = append(out.Containers, h.id)
 	}
 	out.BusiestHalfPercent = busiest
+	if sidecarMissing {
+		out.WorkingSetBytes = 0
+	}
 	if daemonHalf != nil {
 		out.Halves = &PairHalves{Runner: runnerHalf, Daemon: *daemonHalf}
 	}
@@ -2170,7 +2248,7 @@ func halfUse(s Stats, labels map[string]string) HalfUse {
 	if limit == 0 {
 		limit = s.MemoryLimit
 	}
-	return HalfUse{CPUs: s.CPUPercent / 100, CPULimit: res.CPUs, MemoryBytes: s.MemoryBytes, MemoryLimit: limit}
+	return HalfUse{CPUs: s.CPUPercent / 100, CPULimit: res.CPUs, MemoryBytes: s.MemoryBytes, MemoryLimit: limit, WorkingSetBytes: s.WorkingSetBytes}
 }
 
 // halfPercent is a container's CPU use as a share of the quota it was created
@@ -2187,6 +2265,13 @@ func addStats(a, b Stats) Stats {
 	a.CPUPercent += b.CPUPercent
 	a.MemoryBytes += b.MemoryBytes
 	a.MemoryLimit += b.MemoryLimit
+	// A pair's working set is known only if both halves' are: one half's
+	// alone would read as the whole runner using less than it does.
+	if a.WorkingSetBytes > 0 && b.WorkingSetBytes > 0 {
+		a.WorkingSetBytes += b.WorkingSetBytes
+	} else {
+		a.WorkingSetBytes = 0
+	}
 	if a.SampledAt == nil || b.SampledAt != nil && b.SampledAt.After(*a.SampledAt) {
 		a.SampledAt = b.SampledAt
 	}
@@ -2212,6 +2297,12 @@ func (b *DockerBackend) Logs(ctx context.Context, h Handle, opts LogOptions) (io
 		Since:      opts.Since,
 		Timestamps: opts.Timestamps,
 	})
+}
+
+// RunnerWorkerPresent checks the runner container on its own daemon, including
+// remote Docker and Podman daemons; the agent host's process list is irrelevant.
+func (b *DockerBackend) RunnerWorkerPresent(ctx context.Context, h Handle) (bool, error) {
+	return b.api.RunnerWorkerPresent(ctx, string(h))
 }
 
 // Stop asks the runner to finish its job and exit, then kills what is left.
@@ -2243,7 +2334,7 @@ func (b *DockerBackend) Stop(ctx context.Context, h Handle, timeout time.Duratio
 // Remove tears down the runner, its docker-in-docker sidecar and any scratch
 // directory Zoomies created for it. Removing what is already gone is success.
 func (b *DockerBackend) Remove(ctx context.Context, h Handle) error {
-	var name, workDir, toolFarm string
+	var name, workDir, toolFarm, sharedSlice string
 	insp, err := b.api.ContainerInspect(ctx, string(h))
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("backend: inspecting container before removal: %w", err)
@@ -2252,6 +2343,7 @@ func (b *DockerBackend) Remove(ctx context.Context, h Handle) error {
 		name = insp.Config.Labels[LabelName]
 		workDir = insp.Config.Labels[LabelWorkDir]
 		toolFarm = insp.Config.Labels[LabelToolFarm]
+		sharedSlice = insp.Config.Labels[LabelSharedSlice]
 	}
 
 	if name != "" {
@@ -2282,6 +2374,8 @@ func (b *DockerBackend) Remove(ctx context.Context, h Handle) error {
 	if err := b.removeContainer(ctx, string(h)); err != nil && !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("backend: removing container %s: %w", shortID(string(h)), err)
 	}
+	// Last, with both halves of the pair gone, so the slice is let go empty.
+	b.releaseSharedSlice(ctx, sharedSlice)
 	// Removed by us is seen through: a create of either name that the daemon
 	// was slow to finish has nothing left to finish.
 	if name != "" {

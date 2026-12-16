@@ -203,6 +203,51 @@ type runnerSettingsIn struct {
 	MaxRunnerLifetime optionalDuration `json:"max_runner_lifetime"`
 	ScaleUpDelay      optionalDuration `json:"scale_up_delay"`
 	DockerWait        optionalDuration `json:"docker_wait"`
+	// ShmSizeMB is a whole number of MB rather than a duration: absent, null
+	// and a number mean what they mean for the timings, and 0 is a real
+	// answer, Docker's own 64 MB.
+	ShmSizeMB optionalMB `json:"shm_size_mb"`
+	// Devices are host devices mapped into the pool's runner containers
+	// (store.PoolDevices): absent keeps the pool's, null or [] maps none.
+	Devices optionalDevices `json:"devices"`
+}
+
+// optionalDevices is a list that may be absent.
+type optionalDevices struct {
+	present bool
+	value   []string
+}
+
+func (o *optionalDevices) UnmarshalJSON(b []byte) error {
+	o.present = true
+	if string(b) == "null" {
+		o.value = nil
+		return nil
+	}
+	if err := json.Unmarshal(b, &o.value); err != nil {
+		return fmt.Errorf("devices must be a list of device paths or null")
+	}
+	return nil
+}
+
+// optionalMB is optionalDuration for a whole number of MB.
+type optionalMB struct {
+	present bool
+	value   *int64
+}
+
+func (o *optionalMB) UnmarshalJSON(b []byte) error {
+	o.present = true
+	if string(b) == "null" {
+		o.value = nil
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(b, &v); err != nil {
+		return fmt.Errorf("shm_size_mb must be a whole number of MB or null")
+	}
+	o.value = &v
+	return nil
 }
 
 // apply folds the overrides that arrived into the pool's, reporting the
@@ -210,6 +255,35 @@ type runnerSettingsIn struct {
 // request used, so the wizard can put the message under the input that
 // carried it.
 func (in *runnerSettingsIn) apply(rs *store.RunnerSettings, add func(field, msg string)) {
+	if in.Devices.present {
+		before := rs.Devices
+		rs.Devices = nil
+		for _, d := range in.Devices.value {
+			if d = strings.TrimSpace(d); d != "" {
+				rs.Devices = append(rs.Devices, d)
+			}
+		}
+		if store.DevicesChanged(before, rs.Devices) {
+			// The pool's runners made before now keep the old devices; the
+			// scheduler retires them and no create queued before now is
+			// delivered (scheduler.staleDevices, controller's
+			// deviceCreateRefusal). PATCH and import both fold through here.
+			// A zero time asks the store to stamp the write's own time, the
+			// clock runner rows are created by.
+			rs.DevicesChangedAt = &time.Time{}
+		}
+	}
+	if in.ShmSizeMB.present {
+		switch v := in.ShmSizeMB.value; {
+		case v == nil:
+			rs.ShmSizeMB = nil // null: follow runners.shm_size_mb
+		case *v < 0 || *v > config.MaxShmSizeMB:
+			add("runner_settings.shm_size_mb", fmt.Sprintf("use 0-%d MB; 0 leaves Docker's own 64 MB", config.MaxShmSizeMB))
+		default:
+			mb := *v
+			rs.ShmSizeMB = &mb
+		}
+	}
 	each := []struct {
 		name string
 		in   optionalDuration
@@ -530,6 +604,9 @@ type poolDefaultTimings struct {
 	// was configured: zero in the setting means the runner image chooses, and
 	// the image waits two minutes.
 	DockerWait string `json:"docker_wait"`
+	// ShmSizeMB is runners.shm_size_mb: the /dev/shm a runner gets in MB, 0
+	// for Docker's own 64 MB.
+	ShmSizeMB int64 `json:"shm_size_mb"`
 }
 
 // handlePoolDefaults answers GET /api/v1/pools/defaults.
@@ -548,6 +625,7 @@ func (s *Server) handlePoolDefaults(w http.ResponseWriter, _ *http.Request) {
 			MaxRunnerLifetime: cfg.Scheduler.MaxRunnerLifetime.String(),
 			ScaleUpDelay:      cfg.Scheduler.ScaleUpDelay.String(),
 			DockerWait:        cfg.Runners.EffectiveDockerWait().String(),
+			ShmSizeMB:         cfg.Runners.ShmSizeMB,
 		},
 	})
 }
@@ -663,22 +741,30 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 		} else {
 			add("installation_id", "the installation could not be read: "+err.Error())
 		}
-	} else if inst.Personal() {
-		// GitHub registers a personal account's runner on one repository, and
-		// it takes that repository's jobs only. Both settings below promise a
-		// runner that waits for whichever job comes next, which no runner
-		// there can be, so they are refused here instead of accepted and
-		// quietly not honoured.
-		if p.MinRunners > 0 {
-			add("min_runners", inst.Target+" is a personal account, where GitHub registers each runner on the repository of the job it is for, "+
-				"so no runner can be kept warm before a job names its repository; set min_runners to 0")
+	} else {
+		for _, problem := range store.DevicePoolProblems(p, inst.TargetType) {
+			add("runner_settings.devices", problem)
 		}
-		if !p.Ephemeral {
-			add("ephemeral", inst.Target+" is a personal account, where GitHub registers each runner on one repository, "+
-				"so a runner kept between jobs would serve that repository alone; set ephemeral to true, or connect the repository on its own as owner/name")
+		if p.MapsDevices() && strings.EqualFold(strings.TrimSpace(p.RunnerGroup), controller.ManagedRunnerGroupName) {
+			add("runner_settings.devices", "a pool that maps devices cannot use "+controller.ManagedRunnerGroupName+", which every pool shares; name a group of its own, restricted on GitHub to the workflows that may use the device")
 		}
-	}
+		if inst.Personal() {
+			// GitHub registers a personal account's runner on one repository, and
+			// it takes that repository's jobs only. Both settings below promise a
+			// runner that waits for whichever job comes next, which no runner
+			// there can be, so they are refused here instead of accepted and
+			// quietly not honoured.
+			if p.MinRunners > 0 {
+				add("min_runners", inst.Target+" is a personal account, where GitHub registers each runner on the repository of the job it is for, "+
+					"so no runner can be kept warm before a job names its repository; set min_runners to 0")
+			}
+			if !p.Ephemeral {
+				add("ephemeral", inst.Target+" is a personal account, where GitHub registers each runner on one repository, "+
+					"so a runner kept between jobs would serve that repository alone; set ephemeral to true, or connect the repository on its own as owner/name")
+			}
+		}
 
+	}
 	switch {
 	case len(p.Labels) == 0:
 		add("labels", "a pool needs at least one label your workflows can ask for")
@@ -827,6 +913,22 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 	if p.DockerMode == store.DockerDinD {
 		validateTypedSplit(p, add)
 	}
+	// A shared limit is a parent cgroup over the runner and its daemon at the
+	// typed size, so it needs both a daemon and a typed size to mean anything.
+	// The memory valve raises one container's own limit, which the parent would
+	// cap: a loan the job could never use, charged to the host all the same.
+	if p.Resources.DinDSharedLimit {
+		switch {
+		case p.Resources.PairSize:
+			add("resources.dind_shared_limit", "choose either dind_shared_limit or pair_size, since only pair_size splits the typed limit")
+		case p.DockerMode != store.DockerDinD:
+			add("resources.dind_shared_limit", "a shared limit holds a runner and its Docker sidecar to one size between them, and only a pool with docker_mode dind has a sidecar; set docker_mode to dind or clear this")
+		case p.Resources.CPUs <= 0 && p.Resources.MemoryMB <= 0:
+			add("resources.dind_shared_limit", "a shared limit holds the pair to the size you typed, and this pool types none: its size is one slot of the host, which the pair already splits; set resources.cpus or resources.memory_mb, or clear this")
+		case p.MemoryBurst.Enforces():
+			add("resources.dind_shared_limit", "the memory valve raises one container's limit, which a shared limit caps at the pool's size, so its loans could never be used; set memory_burst.mode to observe or off, or clear this")
+		}
+	}
 	if p.Resources.DiskGB < 0 {
 		add("resources.disk_gb", "a disk limit cannot be negative; use 0 for no limit")
 	}
@@ -968,6 +1070,9 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 			add("host_selector", "a host selector key cannot be empty")
 			break
 		}
+	}
+	for _, problem := range store.DeviceProblems(p.RunnerSettings.Devices, p.HostSelector, p.Backend, p.DockerMode) {
+		add("runner_settings.devices", problem)
 	}
 	for k := range p.ProviderSelector {
 		if strings.TrimSpace(k) == "" {
@@ -1672,10 +1777,5 @@ func validateTypedSplit(p *store.Pool, add func(field, msg string)) {
 
 // typedFactor is how many containers a pool's typed memory limit is given to: two
 // for docker-in-docker, where the daemon is given the same limit, and one
-// otherwise, and a pair whose typed memory pair_size divides.
-func typedFactor(p *store.Pool) int {
-	if p.TypedMemoryPerContainer() {
-		return 2
-	}
-	return 1
-}
+// otherwise, a pair held to the limit between them included.
+func typedFactor(p *store.Pool) int { return p.TypedPairFactor(nil) }

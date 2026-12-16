@@ -128,14 +128,16 @@ func Reserve(p *store.Pool, h *store.Host) Reservation {
 		res.MemoryMB = max(slot, floor.MemoryMB)
 	}
 	if p.DockerMode == store.DockerDinD {
-		// Only what the operator typed for each container doubles. A share is
-		// one slot, and the pair is given one slot between them; a typed figure
-		// with a daemon share is the pair's, divided the same way.
-		if p.TypedCPUPerContainer() {
-			res.CPUs *= 2
+		// Only what the operator typed doubles. A share is one slot, and the
+		// pair is given one slot between them. A pool that holds its pair to
+		// the typed size between them (SharesPairLimit) is charged it once,
+		// because that is all its parent cgroup lets the two use together.
+		factor := p.TypedPairFactor(h)
+		if !cpuFromHost {
+			res.CPUs *= float64(factor)
 		}
-		if p.TypedMemoryPerContainer() {
-			res.MemoryMB *= 2
+		if !memoryFromHost {
+			res.MemoryMB *= int64(factor)
 		}
 		// The default working room is one per pair, like a share: the pair
 		// works in one directory. Only a typed figure doubles.
@@ -197,7 +199,7 @@ func RunnerGuarantee(p *store.Pool, h *store.Host, r *store.Runner) Reservation 
 	}
 	reduced := r.AllocationSource == store.AllocationReduced || r.AllocationSource == store.AllocationHistory
 	if r.AllocatedCPUs > 0 {
-		given := r.AllocatedCPUs * cpuFactor(p)
+		given := r.AllocatedCPUs * fieldFactor(p, h, p.Resources.CPUs > 0)
 		if reduced {
 			res.CPUs = given
 		} else {
@@ -205,7 +207,7 @@ func RunnerGuarantee(p *store.Pool, h *store.Host, r *store.Runner) Reservation 
 		}
 	}
 	if r.AllocatedMemoryMB > 0 {
-		given := r.AllocatedMemoryMB * int64(memoryFactor(p))
+		given := r.AllocatedMemoryMB * int64(fieldFactor(p, h, p.Resources.MemoryMB > 0))
 		if reduced {
 			res.MemoryMB = given
 		} else {
@@ -215,21 +217,14 @@ func RunnerGuarantee(p *store.Pool, h *store.Host, r *store.Runner) Reservation 
 	return res
 }
 
-// cpuFactor and memoryFactor are how many containers one field of a runner's
-// size is given for: two for a docker-in-docker runner's typed figure, because
-// the daemon is given the same limit, and one for a field taken from the host,
-// which is one slot the pair shares, or a typed figure that is the pair's
-// (pair_size): the same distinction Reserve draws.
-func cpuFactor(p *store.Pool) float64 {
-	if p.TypedCPUPerContainer() {
-		return 2
-	}
-	return 1
-}
-
-func memoryFactor(p *store.Pool) float64 {
-	if p.TypedMemoryPerContainer() {
-		return 2
+// fieldFactor is how many containers one field of a runner's size is given
+// for: two for a docker-in-docker runner's typed figure, because the daemon is
+// given the same limit, and one for a field taken from the host, which is one
+// slot the pair shares: the same distinction Reserve draws. A pair held to
+// its typed size between them (store.Pool.SharesPairLimit) is one as well.
+func fieldFactor(p *store.Pool, h *store.Host, typed bool) float64 {
+	if typed {
+		return float64(p.TypedPairFactor(h))
 	}
 	return 1
 }
@@ -255,7 +250,7 @@ func MinimumReserve(p *store.Pool, h *store.Host) Reservation {
 	floor := ShareFloor(p)
 	if m := p.Resources.MinCPUs; m > 0 {
 		typed := p.Resources.CPUs > 0
-		v := m * cpuFactor(p)
+		v := m * fieldFactor(p, h, p.Resources.CPUs > 0)
 		switch {
 		case !typed:
 			v = max(v, floor.CPUs)
@@ -266,7 +261,7 @@ func MinimumReserve(p *store.Pool, h *store.Host) Reservation {
 	}
 	if m := p.Resources.MinMemoryMB; m > 0 {
 		typed := p.Resources.MemoryMB > 0
-		v := m * int64(memoryFactor(p))
+		v := m * int64(fieldFactor(p, h, p.Resources.MemoryMB > 0))
 		switch {
 		case !typed:
 			v = max(v, floor.MemoryMB)
@@ -300,8 +295,8 @@ func ReducedSize(p *store.Pool, h *store.Host, left Reservation, known store.Hos
 		return Reservation{}, store.Resources{}, false
 	}
 	charge := Reserve(p, h)
-	cpus := cpuFactor(p)
-	mem := int64(memoryFactor(p))
+	cpus := fieldFactor(p, h, p.Resources.CPUs > 0)
+	mem := int64(fieldFactor(p, h, p.Resources.MemoryMB > 0))
 	if known.CPUsKnown && left.CPUs+cpuEpsilon < charge.CPUs && floor.CPUs < charge.CPUs {
 		each := math.Floor(left.CPUs/cpus*100+cpuEpsilon) / 100
 		charge.CPUs = max(each*cpus, floor.CPUs)
@@ -361,12 +356,60 @@ type hostTotals struct {
 	// reserved is what they have been promised: the figure Reserved gives.
 	reserved Reservation
 	// pending is what the host's last sample cannot yet contain, the runners
-	// still starting and those created or started since it was taken.
-	pending Reservation
+	// still starting and those created or started since it was taken, at
+	// their whole charge. pendingCharged is the same runners each at what the
+	// start charges recorded when they were placed (Snapshot.StartCharges)
+	// say, never below the start charge's share of it now: one with a record
+	// at the larger of the two, one without at its whole charge. pendingDebit
+	// turns the two into what the measurement is charged.
+	pending        Reservation
+	pendingCharged Reservation
 }
 
-// add counts one live runner of the pool p, which is on h.
-func (t *hostTotals) add(p *store.Pool, h *store.Host, r *store.Runner) {
+// pendingShare is a pending total at the start charge's share pct of it: what
+// a pass that keeps no records of start charges charges the runners its
+// sample cannot contain yet.
+func pendingShare(full Reservation, pct int64) Reservation {
+	if pct < 100 {
+		full.MemoryMB = full.MemoryMB * pct / 100
+		full.CPUs = full.CPUs * float64(pct) / 100
+	}
+	return full
+}
+
+// pendingDebit is what the runners a sample cannot contain yet are charged
+// against it: their whole charges at the start charge's share pct where no
+// start charges are recorded (charges is nil), and otherwise the larger of
+// that and what the records say (pendingCharged). The records can only add:
+// a start placed against a job's whole need is charged it, but a percentage
+// raised since, or the rounding of a share taken runner by runner, never
+// charges less than a pass with no records would.
+func pendingDebit(full, charged Reservation, recorded bool, pct int64) Reservation {
+	share := pendingShare(full, pct)
+	if !recorded {
+		return share
+	}
+	return Reservation{CPUs: max(share.CPUs, charged.CPUs), MemoryMB: max(share.MemoryMB, charged.MemoryMB)}
+}
+
+// pendingRunnerCharge is what one pending runner of whole charge full counts
+// for in pendingCharged: its recorded start charge, never more than its whole
+// charge nor less than the start charge's share of it now; its whole charge
+// where nothing is recorded for it.
+func pendingRunnerCharge(full Reservation, rec Reservation, ok bool, pct int64) Reservation {
+	if !ok {
+		return full
+	}
+	share := pendingShare(full, pct)
+	return Reservation{
+		CPUs:     max(min(rec.CPUs, full.CPUs), share.CPUs),
+		MemoryMB: max(min(rec.MemoryMB, full.MemoryMB), share.MemoryMB),
+	}
+}
+
+// add counts one live runner of the pool p, which is on h. charges is
+// Snapshot.StartCharges, nil where no start charge is recorded.
+func (t *hostTotals) add(p *store.Pool, h *store.Host, r *store.Runner, charges map[string]Reservation, pct int64) {
 	res := RunnerCharge(p, h, r)
 	t.reserved.CPUs += res.CPUs
 	t.reserved.MemoryMB += res.MemoryMB
@@ -384,11 +427,22 @@ func (t *hostTotals) add(p *store.Pool, h *store.Host, r *store.Runner) {
 			t.warmingDinD++
 		}
 	}
-	if starting || r.CreatedAt.After(h.Usage.SampledAt) ||
-		(r.ContainerStartedAt != nil && r.ContainerStartedAt.After(h.Usage.SampledAt)) {
+	if pendingOn(h, r) {
 		t.pending.CPUs += res.CPUs
 		t.pending.MemoryMB += res.MemoryMB
+		c, ok := charges[r.ID]
+		each := pendingRunnerCharge(Reservation{CPUs: res.CPUs, MemoryMB: res.MemoryMB}, c, ok, pct)
+		t.pendingCharged.CPUs += each.CPUs
+		t.pendingCharged.MemoryMB += each.MemoryMB
 	}
+}
+
+// pendingOn reports whether h's last sample cannot yet contain r: it is still
+// starting, or was created or started since the sample was taken.
+func pendingOn(h *store.Host, r *store.Runner) bool {
+	starting := r.State == store.RunnerProvisioning || r.State == store.RunnerRegistering
+	return starting || r.CreatedAt.After(h.Usage.SampledAt) ||
+		(r.ContainerStartedAt != nil && r.ContainerStartedAt.After(h.Usage.SampledAt))
 }
 
 // totalsByHost adds up the fleet's live runners by the host each is on, in one pass
@@ -402,6 +456,14 @@ func (t *hostTotals) add(p *store.Pool, h *store.Host, r *store.Runner) {
 // are floating point, and their order is part of the answer. Hosts sharing an ID,
 // which a fleet does not have, are given the same totals as the first of them.
 func totalsByHost(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner) []hostTotals {
+	return totalsByHostCharged(hosts, pools, runners, nil, 100)
+}
+
+// totalsByHostCharged is totalsByHost with the start charges recorded for the
+// runners still pending (Snapshot.StartCharges).
+//
+// pct is the start charge percentage, as chargePercent reads it.
+func totalsByHostCharged(hosts []*store.Host, pools []*store.Pool, runners map[string][]*store.Runner, charges map[string]Reservation, pct int64) []hostTotals {
 	out := make([]hostTotals, len(hosts))
 	index := make(map[string]int, len(hosts))
 	for i, h := range hosts {
@@ -432,7 +494,7 @@ func totalsByHost(hosts []*store.Host, pools []*store.Pool, runners map[string][
 				continue
 			}
 			if i, ok := index[r.HostID]; ok {
-				out[i].add(p, hosts[i], r)
+				out[i].add(p, hosts[i], r, charges, pct)
 			}
 		}
 	}
@@ -790,7 +852,10 @@ func HostShortfall(h *store.Host, p *store.Pool) string {
 	if fits(left, want, alloc) {
 		return ""
 	}
+	// Disk doubles for every typed pair; CPU and memory not for one that holds
+	// the pair to its size between them.
 	dind := p.DockerMode == store.DockerDinD
+	doubled := p.TypedPairFactor(h) == 2
 	switch {
 	case alloc.DiskKnown && alloc.DiskMB <= 0:
 		// The reserve floor, not a limit anyone typed. Sending an operator to
@@ -802,10 +867,10 @@ func HostShortfall(h *store.Host, p *store.Pool) string {
 			formatMB(left.DiskMB), formatMB(want.DiskMB), charged(p.Resources.DiskGB > 0, dind)+workingRoomCharged(p))
 	case alloc.CPUsKnown && left.CPUs+cpuEpsilon < want.CPUs:
 		return fmt.Sprintf("it has %s CPU to place on, and one runner of this pool is charged %s%s",
-			formatCPUs(left.CPUs), formatCPUs(want.CPUs), charged(p.TypedCPUPerContainer(), dind)+minimumCharged(p, "cpu"))
+			formatCPUs(left.CPUs), formatCPUs(want.CPUs), charged(p.Resources.CPUs > 0, doubled)+minimumCharged(p, "cpu"))
 	case alloc.MemoryKnown && left.MemoryMB < want.MemoryMB:
 		return fmt.Sprintf("it has %s of memory to place on, and one runner of this pool is charged %s%s",
-			formatMB(left.MemoryMB), formatMB(want.MemoryMB), charged(p.TypedMemoryPerContainer(), dind)+minimumCharged(p, "memory"))
+			formatMB(left.MemoryMB), formatMB(want.MemoryMB), charged(p.Resources.MemoryMB > 0, doubled)+minimumCharged(p, "memory"))
 	}
 	return "it is too small for this pool's limits"
 }

@@ -1204,6 +1204,7 @@ func (c *appClient) GetWorkflowRun(ctx context.Context, repo string, runID int64
 		Event:      run.GetEvent(),
 		HeadBranch: run.GetHeadBranch(),
 		HeadSHA:    run.GetHeadSHA(),
+		Path:       run.GetPath(),
 	}, nil
 }
 

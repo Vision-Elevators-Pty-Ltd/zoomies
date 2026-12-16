@@ -94,7 +94,7 @@ func TestARunnerKeepsTheFiguresOfThePairingItWasCreatedWith(t *testing.T) {
 			if view := cpuResourceView(r, p, host); view == nil || math.Abs(view.GuaranteedCPUs-tc.cpus) > 1e-9 {
 				t.Errorf("cpuResourceView = %+v; want a guarantee of %g CPUs", view, tc.cpus)
 			}
-			if got, ok := scheduler.LaunchedMemoryMB(p, r); !ok || got != tc.memoryMB {
+			if got, ok := scheduler.LaunchedMemoryMB(p, host, r); !ok || got != tc.memoryMB {
 				t.Errorf("LaunchedMemoryMB = %d, %v; want %d", got, ok, tc.memoryMB)
 			}
 			if p.Resources.PairSize != tc.poolNow {

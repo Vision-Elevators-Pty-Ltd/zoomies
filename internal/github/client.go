@@ -230,6 +230,10 @@ type WorkflowRunState struct {
 	RunNumber int64
 	// Event is what started the run: push, pull_request, schedule and so on.
 	Event string
+	// Path is the workflow file the run is of (.github/workflows/ci.yml): the
+	// identity of a workflow that its display name, which two files can
+	// share, is not.
+	Path string
 	// HeadBranch and HeadSHA are the ref and commit the run was for. A run
 	// GitHub starts itself on a pull request (code scanning's default setup is
 	// one) links no pull request and reports "dynamic" as its event; the ref,

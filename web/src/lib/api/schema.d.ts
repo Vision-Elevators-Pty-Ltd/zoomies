@@ -8012,6 +8012,11 @@ export interface components {
             daemon_memory_share_percent?: number;
             /** @description For a `docker_mode: dind` pool that types `cpus` or `memory_mb`: the typed figure is the size of the runner and its Docker daemon together, divided between them by the daemon's share (`daemon_share_percent` and the two that override it, the even split when none is set) and charged to the host once. Off, each container is given the whole figure and the host is charged twice, which is what every pool had before this was settable. Each half has to keep a quarter of a core and 512 MB, and a typed size or minimum whose thinner half would not is refused. Refused on a pool that is not `dind` or that types no size. */
             pair_size?: boolean;
+            /**
+             * @description For a `docker_mode: dind` pool with a typed `cpus` or `memory_mb`: hold the runner and its Docker sidecar to that size between them, instead of giving each container the whole figure. The pair is created under one systemd slice limited to the typed size, each container keeps its own limit no higher than it, and the host is charged the typed size once rather than twice. Suits jobs whose memory is in one container or the other rather than both at once. Needs a daemon on the systemd cgroup driver and an agent that advertises the `dind-shared-limit` feature; a host whose agent does not is still charged for both containers. Cannot be combined with `memory_burst.mode: automatic`. Off by default.
+             * @example true
+             */
+            dind_shared_limit?: boolean;
         };
         /** @description Whether an automatically-sized Docker or Podman pool only observes, or may use, CPU left over after every live runner's guaranteed host share and one imminent start have been protected. Memory has a policy of its own (`MemoryBurstPolicy`), because a memory limit can be raised and never taken back. Existing pools default to off; new pools default to observe. */
         CPUBurstPolicy: {
@@ -8082,6 +8087,24 @@ export interface components {
              * @example 120s
              */
             docker_wait?: components["schemas"]["Duration"] | null;
+            /**
+             * Format: int64
+             * @description The size of /dev/shm in a runner container of this pool, in MB: a number, not a duration. Overrides `runners.shm_size_mb` (2048 by default); `0` leaves Docker's own 64 MB. It is a tmpfs, so only what a job writes is used, and that counts against the runner's memory limit, which also caps it. Applied by agents 1.4.1-vision.9 and later.
+             * @example 2048
+             */
+            shm_size_mb?: number | null;
+            /**
+             * @description Host devices mapped into this pool's runner containers at the same path (not a docker-in-docker sidecar), for jobs such as an Android emulator that need `/dev/kvm`. Only `/dev/kvm`, only on the docker and podman backends, only with `docker_mode: none` (a privileged docker-in-docker sidecar is given every host device, and a host socket can ask for one), and only on an ephemeral pool whose `host_selector` selects `kvm: ok`, with a label of its own and its own runner group in an organisation (GitHub must restrict the group to selected workflows; the controller checks before each registration). Only jobs asking for every label of the pool's own are placed on it, and only on hosts labelled `kvm=ok` whose agent is reserved for device pools (`agent.devices_only`) and advertises the `devices` feature. The agent predicts from the device's metadata whether the runner can open it and refuses one it cannot give, saying why; that check does not open the device, so a host is certified by a smoke test. No fleet default: absent keeps the pool's, `null` or `[]` maps none. Changing the list replaces the pool's runners made before the change once they are not running a job, and a create queued before it is not delivered; so does removing `kvm=ok` from a host.
+             * @example [
+             *       "/dev/kvm"
+             *     ]
+             */
+            devices?: "/dev/kvm"[] | null;
+            /**
+             * Format: date-time
+             * @description When `devices` last changed. Runners of the pool created before it are replaced as soon as they are not running a job. Set by the server; not accepted as input.
+             */
+            readonly devices_changed_at?: string | null;
         };
         /** @description One host's room for a pool: what it promises, what the machine can back at that pool's size, and what one runner of it is charged there. */
         PoolHostRoom: {
@@ -8805,6 +8828,10 @@ export interface components {
                 max_runner_lifetime?: string | null;
                 scale_up_delay?: string | null;
                 docker_wait?: string | null;
+                /** Format: int64 */
+                shm_size_mb?: number | null;
+                /** @description Always written, [] for a pool that maps none, so an import clears a target's devices. */
+                devices?: string[];
             };
             cache: components["schemas"]["CacheConfig"];
             tmpfs?: components["schemas"]["TmpfsConfig"];
@@ -9066,6 +9093,11 @@ export interface components {
             near_limit?: boolean;
             /** @description How many times a limit was raised for it. */
             raises?: number;
+            /**
+             * Format: int64
+             * @description For a runner whose job is known to need more than it was created with, what the job's history says it needs (`scheduler.history_raise`). The valve may raise the runner towards it whatever its pool's own valve setting is, and `ceiling_mb` is what that allows.
+             */
+            history_need_mb?: number;
         };
         /** @description Which of a runner's folders its pool keeps in memory, as they were worked out when it was created. Recorded rather than recomputed, because a pool edited since would give a different answer than the one the running job was started with. Absent for a runner whose pool keeps none. */
         RunnerScratch: {
@@ -10901,10 +10933,10 @@ export interface components {
          */
         FaultKind: "host_lost" | "out_of_memory" | "out_of_disk" | "removed" | "image" | "registration" | "backend" | "backend_busy" | "container_conflict" | "config" | "runner_exited";
         /**
-         * @description What happened. `runner_lost` is the one entry GitHub cannot produce: the runner stopped under the job, and GitHub will report an ordinary failure. `waiting` and `approved` bracket a deployment review: the time between them is GitHub's, and the queue wait starts at `approved`. `runner_returned` withdraws a `runner_lost`: the host was silent long enough to be given up on, came back with the runner still executing this job, and the job is being left to finish. `runner_start_failed` is the failure that touches no job: a runner this pool started died before it could take one, so the job is still queued and the next runner may run it -- said here because a pool that cannot start a container otherwise looks exactly like a pool that is merely busy. `oom_killed` is the kernel killing the job's runner, or one of its steps, for its memory limit -- which can be recorded after `completed`, because a runner whose step was killed finishes the job and reports the kill only when it exits. `sized` is the controller's sizing of a waiting job: it put the job in a size class, sent it to the pool of another class, or took that back when `scheduler.size_routing` was switched `off`, with the sentence that says why; a fleet that leaves size routing `off` writes none. `acknowledged` and `reopened` are the fleet's triage of a failure: somebody said they had read it, and somebody put it back in front of whoever looks next. Neither changes the job, which is why they are entries here rather than a move of the job.
+         * @description What happened. `runner_lost` is the one entry GitHub cannot produce: the runner stopped under the job, and GitHub will report an ordinary failure. `waiting` and `approved` bracket a deployment review: the time between them is GitHub's, and the queue wait starts at `approved`. `runner_returned` withdraws a `runner_lost`: the host was silent long enough to be given up on, came back with the runner still executing this job, and the job is being left to finish. `runner_start_failed` is the failure that touches no job: a runner this pool started died before it could take one, so the job is still queued and the next runner may run it -- said here because a pool that cannot start a container otherwise looks exactly like a pool that is merely busy. `oom_killed` is the kernel killing the job's runner, or one of its steps, for its memory limit -- which can be recorded after `completed`, because a runner whose step was killed finishes the job and reports the kill only when it exits. `sized` is the controller's sizing of a waiting job: it put the job in a size class, sent it to the pool of another class, or took that back when `scheduler.size_routing` was switched `off`, with the sentence that says why; a fleet that leaves size routing `off` writes none. `acknowledged` and `reopened` are the fleet's triage of a failure: somebody said they had read it, and somebody put it back in front of whoever looks next. Neither changes the job, which is why they are entries here rather than a move of the job. `reserved` is oldest-first admission (`scheduler.oldest_first`): on an old job whose runner fits on no host yet, which host's room is reserved for it; on a younger job, which older job it is waiting behind and on which host. It is written once per change, not every pass.
          * @enum {string}
          */
-        JobEventKind: "queued" | "waiting" | "approved" | "claimed" | "unmatched" | "started" | "completed" | "runner_lost" | "runner_returned" | "cancel_requested" | "runner_start_failed" | "rerun_requested" | "oom_killed" | "sized" | "acknowledged" | "reopened";
+        JobEventKind: "queued" | "waiting" | "approved" | "claimed" | "unmatched" | "started" | "completed" | "runner_lost" | "runner_returned" | "cancel_requested" | "runner_start_failed" | "rerun_requested" | "oom_killed" | "sized" | "acknowledged" | "reopened" | "reserved";
         JobEvent: {
             id?: string;
             job_id?: string;
@@ -11465,6 +11497,13 @@ export interface components {
             observing: number;
             /** @description Runners on the host with a rule in automatic mode. */
             enforcing: number;
+            /** @description Of those, the runners whose rule is a grant for their job's history (`scheduler.history_raise`): the job is known to need more than the runner was created with. */
+            history?: number;
+            /**
+             * Format: int64
+             * @description What was added to the capacity for those grants, beyond what the guarantees leave. What the host measured as free still bounds the capacity.
+             */
+            history_grant_mb?: number;
             /**
              * Format: date-time
              * @description When a runner here was last refused memory because the host had none to give. Absent after fifteen minutes.
@@ -11736,6 +11775,17 @@ export interface components {
             allocatable_memory_mb?: number;
             /** Format: int64 */
             allocatable_disk_mb?: number;
+            /**
+             * Format: int64
+             * @description The memory the scheduler may book on this host: `allocatable_memory_mb` times `memory_overcommit_percent`. Equal to it at 100. Only the booking reads it; a runner still starts only where its size and the reserve are measured free on the real host.
+             */
+            booking_memory_mb?: number;
+            /** @description The fleet's `scheduler.memory_overcommit_percent` this host is booked at. */
+            memory_overcommit_percent?: number;
+            /** @description The CPUs the scheduler may book on this host: `allocatable_cpus` times `cpu_overcommit_percent`. Equal to it at 100. Runners keep their real CPU quotas, and new starts are still held when the host's real CPU is at 85% or more. */
+            booking_cpus?: number;
+            /** @description The fleet's `scheduler.cpu_overcommit_percent` this host is booked at. */
+            cpu_overcommit_percent?: number;
             /** @description What the live runners already on this host have promised away, as of the last scheduling pass and from the snapshot that pass decided on. Disk is absent on purpose: free disk already contains what those runners have written, so charging their reservations too would count the same bytes twice. */
             reserved_cpus?: number;
             /** Format: int64 */
@@ -11744,6 +11794,7 @@ export interface components {
             reserved_known?: boolean;
             /** @description How many runners this host may have starting at once while its CPU is under pressure (`scheduler.starts_under_pressure`, one by default). */
             starts_under_pressure?: number;
+            memory_booking?: components["schemas"]["HostMemoryBooking"];
             /** @description Whether this host has reported what machine it is at all. An agent too old to say is placed by slots alone, which is what keeps an upgrade from emptying a fleet. */
             resources_known?: boolean;
             platform?: components["schemas"]["Platform"];
@@ -11790,6 +11841,69 @@ export interface components {
             last_heartbeat?: string;
             /** Format: date-time */
             created_at?: string;
+        };
+        /** @description How the last scheduling pass's overcommitted memory ledger saw this host. Absent with memory overcommit off, where every runner is booked its size against its own host. */
+        HostMemoryBooking: {
+            /**
+             * @description `scheduler.memory_booking`. History books a runner at what its job is known to use (the ninetieth percentile of its recent peaks plus the booking headroom, or before its job is known its pool's figure and the heaviest job waiting), never above its size.
+             * @enum {string}
+             */
+            mode: "history" | "typed";
+            /**
+             * Format: int64
+             * @description What the live runners on this host are booked for.
+             */
+            booked_memory_mb: number;
+            /**
+             * Format: int64
+             * @description Their whole sizes, which is what typed booking books.
+             */
+            typed_memory_mb: number;
+            /** @description How many of them are booked below their size. */
+            by_history?: number;
+            /** @description How many of them are booked above their size: runners whose job is known to need more, booked at what `scheduler.history_raise` lets them grow to. */
+            raised_by_history?: number;
+            /** @description The value of `scheduler.machine_label` this host shares with other agents on one machine. Empty for a host that is a machine of its own. */
+            machine?: string;
+            /** @description The agents on that machine. */
+            machine_hosts?: string[];
+            /**
+             * Format: int64
+             * @description What every agent on the machine is booked for between them; this host's own when alone.
+             */
+            machine_booked_memory_mb: number;
+            /**
+             * Format: int64
+             * @description Their whole sizes.
+             */
+            machine_typed_memory_mb: number;
+            /**
+             * Format: int64
+             * @description What the machine may be booked for: its allocatable memory times the overcommit, once for all of its agents.
+             */
+            machine_ceiling_mb?: number;
+            /** @description Whether this ledger is the one the pass placed by: memory is overcommitted and the host had a fresh sample. Otherwise the host is booked its runners' sizes against its own allocatable memory. */
+            overcommitted: boolean;
+            /**
+             * @description `scheduler.memory_admission`. Measured admits a start on this overcommitted host on its measured free memory, less the reserve, the pending starts and `growth_reserve_mb`, or wherever booked admission would; the booking then only orders hosts. Booked also refuses a start once the machine is booked to its ceiling.
+             * @enum {string}
+             */
+            admission?: "measured" | "booked";
+            /**
+             * Format: int64
+             * @description The growth guard, `expected_growth_mb` plus `limit_growth_mb`, held back from the machine's measured free memory under measured admission.
+             */
+            growth_reserve_mb?: number;
+            /**
+             * Format: int64
+             * @description What every live runner on this host's machine may still grow by, from what it was last measured using (a runner the host's sample cannot contain yet: its start charge) to what its job typically peaks at: the ninetieth percentile of the job's recent peaks, or before GitHub hands it a job, the median of its pool's; its limit where neither is known.
+             */
+            expected_growth_mb?: number;
+            /**
+             * Format: int64
+             * @description The most any one of those runners may grow past that to its limit.
+             */
+            limit_growth_mb?: number;
         };
         JoinToken: {
             id?: string;
@@ -13667,10 +13781,10 @@ export interface components {
             memory_limit?: number;
         };
         /**
-         * @description `update_agent` is queued only for a host whose agent advertises the `self-update` feature; an older agent would report it failed as an unknown kind.
+         * @description `update_agent` is queued only for a host whose agent advertises the `self-update` feature; an older agent would report it failed as an unknown kind. `stop_idle_runner` requires `idle-worker-guard` and refuses to stop a workload unless the host confirms Runner.Worker is absent. Failed or unconfirmed idle stops retain their live runner row and capacity booking until an actual exit.
          * @enum {string}
          */
-        AgentTaskKind: "create_runner" | "stop_runner" | "remove_runner" | "stream_logs" | "cancel_logs" | "prewarm_image" | "fill_tool_cache" | "check_host" | "update_agent" | "image_housekeeping";
+        AgentTaskKind: "create_runner" | "stop_runner" | "stop_idle_runner" | "remove_runner" | "stream_logs" | "cancel_logs" | "prewarm_image" | "fill_tool_cache" | "check_host" | "update_agent" | "image_housekeeping";
         /** @description One unit of work for an agent. Tasks are idempotent; the controller may redeliver one after a restart. */
         AgentTask: {
             id: string;
@@ -17680,6 +17794,12 @@ export interface operations {
                              * @example 2m0s
                              */
                             docker_wait: string;
+                            /**
+                             * Format: int64
+                             * @description `runners.shm_size_mb`: the /dev/shm a runner container gets, in MB; 0 is Docker's own 64 MB.
+                             * @example 2048
+                             */
+                            shm_size_mb: number;
                         };
                     };
                 };

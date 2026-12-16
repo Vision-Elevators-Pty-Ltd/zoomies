@@ -780,7 +780,13 @@ type Agent struct {
 	// loopback. Off by default: the agent token and the runner registration
 	// credentials in every create task would otherwise cross the network in
 	// the clear.
-	AllowInsecureHTTP bool          `yaml:"allow_insecure_http"`
+	AllowInsecureHTTP bool `yaml:"allow_insecure_http"`
+	// DevicesOnly reserves this agent for pools that map host devices
+	// (runner_settings.devices): it advertises agent.FeatureDevicesOnly, the
+	// scheduler gives it no other pool, and it refuses any other create. For
+	// an agent whose daemon holds device access no other daemon on the
+	// machine has, such as a rootless daemon with the kvm group mapped.
+	DevicesOnly       bool          `yaml:"devices_only"`
 	HeartbeatInterval time.Duration `yaml:"heartbeat_interval"`
 	// Network is an optional pre-existing container network to attach runners to.
 	Network string `yaml:"network"`
@@ -887,6 +893,29 @@ type Scheduler struct {
 	// throttling counters their runners reported. Shadow, the default, works out
 	// what the ceiling would have been and records it without applying it.
 	ElasticCPUHistory string `yaml:"elastic_cpu_history"`
+	// HistoryRaise is on or off: whether a runner of a pool with a typed
+	// memory size may hold more than that size when its job's history says
+	// the job needs more (MemoryBookingHeadroomPercent on top of the larger of
+	// the ninetieth percentile of its peaks and the limit a run was killed
+	// at), up to twice the typed size and never past what its host can hold.
+	// Runners are created at the larger size where a host has room (one per
+	// such job waiting, or every one while such a job waits for a pair held
+	// to one shared limit), and one whose job turns out heavier than it is
+	// given a memory-valve rule to grow into it. Off is the typed size,
+	// always.
+	HistoryRaise string `yaml:"history_raise"`
+	// OldestFirst is on or off: whether the room on a full fleet goes to the
+	// oldest waiting job first. On, each pass lines up every pool's oldest
+	// waiting job across all pools and holds room for it: where its runner
+	// fits, until it is placed; for the oldest job that fits nowhere, once it
+	// has waited two minutes, its whole size on the host it will fit on
+	// soonest (one such job among pools sharing machines). Younger work starts only in what is left
+	// beside those holds, so it can no longer overtake an old job whose
+	// runner is larger than the room each finished job frees. Off hands room
+	// out as before: least recently served pool first, a pool that does not
+	// fit skipped. Pool sizes, host capacity and the hosts a pool may use are
+	// the same either way.
+	OldestFirst string `yaml:"oldest_first"`
 	// SizeRouting is off, shadow or on: whether jobs are classed small, medium
 	// or large from what their runs used, and sent to a pool for that class.
 	// Shadow works the class out and records it, and where the job ran, without
@@ -1012,6 +1041,64 @@ type Scheduler struct {
 	// ElasticCPUBusyPercent is the occupancy at or above which a host lends
 	// its runners no spare CPU. Zero is the default, 85.
 	ElasticCPUBusyPercent float64 `yaml:"elastic_cpu_busy_percent"`
+	// MemoryOvercommitPercent is how much of each host's allocatable memory
+	// the scheduler may book, in percent: 100 books the machine once, 200
+	// twice. Only the booking is scaled. Containers keep their real limits,
+	// and every check on what a host actually has free (measured available
+	// memory, the reserve, the pressure holds and throttling) still reads the
+	// real machine, so a booking past it starts a runner only where the memory
+	// is measured free. It exists for runners whose limits are far above what
+	// their jobs use, which leave a fleet booked full and mostly idle.
+	MemoryOvercommitPercent int `yaml:"memory_overcommit_percent"`
+	// CPUOvercommitPercent is the same for CPU: how much of each host's
+	// allocatable CPU the scheduler may book, in percent. Runners keep their
+	// real CPU quotas, and the CPU pressure holds, throttling and the
+	// fit-the-machine checks read the real host.
+	CPUOvercommitPercent int `yaml:"cpu_overcommit_percent"`
+	// MemoryBooking is history or typed: what a runner is booked for in the
+	// overcommitted memory ledger (memory_overcommit_percent above 100, on a
+	// host with a fresh sample). History books it at what its job is known to
+	// use (the ninetieth percentile of the job's recent peaks plus
+	// MemoryBookingHeadroomPercent, or before its job is known the larger of
+	// its pool's figure and the heaviest job waiting on the pool), never above
+	// its size, and at its size wherever fewer than five runs are known. Typed
+	// books every runner at its size. The measured check, the reserve, the
+	// pressure holds and throttling are the same either way.
+	MemoryBooking                string `yaml:"memory_booking"`
+	MemoryBookingHeadroomPercent int    `yaml:"memory_booking_headroom_percent"`
+	// MemoryAdmission is measured or booked: what decides whether an
+	// overcommitted host with a fresh sample has memory for one more runner.
+	// Booked admits it where the booking ceiling has room and its start
+	// charge is measured free, as before the setting existed. Measured admits
+	// it there too, and also where the measured free memory, less the
+	// reserve, the starts the sample cannot contain yet and the growth guard
+	// (every runner growing to what its job typically peaks at, and one of
+	// them on to its limit), covers its charge; so it never admits fewer. Either way the runner's limit, the reserve, the pressure holds
+	// and the CPU holds are unchanged.
+	MemoryAdmission string `yaml:"memory_admission"`
+	// WorkingSetHistory is off or on: whether the job history, and so
+	// booking, history raise and profiles, reads jobs' working-set peaks
+	// (peak_working_set_mb) where enough runs of a job have one. Off, the
+	// default, reads peak_memory_mb exactly as before the column existed;
+	// the column is still recorded. Off until the operator turns it on (see
+	// the setting's summary).
+	WorkingSetHistory string `yaml:"working_set_history"`
+	// WorkingSetSampling is on or off: whether agents read each running
+	// runner's working set every 10 seconds between their 30-second stats
+	// samples. Off stops the readings live, through the next heartbeat.
+	WorkingSetSampling string `yaml:"working_set_sampling"`
+	// MachineLabel names the host label whose value says which machine an agent
+	// is on. Agents with the same value share one memory ceiling (the
+	// machine's booking memory once, against every runner on it) and one
+	// measured free memory, because each of them reports the whole machine.
+	// Empty treats every host as a machine of its own.
+	MachineLabel string `yaml:"machine_label"`
+	// StartChargePercent is how much of a starting runner's typed memory and
+	// CPU the measured check charges a host before the host's sample can
+	// contain the runner. A runner whose job has a history is charged at least
+	// what the job is known to need, never more than its size. 100 charges the
+	// whole size, as before.
+	StartChargePercent int `yaml:"start_charge_percent"`
 	// HostThrottling lets the controller throttle a host whose measurements
 	// say it is overwhelmed: fewer slots, and a lower CPU quota on the runners
 	// already on it, stepped back up after a stretch of calm. Off, the
@@ -1120,6 +1207,13 @@ type Runners struct {
 	// image as ZOOMIES_DOCKER_WAIT, in whole seconds. Zero leaves the image's
 	// own default in place.
 	DockerWait time.Duration `yaml:"docker_wait"`
+	// ShmSizeMB is the size of /dev/shm in every runner container, in MB,
+	// unless a pool's runner_settings.shm_size_mb says otherwise. Docker gives
+	// a container 64 MB, and Chromium, which keeps its shared memory there,
+	// falls back to /tmp on disk and can then capture an empty screenshot.
+	// It is a tmpfs, so only the pages a job writes are used, and they are
+	// charged to the runner's own memory limit. Zero leaves Docker's 64 MB.
+	ShmSizeMB int64 `yaml:"shm_size_mb"`
 	// Env is extra environment for every runner. It is visible to every job
 	// that runs, so it is the place for a proxy or a mirror and not for a
 	// credential: a pool's env, or a GitHub secret, is where those belong.
@@ -1390,6 +1484,12 @@ func Default() *Config {
 			HistoryPercentile:       75,
 			HistoryMaxMultiple:      2,
 			ElasticCPUHistory:       "shadow",
+			// On, because it only ever acts for a job whose own history says the
+			// typed size kills it, and only on a host with room for the rest.
+			HistoryRaise: "on",
+			// On: a full fleet otherwise starves its largest runners (13 Nov
+			// 2026: a 24 GB job overtaken by 18-56 younger ones for 8-10 min).
+			OldestFirst:             "on",
 			HostThrottling:          true,
 			CPUHoldPercent:          95,
 			CPUHoldWindow:           30 * time.Second,
@@ -1398,6 +1498,25 @@ func Default() *Config {
 			ElasticCPUBusyPercent:   85,
 			HostAutoAdjust:          true,
 			AutoRerunLimit:          1,
+			MemoryOvercommitPercent: 100,
+			CPUOvercommitPercent:    100,
+			StartChargePercent:      100,
+			// History booking and machine sharing only act where memory is
+			// overcommitted, so at the default of 100 they change nothing.
+			MemoryBooking:                "history",
+			MemoryBookingHeadroomPercent: 25,
+			// Booked. Measured admits only what its aggregate growth guard
+			// proves safe beyond the booking, which a replay of 6 Nov 2026 put
+			// at none of the starts the booking refused on the 62 GB machines;
+			// it stays an operator's choice until that guard has run in
+			// production. Either way the start charges a pass records and the
+			// reduced-size admission check apply.
+			MemoryAdmission: "booked",
+			// Recording only: the working set is measured and kept, and
+			// nothing reads it until its switch has been reviewed safe.
+			WorkingSetHistory:  "off",
+			WorkingSetSampling: "on",
+			MachineLabel:       "host",
 			// Everything about size classes is off until an operator turns it
 			// on, and the figures below are what it does when they do. They are
 			// held equal to scheduler.DefaultSizeConfig by a test in the
@@ -1445,7 +1564,9 @@ func Default() *Config {
 		// fresh sidecar on a host that is also extracting images takes longer
 		// than the thirty seconds the first version allowed.
 		Runners: Runners{
-			DockerWait:      3 * time.Minute,
+			DockerWait: 3 * time.Minute,
+			// Room for a browser's shared memory: Docker's 64 MB is not.
+			ShmSizeMB:       DefaultShmSizeMB,
 			DefaultCPUs:     DefaultRunnerCPUs,
 			DefaultMemoryMB: DefaultRunnerMemoryMB,
 			// The size classes' runners, held equal to scheduler.DefaultSizeConfig

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -148,6 +149,7 @@ func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 	done = c.stepTimer(loopReconcile, stepApply)
 	c.apply(ctx, snap, plan)
 	done()
+	c.noteHolds(ctx, snap, plan)
 	if !c.transferDraining.Load() {
 		done = c.stepTimer(loopReconcile, stepFallbacks)
 		c.routeFallbacks(ctx, snap, plan)
@@ -235,22 +237,47 @@ func (c *Controller) snapshot(ctx context.Context) (scheduler.Snapshot, error) {
 		}
 	}
 	mode := c.cfg().Scheduler.HistorySizing
+	booking := c.bookingInputs(ctx, pools)
+	raise := c.cfg().Scheduler.HistoryRaise == scheduler.HistoryRaiseOn
+	if raise && booking == nil {
+		// scheduler.history_raise needs the job each runner is running even
+		// where nothing is booked by history: a runner whose job is heavier
+		// than it is given a valve rule to grow into it. Without the read the
+		// pass raises nothing for running jobs and places as before.
+		if jobs, err := c.st.RunningJobKeys(ctx); err == nil {
+			booking = &scheduler.BookingInputs{RunnerJobs: jobs}
+		} else {
+			c.log.Warn("could not read which job each runner is running; keeping the last pass's history grants", "error", err)
+		}
+	}
 	var history map[store.JobUsageKey][]store.JobPeak
-	if mode == scheduler.HistoryShadow || mode == scheduler.HistoryOn {
+	if mode == scheduler.HistoryShadow || mode == scheduler.HistoryOn || booking != nil || raise {
 		// Read for every distinct queued job, whichever pool ends up running
 		// it: the store answers per pool and the scheduler picks the pool's.
 		// A failed read costs this pass its history and nothing else -- the
-		// fleet places as it did before history existed.
+		// fleet places as it did before history existed. History booking
+		// also reads the job each runner is running, to book the runner at it.
 		var keys []store.JobUsageKey
 		for _, j := range jobs {
 			if j.State == store.JobQueued {
 				keys = append(keys, store.JobUsageKey{Repo: j.Repo, Workflow: j.Workflow, JobName: j.JobName})
 			}
 		}
+		if booking != nil {
+			for _, k := range booking.RunnerJobs {
+				keys = append(keys, store.JobUsageKey{Repo: k.Repo, Workflow: k.Workflow, JobName: k.JobName})
+			}
+		}
 		if h, err := c.st.JobUsageHistory(ctx, keys); err == nil {
-			history = h
+			history = workingSetHistory(c.cfg().Scheduler.WorkingSetHistory, h)
 		} else {
 			c.log.Warn("could not read job history; placing without it this pass", "error", err)
+			// Without the jobs' history a runner would be booked at its
+			// pool's figure whatever it is running; book every one whole.
+			// The plan then names no runner needs at all (nil, not none), and
+			// the grants the last pass worked out stand until a pass can read
+			// the history again (setLastPlan).
+			booking = nil
 		}
 	}
 	return scheduler.Snapshot{
@@ -259,7 +286,9 @@ func (c *Controller) snapshot(ctx context.Context) (scheduler.Snapshot, error) {
 		HistoryMaxMultiple: c.cfg().Scheduler.HistoryMaxMultiple,
 		HostOrder:          c.cfg().Scheduler.HostOrder,
 		Readiness:          readiness, PreferReadiness: c.cfg().Scheduler.PlacementMode == "readiness",
+		Booking:            booking,
 		LastProvisioned:    lastProvisioned,
+		StartCharges:       c.startChargesAt(now),
 		Now:                now,
 		HeldInstallations:  c.heldInstallations(now),
 		Pools:              pools,
@@ -273,6 +302,50 @@ func (c *Controller) snapshot(ctx context.Context) (scheduler.Snapshot, error) {
 		Policy:             c.policy(),
 		Jitter:             poolJitter(pools),
 	}, nil
+}
+
+// bookingInputs reads what scheduler.memory_booking=history books runners
+// from: each pool's recent measured runs, and the job each runner is running.
+// Nil where it would change nothing (history booking is off, or memory is
+// not overcommitted) and where either read fails, which books every runner
+// at its size for the pass, as the fleet did before.
+func (c *Controller) bookingInputs(ctx context.Context, pools []*store.Pool) *scheduler.BookingInputs {
+	cfg := c.cfg().Scheduler
+	if cfg.MemoryBooking != scheduler.BookingHistory || cfg.MemoryOvercommitPercent <= 100 {
+		return nil
+	}
+	ids := make([]string, 0, len(pools))
+	for _, p := range pools {
+		if p != nil {
+			ids = append(ids, p.ID)
+		}
+	}
+	runs, err := c.st.PoolUsageHistory(ctx, ids, scheduler.PoolBookingRuns)
+	if err != nil {
+		c.log.Warn("could not read the pools' job history; booking runners at their size this pass", "error", err)
+		return nil
+	}
+	jobs, err := c.st.RunningJobKeys(ctx)
+	if err != nil {
+		c.log.Warn("could not read which job each runner is running; booking runners at their size this pass", "error", err)
+		return nil
+	}
+	return &scheduler.BookingInputs{PoolRuns: workingSetHistory(c.cfg().Scheduler.WorkingSetHistory, runs), RunnerJobs: jobs}
+}
+
+// workingSetHistory is a history as scheduling should read it: unchanged, with
+// every run at its usage peak, as before working sets were recorded, unless
+// mode (scheduler.working_set_history) is "on", when each of its histories goes
+// through store.PreferWorkingSet. The one place the setting acts on history.
+func workingSetHistory[K comparable](mode string, h map[K][]store.JobPeak) map[K][]store.JobPeak {
+	if mode != "on" {
+		return h
+	}
+	out := make(map[K][]store.JobPeak, len(h))
+	for k, peaks := range h {
+		out[k] = store.PreferWorkingSet(peaks)
+	}
+	return out
 }
 
 // poolJitter draws one number per pool for the scheduler to spread its
@@ -326,6 +399,13 @@ func (c *Controller) apply(ctx context.Context, snap scheduler.Snapshot, plan sc
 		}
 	}
 
+	runnerHosts := make(map[string]string, len(snap.Runners))
+	for _, runners := range snap.Runners {
+		for _, r := range runners {
+			runnerHosts[r.ID] = r.HostID
+		}
+	}
+
 	type changes struct{ created, drained int }
 	// Each scheduler drain asks GitHub a question before it stops anything, and
 	// this loop holds reconcileMu throughout, so the number asked per pass is
@@ -373,13 +453,29 @@ func (c *Controller) apply(ctx context.Context, snap scheduler.Snapshot, plan sc
 			admittedPools[a.PoolID] = true
 			n.created++
 		case scheduler.ActionDrain:
+			if c.queues.get(runnerHosts[a.RunnerID]).outstanding(agent.Task{Kind: agent.TaskStopIdleRunner, RunnerID: a.RunnerID}) {
+				continue
+			}
+			r, err := c.st.GetRunner(ctx, a.RunnerID)
+			if err != nil {
+				c.logRunnerAction("drain", a, err)
+				continue
+			}
+			// A drain the host's agent cannot guard is refused before GitHub
+			// is asked anything, so it spends none of the budget: otherwise
+			// a few idle runners on agents not yet upgraded, decided again
+			// every pass, would starve every guarded drain planned after them.
+			if err := c.idleStopUnguarded(ctx, r, true); err != nil {
+				c.logRunnerAction("drain", a, err)
+				continue
+			}
 			if withdrawals >= maxWithdrawalsPerPass {
 				c.log.Debug("left a drain for the next pass so this one does not hold the scheduling lock on GitHub",
 					"runner", a.RunnerID, "pool", a.PoolName)
 				continue
 			}
 			withdrawals++
-			if err := c.drainRunnerID(ctx, a.RunnerID, a.Reason, pool); err != nil {
+			if _, err := c.drainRunner(ctx, r, a.Reason, pool, true); err != nil {
 				c.logRunnerAction("drain", a, err)
 				continue
 			}
@@ -567,6 +663,7 @@ func (c *Controller) createRunner(ctx context.Context, pool *store.Pool, host *s
 	if err := c.st.CreateRunner(ctx, r); err != nil {
 		return fmt.Errorf("creating the runner row for %s: %w", name, err)
 	}
+	c.recordStartCharge(r.ID, a.StartCharge, c.Now())
 	if !queuedSince.IsZero() {
 		observeDuration(c.metrics.queuedToCreate, pool.Name, string(pool.Backend), queuedSince, r.CreatedAt)
 	}
@@ -644,7 +741,7 @@ func (c *Controller) finishCreateRunner(ctx context.Context, inst *store.Install
 		Image:       r.Image,
 		PullPolicy:  pool.PullPolicy,
 		Credentials: creds,
-		Env:         withBuildSizing(runnerEnv(c.cfg().Runners, pool), r.SizedForCPUs),
+		Env:         withBuildSizing(c.poolRunnerEnv(pool), r.SizedForCPUs),
 		Ephemeral:   pool.Ephemeral,
 		// What the row records, not the pool's field: a pool that sets no
 		// limit gets one slot's share of the host, and the agent applies
@@ -660,7 +757,8 @@ func (c *Controller) finishCreateRunner(ctx context.Context, inst *store.Install
 		DaemonMemorySharePercent: pool.Resources.DaemonMemorySharePercent,
 		// What the row records: the pool's setting where this host's agent
 		// divides by it, so the pair holds what its host is charged for.
-		PairSize: r.PairSized,
+		PairSize:        r.PairSized,
+		DinDSharedLimit: pool.DockerMode == store.DockerDinD && pool.Resources.DinDSharedLimit,
 		// An organisation installation's target is the organisation, which is
 		// no repository at all; a pool under one names its cache's repository
 		// itself, and that is the identity the runner should carry.
@@ -668,6 +766,8 @@ func (c *Controller) finishCreateRunner(ctx context.Context, inst *store.Install
 		DockerMode:    pool.DockerMode,
 		DinDImage:     pool.DinDImage,
 		RunAsRoot:     pool.RunAsRoot,
+		ShmSizeMB:     shmSizeMB(c.cfg().Runners, pool),
+		Devices:       slices.Clone(pool.RunnerSettings.Devices),
 		Network:       c.cfg().Agent.Network,
 		RunnerVersion: r.RunnerVersion,
 	}
@@ -816,6 +916,19 @@ func (c *Controller) mintCredentials(ctx context.Context, inst *store.Installati
 		c.noteRunnerGroup(pool, pool.RunnerGroup, unresolved, publicBlocked)
 		if c.githubHeld(inst.ID, c.Now()) {
 			return backend.Credentials{}, 0, errRegistrationHeld
+		}
+		if pool.MapsDevices() {
+			// The group's policy as GitHub has it now, for the very group the
+			// runner is about to be registered in: a cached read would let a
+			// group whose workflow restriction was lifted since keep taking
+			// device runners, which GitHub would then offer ordinary jobs.
+			current, gerr := c.clients.currentRunnerGroup(ctx, inst, client, group)
+			if gerr != nil {
+				return backend.Credentials{}, 0, fmt.Errorf("%w: GitHub would not say what runner group %s allows now: %w", errDeviceGroup, pool.RunnerGroup, gerr)
+			}
+			if why := deviceGroupRefusal(inst, pool, current, unresolved); why != "" {
+				return backend.Credentials{}, 0, fmt.Errorf("%w: %s", errDeviceGroup, why)
+			}
 		}
 		jit, err := client.CreateJITConfig(ctx, github.JITRequest{
 			Name:          name,
@@ -1054,7 +1167,8 @@ func (c *Controller) drainRunnerID(ctx context.Context, id, reason string, pool 
 	return err
 }
 
-// drainRunner moves a runner to draining and asks its host to stop it.
+// drainRunner asks a host to stop a runner. A scheduler idle stop retains
+// the live row until the host confirms an actual workload exit.
 //
 // unlessBusy is for the scheduler's own drains, which were decided for a runner
 // that was not running a job. Its registration is withdrawn from GitHub first,
@@ -1073,6 +1187,10 @@ func (c *Controller) drainRunner(ctx context.Context, r *store.Runner, reason st
 			return updated, nil
 		}
 	}
+	guardIdle := unlessBusy && r.State == store.RunnerIdle
+	if err := c.idleStopUnguarded(ctx, r, unlessBusy); err != nil {
+		return nil, err
+	}
 	transition := c.st.TransitionRunner
 	if unlessBusy {
 		if err := c.withdrawRegistration(ctx, r, pool); err != nil {
@@ -1080,13 +1198,20 @@ func (c *Controller) drainRunner(ctx context.Context, r *store.Runner, reason st
 		}
 		transition = c.st.TransitionRunnerUnlessBusy
 	}
-	updated, err := transition(ctx, r.ID, store.RunnerDraining, reason)
+	state, kind := store.RunnerDraining, agent.TaskStopRunner
+	if guardIdle {
+		// A draining row can time out into failure and removal even when the
+		// host refused to stop an active Worker. An idle row keeps its booking
+		// and is retried after failure, lease expiry or a controller restart.
+		state, kind = store.RunnerIdle, agent.TaskStopIdleRunner
+	}
+	updated, err := transition(ctx, r.ID, state, reason)
 	if err != nil {
 		return nil, err
 	}
 	c.publishRunner(ctx, events.KindRunnerUpdated, updated)
 	c.enqueueLifecycle(ctx, r.HostID, agent.Task{
-		Kind:        agent.TaskStopRunner,
+		Kind:        kind,
 		RunnerID:    r.ID,
 		Backend:     c.backendKind(ctx, r, pool),
 		StopTimeout: agent.DefaultStopTimeout,
@@ -1220,6 +1345,23 @@ func (c *Controller) finishDrainsAfterJobs(ctx context.Context) {
 		})
 		c.log.Info("stopping a drained runner whose job has ended", "runner", r.ID, "name", r.Name)
 	}
+}
+
+// idleStopUnguarded refuses a scheduler idle stop for a runner whose host's
+// agent cannot refuse it while a Worker is running. It touches neither GitHub
+// nor the row, so a refusal leaves everything as it was for a later pass.
+func (c *Controller) idleStopUnguarded(ctx context.Context, r *store.Runner, unlessBusy bool) error {
+	if !unlessBusy || r.State != store.RunnerIdle {
+		return nil
+	}
+	h, err := c.st.GetHost(ctx, r.HostID)
+	if err != nil {
+		return err
+	}
+	if !h.Supports(agent.FeatureIdleWorkerGuard) {
+		return errors.New("idle stop requires a host with the idle Worker guard; upgrade its agent first")
+	}
+	return nil
 }
 
 // withdrawRegistration takes a runner's registration off GitHub before the

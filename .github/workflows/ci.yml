@@ -77,7 +77,7 @@ jobs:
   changes:
     name: What changed
     if: github.event.action != 'closed'
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 15 # the longest successful run seen was 3 minutes
     # actions: read is for the base step, which lists this workflow's runs.
     permissions:
@@ -137,10 +137,11 @@ jobs:
           BASE: ${{ steps.base.outputs.sha || github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -eu
-          # Main publishes the dev channel from any commit that changes what
-          # is shipped. Nothing else publishes from CI.
+          # Only upstream owns the registry paths below. A fork builds and
+          # tests its changes without publishing upstream images or dev releases.
           on_main=false
-          if [ "$EVENT" != "pull_request" ] && [ "$REF" = "refs/heads/main" ]; then
+          if [ "$EVENT" != "pull_request" ] && [ "$REF" = "refs/heads/main" ] \
+             && [ "$GITHUB_REPOSITORY" = "eyupio/zoomies" ]; then
             on_main=true
           fi
           everything() {
@@ -195,6 +196,10 @@ jobs:
               # lints them, and the rest shard holds the tests that read
               # deploy/.
               deploy/instapods/*) installer=true; rest=true ;;
+              # The KVM hosts' runner-emu scripts and unit go into no image:
+              # they are run by hand on a host. The installer job lints the
+              # scripts, and the rest shard runs deploy/emulator-host's tests.
+              deploy/emulator-host/*) installer=true; rest=true ;;
               # Workflows for the demo organisation to copy. Nothing here runs
               # them; internal/docs reads them like any other prose.
               deploy/demo-org/*) docs=true ;;
@@ -306,7 +311,7 @@ jobs:
     # backlog stretches it. The limit is here to catch a hang, not a slow
     # machine, so it sits well above the slowest shard seen.
     timeout-minutes: 120
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -437,7 +442,7 @@ jobs:
     name: gofmt, vet and tidy
     needs: [changes]
     if: github.event.action != 'closed' && needs.changes.outputs.go == 'true'
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 25 # the longest successful run seen was 11 minutes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -482,7 +487,7 @@ jobs:
     name: AI Context generator and publication contract
     needs: changes
     if: github.event.action != 'closed' && needs.changes.outputs.go == 'true'
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -607,7 +612,7 @@ jobs:
     permissions:
       contents: read
       id-token: write # Codecov authenticates uploads without a stored secret.
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 20 # the longest successful run seen was 2 minutes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -636,8 +641,15 @@ jobs:
           make cover-merge COVERDIRS="$dirs"
       - name: Coverage summary
         run: go tool cover -func=coverage.out | tail -1 >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain merged coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: merged-coverage
+          path: coverage.out
+          if-no-files-found: error
       - name: Upload coverage to Codecov
-        if: ${{ github.actor != 'dependabot[bot]' }}
+        # Forks retain their report without requiring an upstream Codecov setup.
+        if: ${{ github.repository == 'eyupio/zoomies' && github.actor != 'dependabot[bot]' }}
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
@@ -816,7 +828,7 @@ jobs:
     name: Upgrade
     needs: [changes]
     if: github.event.action != 'closed' && (needs.changes.outputs.go == 'true' || needs.changes.outputs.installer == 'true')
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 45 # the longest successful run seen was 16 minutes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -827,8 +839,11 @@ jobs:
       # test on top of it. It is also the only check that install.sh can still
       # find a release at all -- everything else about the installer is a syntax
       # check.
+      # Exercise the upgrade from the published base of the Vision fork.
+      # TestVisionWorkingSetUpgrade covers its two additional migrations.
       - name: Pick the latest installable release
         env:
+          UPGRADE_BASELINE: ${{ github.repository == 'Vision-Elevators-Pty-Ltd/zoomies' && 'v1.4.1' || '' }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           tag=$(python3 - <<'PY'
@@ -836,6 +851,11 @@ jobs:
           import json
           import time
           import urllib.request
+
+          baseline = os.environ.get("UPGRADE_BASELINE", "")
+          if baseline:
+              print(baseline)
+              raise SystemExit(0)
 
           repo = "eyupio/zoomies"
           asset = "zoomies_linux_amd64"
@@ -890,7 +910,7 @@ jobs:
     name: staticcheck
     needs: [changes]
     if: github.event.action != 'closed' && needs.changes.outputs.go == 'true'
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 25 # the longest successful run seen was 9 minutes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -914,7 +934,7 @@ jobs:
     name: UI
     needs: [changes]
     if: github.event.action != 'closed' && (needs.changes.outputs.go == 'true' || needs.changes.outputs.web == 'true')
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 25 # the longest successful run seen was 3 minutes before it built the binary
     env:
       # svelte-check on the whole UI needs more than a gigabyte of heap. Node
@@ -994,7 +1014,7 @@ jobs:
     # libraries cannot be fetched as a standalone binary, so the install step
     # below unpacks them into a private prefix instead of installing them
     # system-wide when sudo is not available.
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     # The phone leg was cancelled at the old 90 minute limit twice running on one
     # pull request, still passing tests and with none failing, and the desktop
     # leg took 65 minutes beside it on a busy fleet. A limit that a healthy run
@@ -1124,7 +1144,7 @@ jobs:
 
   build-matrix:
     name: Cross-compile
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 25 # the longest successful run seen was 8 minutes
     needs: [changes, ui]
     # On a main push that publishes, dev-binaries runs `make dist`, which builds
@@ -1188,7 +1208,7 @@ jobs:
     # leaving GitHub to skip this one because a job it waits on did not run.
     if: ${{ !cancelled() && github.event.action != 'closed' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && needs.changes.outputs.publish == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     needs: [changes, go, ui, installer, images, runner-images, runner-manifests]
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 60 # the longest successful run seen was 21 minutes
     permissions:
       contents: write
@@ -1323,7 +1343,7 @@ jobs:
     # process), which makes sudo refuse to escalate, passwordless entry in
     # the sudoers file or not. Both tools below are fetched without root
     # instead, which also works unchanged on a GitHub-hosted runner.
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 20 # the longest successful run seen was under a minute
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1359,6 +1379,11 @@ jobs:
           dash -n test/install/install-check.sh
           shellcheck -s sh test/install/install-check.sh
           shellcheck deploy/runner-entrypoint.sh
+          # The runner-emu host scripts, run by hand as root on a KVM host.
+          dash -n deploy/emulator-host/kvm-smoke.sh
+          shellcheck -s sh deploy/emulator-host/kvm-smoke.sh
+          dash -n deploy/emulator-host/runner-emu-subids.sh
+          shellcheck -s sh deploy/emulator-host/runner-emu-subids.sh
           dash -n test/upgrade/upgrade-check.sh
           shellcheck -s sh test/upgrade/upgrade-check.sh
           dash -n test/upgrade/helper-check.sh
@@ -1424,7 +1449,7 @@ jobs:
     name: Image plan
     needs: [changes]
     if: ${{ github.event.action != 'closed' && (needs.changes.outputs.deploy == 'true' || needs.changes.outputs.publish == 'true') }}
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 15 # three shell steps and a checkout
     permissions:
       contents: read
@@ -1449,7 +1474,8 @@ jobs:
         run: |
           set -eu
           if [ "${{ github.event_name }}" != "pull_request" ] \
-             && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+             && [ "${{ github.ref }}" = "refs/heads/main" ] \
+             && [ "$GITHUB_REPOSITORY" = "eyupio/zoomies" ]; then
             echo "value=true" >> "$GITHUB_OUTPUT"
           else
             echo "value=false" >> "$GITHUB_OUTPUT"
@@ -1519,7 +1545,7 @@ jobs:
   # leaves the controller, agent and Git worker :dev tags where they were.
   images:
     name: Images
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 90 # the longest successful run seen was 37 minutes
     needs: [changes, image-plan, runner-images, runner-manifests]
     # Pull requests and checks on other branches do not publish, and only build
@@ -1697,7 +1723,7 @@ jobs:
   # catalogue in step, so a new operating system cannot be half-added.
   runner-images:
     name: Runner image (${{ matrix.tag }}, ${{ matrix.arch }})
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || (((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || (((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64') }}
     # A leg whose layer cache missed rebuilds the toolchains and writes them
     # back to the cache, and on the pool's slowest host that alone is 35
     # minutes before runner-full starts: ubuntu-2604 on amd64 was cancelled at
@@ -2052,7 +2078,7 @@ jobs:
   # a matrix row built both architectures itself.
   runner-manifests:
     name: Runner image manifests
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 15 # the longest successful run seen was 1 minute
     needs: [image-plan, runner-images]
     if: ${{ !cancelled() && github.event.action != 'closed' && needs.image-plan.outputs.publish == 'true' && needs.image-plan.outputs.runner == 'true' && needs.runner-images.result != 'skipped' }}
@@ -2150,7 +2176,7 @@ jobs:
     # dependants, so the gate has to run whatever the jobs before it did, but a
     # run cancelled by a newer push has a newer run to report for it.
     if: ${{ !cancelled() && github.event.action != 'closed' }}
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.runner == 'github') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'zoomies-linux-x64' }}
     timeout-minutes: 5 # two shell steps and no checkout
     steps:
       - name: What each job did

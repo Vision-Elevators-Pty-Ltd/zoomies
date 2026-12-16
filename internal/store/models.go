@@ -608,6 +608,45 @@ type Resources struct {
 	// stored beside a typed size never divided it, and an upgrade must not start
 	// to.
 	PairSize bool `json:"pair_size,omitempty"`
+	// DinDSharedLimit holds a docker-in-docker runner and its sidecar to the
+	// typed CPUs and memory between them, instead of giving each container the
+	// whole figure. The two are placed under one parent cgroup limited to the
+	// typed size, each keeps a limit of its own no higher than it, and the host
+	// is charged the typed size once rather than twice.
+	//
+	// It exists for pools whose jobs use their memory in one container or the
+	// other (a type check in the runner, an image build in the daemon) and
+	// rarely in both at once: charging both halves in full leaves half of every
+	// booking empty, and a fleet holds half the heavy jobs it could. Off is the
+	// upstream behaviour. It has no effect on a field the host sized, which is
+	// one slot the pair already splits.
+	DinDSharedLimit bool `json:"dind_shared_limit,omitempty"`
+}
+
+// FeatureDinDSharedLimit is advertised by an agent that can put a
+// docker-in-docker pair under one parent cgroup holding the pool's typed size
+// (Resources.DinDSharedLimit). It is named here, not beside the agent's other
+// features, because the scheduler reads it: a host whose agent predates it
+// gives each container the whole figure, and is charged for both.
+const FeatureDinDSharedLimit = "dind-shared-limit"
+
+// SharesPairLimit reports whether a runner of p on h holds its typed size once
+// between the runner and its docker-in-docker sidecar. A nil host reads the
+// pool alone, for a figure that names no machine.
+func (p *Pool) SharesPairLimit(h *Host) bool {
+	return p != nil && p.DockerMode == DockerDinD && p.Resources.DinDSharedLimit &&
+		(h == nil || h.Supports(FeatureDinDSharedLimit))
+}
+
+// TypedPairFactor is how many times a field the operator typed is charged for
+// one runner of p on h: two for a docker-in-docker pair that gives each
+// container the whole figure, and one for every other runner, a shared pair
+// included.
+func (p *Pool) TypedPairFactor(h *Host) int {
+	if p != nil && p.DockerMode == DockerDinD && (!p.Resources.PairSize || (h != nil && !h.Supports("pair-size"))) && !p.SharesPairLimit(h) {
+		return 2
+	}
+	return 1
 }
 
 const (
@@ -884,6 +923,144 @@ type RunnerSettings struct {
 	// runners.docker_wait, and means nothing on a pool whose docker_mode is
 	// none -- there is no daemon to wait for.
 	DockerWait *Duration `json:"docker_wait,omitempty"`
+	// ShmSizeMB is the size of /dev/shm in a runner container of this pool,
+	// in MB. Overrides runners.shm_size_mb; zero leaves Docker's own 64 MB.
+	ShmSizeMB *int64 `json:"shm_size_mb,omitempty"`
+	// Devices are host devices mapped into this pool's runner containers, at
+	// the same path (not the docker-in-docker sidecar). Only those in
+	// PoolDevices, and only on a pool whose host_selector selects the label
+	// each needs, so the pool is placed only on hosts that have it. The fleet
+	// has no default: empty is none. Such a pool must use docker_mode none:
+	// a privileged docker-in-docker sidecar receives the host's devices
+	// whatever Devices says, and a host socket can ask the daemon for them.
+	Devices []string `json:"devices,omitempty"`
+	// DevicesChangedAt is when Devices last changed: the API sets it to the
+	// zero time when they do, and the store stamps the write's time. A runner
+	// of the pool created before it was made under the old devices (a
+	// container keeps the mappings it was created with) and is retired as soon
+	// as it is not running a job; a create queued before it is not delivered.
+	DevicesChangedAt *time.Time `json:"devices_changed_at,omitempty"`
+}
+
+// DevicePoolProblems is what else a pool that maps devices must be, beyond
+// DeviceProblems, so that only the jobs meant for it reach its runners: ephemeral (a
+// runner that serves one job, registered by a JIT configuration bound to a
+// runner group); with a label of its own a job must ask for (the scheduler
+// places only jobs asking for every such label); and in a named organisation
+// runner group, not Default, which the operator restricts on GitHub to the
+// workflows that may use it (the controller checks that before it registers a
+// runner). targetType is the pool's installation's. Empty for a pool that maps
+// nothing.
+func DevicePoolProblems(p *Pool, targetType TargetType) []string {
+	if !p.MapsDevices() {
+		return nil
+	}
+	var out []string
+	if !p.Ephemeral {
+		out = append(out, "a pool that maps devices must be ephemeral, so each runner serves one job and is registered in its runner group by a JIT configuration")
+	}
+	own := false
+	for _, l := range NormalizeLabels(p.Labels) {
+		own = own || (!ImplicitLabels[l] && l != BrandLabel)
+	}
+	if !own {
+		out = append(out, "a pool that maps devices needs a label of its own (such as sa-ci-emulator) that only its jobs ask for")
+	}
+	if targetType != TargetOrg {
+		out = append(out, "a pool that maps devices must belong to an organisation installation, whose runner groups can be restricted to selected workflows")
+	}
+	if g := strings.TrimSpace(p.RunnerGroup); g == "" || strings.EqualFold(g, "default") {
+		out = append(out, "a pool that maps devices must name its own runner group (runner_group), restricted on GitHub to the workflows that may use the device")
+	}
+	return out
+}
+
+// DevicesChanged reports whether two device lists differ as sets.
+func DevicesChanged(before, after []string) bool {
+	a, b := slices.Clone(before), slices.Clone(after)
+	slices.Sort(a)
+	slices.Sort(b)
+	return !slices.Equal(slices.Compact(a), slices.Compact(b))
+}
+
+// FeatureDevices is advertised by an agent that maps a pool's
+// runner_settings.devices into its runners and checks them before it creates
+// one. An agent older than the field ignores it and creates an ordinary runner
+// without the device, reporting success, so a pool that maps devices is placed
+// only on hosts whose agent says this (scheduler.HostSelects). Named here, not
+// beside the agent's other features, because the scheduler reads it.
+const FeatureDevices = "devices"
+
+// FeatureDevicesOnly is advertised by an agent started with
+// agent.devices_only: the agent of a principal that holds device access no
+// other daemon on the machine has (on ci-nl-01/02, the runner-emu user, whose
+// rootless daemon alone has the kvm group mapped). It is given runners of
+// pools that map devices and nothing else (scheduler.HostSelects), and itself
+// refuses any other create, so a broad selector such as pool: pr can never
+// put a general job on the daemon that can open /dev/kvm.
+const FeatureDevicesOnly = "devices-only"
+
+// KeepReservation is the features a host is recorded with when its agent
+// reports reported: those, and FeatureDevicesOnly where the host had it
+// before. A host is reserved for device pools because of what its daemon can
+// open, not because of what its agent process says this minute: an agent
+// rolled back to a release that predates the reservation (or started without
+// it) still runs beside a daemon with the device's group mapped, so the host
+// stays reserved, takes no general pool, and, without FeatureDevices, no
+// device pool either. Only retiring the host lifts it.
+func KeepReservation(before, reported []string) []string {
+	if slices.Contains(before, FeatureDevicesOnly) && !slices.Contains(reported, FeatureDevicesOnly) {
+		return append(slices.Clone(reported), FeatureDevicesOnly)
+	}
+	return reported
+}
+
+// MapsDevices reports whether the pool maps host devices into its runners.
+func (p *Pool) MapsDevices() bool { return p != nil && len(p.RunnerSettings.Devices) > 0 }
+
+// DeviceLabel is the host label a pool must select to map a device.
+type DeviceLabel struct{ Key, Value string }
+
+// PoolDevices are the host devices a pool may map into its runners, each
+// with the host label its pool must select (host_selector): /dev/kvm, for
+// jobs that boot an emulator, on hosts labelled kvm=ok, which only a host
+// that has /dev/kvm should be. The agent checks the device again before it
+// creates a runner, and refuses one it cannot give.
+var PoolDevices = map[string]DeviceLabel{
+	"/dev/kvm": {Key: "kvm", Value: "ok"},
+}
+
+// DeviceProblems is what is wrong with a pool's devices: one not in
+// PoolDevices, one named twice, one whose label the pool's host_selector does
+// not select, a backend with no containers, or a Docker mode other than none.
+// Empty where nothing is.
+func DeviceProblems(devices []string, hostSelector map[string]string, backend BackendKind, dockerMode DockerMode) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, d := range devices {
+		label, ok := PoolDevices[d]
+		switch {
+		case !ok:
+			known := make([]string, 0, len(PoolDevices))
+			for k := range PoolDevices {
+				known = append(known, k)
+			}
+			slices.Sort(known)
+			out = append(out, fmt.Sprintf("%q is not a device a pool may map; the devices are %s", d, strings.Join(known, ", ")))
+		case seen[d]:
+			out = append(out, fmt.Sprintf("%s is named twice", d))
+		case hostSelector[label.Key] != label.Value:
+			out = append(out, fmt.Sprintf("a pool that maps %s must select hosts labelled %s=%s in its host_selector, so it is placed only on hosts that have the device", d, label.Key, label.Value))
+		}
+		seen[d] = true
+	}
+	if len(devices) > 0 && backend != BackendDocker && backend != BackendPodman {
+		out = append(out, fmt.Sprintf("devices can be mapped only into container runners; the %s backend has none", backend))
+	}
+	if len(devices) > 0 && dockerMode != DockerNone && dockerMode != "" {
+		out = append(out, fmt.Sprintf("a pool that maps devices must use docker_mode none, not %s: a privileged docker-in-docker sidecar is given every host device whatever the pool maps, and a host socket lets a job ask the daemon for any of them", dockerMode))
+	}
+	return out
 }
 
 // Set reports whether this pool overrides anything at all, which is what the
@@ -891,7 +1068,7 @@ type RunnerSettings struct {
 // a figure came from the pool.
 func (r RunnerSettings) Set() bool {
 	return r.ProvisionTimeout != nil || r.DrainTimeout != nil || r.MaxRunnerLifetime != nil ||
-		r.ScaleUpDelay != nil || r.DockerWait != nil
+		r.ScaleUpDelay != nil || r.DockerWait != nil || r.ShmSizeMB != nil || len(r.Devices) > 0
 }
 
 // Supports reports whether this host's agent advertises a feature. The
@@ -1218,6 +1395,21 @@ func (p *Pool) Dangerous() []string {
 		out = append(out, "runners execute as root inside the container")
 	}
 	return out
+}
+
+// QueuedAge is how long j has been queued at now. A queued_at later than now
+// (GitHub's clock running ahead of ours) reads as now: zero, never negative.
+func (j *Job) QueuedAge(now time.Time) time.Duration {
+	if j == nil || j.QueuedAt.IsZero() || !now.After(j.QueuedAt) {
+		return 0
+	}
+	return now.Sub(j.QueuedAt)
+}
+
+// QueuedInFuture reports a queued_at later than now, which only a clock ahead
+// of ours can write. Such a job has waited an unknown time, not none.
+func (j *Job) QueuedInFuture(now time.Time) bool {
+	return j != nil && j.QueuedAt.After(now)
 }
 
 // Host is an agent process and the machine it runs on.
@@ -2052,6 +2244,12 @@ const (
 	// failure asks for attention again. It exists so the timeline explains
 	// why a row returned to the list it had left.
 	JobEventReopened JobEventKind = "reopened"
+	// JobEventReserved: oldest-first admission (scheduler.oldest_first) held
+	// room for an older job ahead of this one. On the old job it says its
+	// runner fits nowhere yet and which host's room is kept for it; on a
+	// younger job it says which older job it is waiting behind and where.
+	// Written once per change, not every pass.
+	JobEventReserved JobEventKind = "reserved"
 )
 
 // JobEvent is one entry in a job's timeline: what happened, who observed it,

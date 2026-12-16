@@ -149,6 +149,10 @@ type Options struct {
 	Doctor HostDoctor
 	// Name is how this host appears in the UI and in `zoomies hosts`.
 	Name string
+	// DevicesOnly is agent.devices_only: this agent takes only runners of
+	// pools that map host devices, says so (FeatureDevicesOnly), and refuses
+	// any other create.
+	DevicesOnly bool
 	// WorkDir holds the agent's credentials and the runners' scratch space.
 	WorkDir string
 	// Capacity is the most runners this host will hold, and doubles as the
@@ -246,15 +250,16 @@ type Options struct {
 //
 // Everything it does is outbound. Nothing dials an agent.
 type Agent struct {
-	mutationsPaused   atomic.Bool
-	imageHousekeeping sync.Mutex
-	boostRenewedAt    time.Time
-	usageSampler      machine.UsageSampler
-	opts              Options
-	log               *slog.Logger
-	tr                Transport
-	clock             func() time.Time
-	heartbtI          time.Duration
+	mutationsPaused       atomic.Bool
+	imageHousekeeping     sync.Mutex
+	boostRenewedAt        time.Time
+	usageSampler          machine.UsageSampler
+	opts                  Options
+	log                   *slog.Logger
+	tr                    Transport
+	clock                 func() time.Time
+	heartbtI              time.Duration
+	workingSetSamplingOff atomic.Bool
 	// retention is Options.FinishedRetention: how long a finished runner's
 	// workload outlives its report before the reconciler deletes it.
 	retention time.Duration
@@ -326,6 +331,11 @@ type Agent struct {
 	// "the controller has not mentioned it in a while" is measured.
 	orphans          map[backend.Handle]time.Time
 	inventoryPending map[store.BackendKind]bool
+	// removedWorkingSets is, by runner ID, the final working set of a runner
+	// a remove task took off the host, kept until a task result carrying it
+	// is accepted (workingset.go): the runner is no longer tracked, so no
+	// runner report can carry it.
+	removedWorkingSets map[string]removedWorkingSet
 	// removing records, by runner ID, when the daemon was first found still
 	// removing that runner's workload, and when it was last asked about. It is
 	// what bounds how long a slow removal is waited out before it is reported
@@ -417,12 +427,21 @@ type tracked struct {
 	// stale is said so once and not at every failure.
 	statsMisses int
 
-	state      store.RunnerState
-	phase      backend.Phase
-	stats      backend.Stats
-	exitCode   int
-	message    string
-	observedAt time.Time
+	state store.RunnerState
+	phase backend.Phase
+	stats backend.Stats
+	// The working set's kept peak and coverage (workingset.go): the most any
+	// reading saw, when the last one was, when the container started running,
+	// and whether a gap or a failed reading means the peak may have missed
+	// something.
+	workingSetPeak       int64
+	workingSetLastAt     time.Time
+	workingSetFirstAt    time.Time
+	runningSince         time.Time
+	workingSetIncomplete bool
+	exitCode             int
+	message              string
+	observedAt           time.Time
 
 	// fault is the classification of a failed end of life. It is kept beside
 	// the message because the heartbeat's copy of this runner is the retry when
@@ -576,6 +595,8 @@ func New(opts Options) (*Agent, error) {
 		inventoryPending: make(map[store.BackendKind]bool),
 		removing:         make(map[string]removal),
 		cpuFactor:        1,
+
+		removedWorkingSets: make(map[string]removedWorkingSet),
 	}
 	a.logs = newLogRelay(opts.Transport, log)
 	// Built here rather than in Run, so the field is set before any goroutine
@@ -642,8 +663,11 @@ func (a *Agent) Runners() []RunnerReport {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	out := make([]RunnerReport, 0, len(a.runners))
+	now := a.now()
 	for _, r := range a.runners {
-		out = append(out, r.report())
+		rep := r.report()
+		rep.WorkingSet = r.workingSetReport(now)
+		out = append(out, rep)
 	}
 	slices.SortFunc(out, func(x, y RunnerReport) int { return strings.Compare(x.RunnerID, y.RunnerID) })
 	return out
@@ -969,6 +993,7 @@ func (a *Agent) run(ctx context.Context) error {
 	run("tasks", a.taskLoop)
 	run("reconcile", a.reconcileLoop)
 	run("stats", a.statsLoop)
+	run("working-set", a.workingSetLoop)
 	run("watchdog", a.watchdogLoop)
 	run("native-logs", a.nativeLogLoop)
 	run("boost-expiry", a.boostExpiryLoop)
@@ -1134,6 +1159,7 @@ func (a *Agent) sendHeartbeat(ctx context.Context, imageProtection *[]string) er
 	} else {
 		a.opts.Backends.SetCachePolicies(nil)
 	}
+	a.workingSetSamplingOff.Store(resp.WorkingSetSamplingOff)
 	a.markReported(runners)
 
 	if !a.ready.Swap(true) {
@@ -1683,7 +1709,7 @@ func validateTask(task Task) error {
 		if err := task.Spec.Validate(); err != nil {
 			return fmt.Errorf("create_runner task for runner %s has an unusable spec: %w", task.RunnerID, err)
 		}
-	case TaskStopRunner, TaskRemoveRunner:
+	case TaskStopRunner, TaskStopIdleRunner, TaskRemoveRunner:
 		if task.RunnerID == "" {
 			return fmt.Errorf("%s task has no runner ID", task.Kind)
 		}
@@ -1748,7 +1774,7 @@ func (a *Agent) runTask(ctx context.Context, task Task, release func()) {
 	switch task.Kind {
 	case TaskCreateRunner:
 		a.handleCreate(ctx, task, release)
-	case TaskStopRunner:
+	case TaskStopRunner, TaskStopIdleRunner:
 		a.handleStop(ctx, task, release)
 	case TaskRemoveRunner:
 		a.handleRemove(ctx, task, release)
@@ -1810,6 +1836,22 @@ func (a *Agent) handleCreate(ctx context.Context, task Task, release func()) {
 	spec := *task.Spec
 	if spec.RunnerID == "" {
 		spec.RunnerID = task.RunnerID
+	}
+	if !a.opts.DevicesOnly && len(spec.Devices) > 0 {
+		// Device pools go only to agents reserved for them: this one's daemon
+		// runs general jobs, and must not be the one given a host device.
+		release()
+		a.reportFailure(ctx, task, fmt.Sprintf("pool %q maps %s, and only an agent reserved for device pools (agent.devices_only) takes such a runner; nothing was created", spec.PoolName, strings.Join(spec.Devices, ", ")), store.FaultConfig)
+		return
+	}
+	if a.opts.DevicesOnly && len(spec.Devices) == 0 {
+		// The controller places no such runner here (FeatureDevicesOnly); one
+		// that arrives anyway, from an older controller or a race with a
+		// restart, is refused, because this agent's daemon can open devices
+		// that a general job must never reach.
+		release()
+		a.reportFailure(ctx, task, fmt.Sprintf("this agent is reserved for pools that map host devices (agent.devices_only), and pool %q maps none; nothing was created", spec.PoolName), store.FaultConfig)
+		return
 	}
 
 	// Delivery is at-least-once. A create whose result never reached the
@@ -2000,6 +2042,30 @@ func (a *Agent) handleStop(ctx context.Context, task Task, release func()) {
 		return
 	}
 
+	if task.Kind == TaskStopIdleRunner {
+		probe, supported := b.(backend.WorkerProber)
+		var probeErr error
+		present := false
+		if supported {
+			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			present, probeErr = probe.RunnerWorkerPresent(pctx, handle)
+			if probeErr == nil {
+				probeErr = pctx.Err()
+			}
+			cancel()
+		}
+		if !supported || probeErr != nil || present {
+			reason := "the backend cannot confirm that Runner.Worker is absent"
+			if present {
+				reason = "Runner.Worker is still running"
+			}
+			release()
+			a.report(ctx, TaskResult{TaskID: task.ID, Kind: task.Kind, RunnerID: task.RunnerID,
+				OK: false, Error: "idle stop refused: " + reason, CompletedAt: a.now()})
+			return
+		}
+	}
+
 	timeout := task.StopTimeout
 	if timeout <= 0 {
 		timeout = DefaultStopTimeout
@@ -2066,9 +2132,10 @@ func (a *Agent) handleRemove(ctx context.Context, task Task, release func()) {
 		}
 		// A workload that is already gone is exactly what this task asked for.
 		a.removalPending(task.RunnerID, nil, a.now())
+		ws := a.removeWorkingSet(task.RunnerID, a.now())
 		a.untrack(task.RunnerID)
 		release()
-		a.report(ctx, TaskResult{TaskID: task.ID, Kind: task.Kind, RunnerID: task.RunnerID, OK: true, State: store.RunnerRemoved, CompletedAt: a.now()})
+		a.reportRemoved(ctx, TaskResult{TaskID: task.ID, Kind: task.Kind, RunnerID: task.RunnerID, OK: true, State: store.RunnerRemoved, CompletedAt: a.now(), WorkingSet: ws})
 		return
 	}
 
@@ -2079,10 +2146,11 @@ func (a *Agent) handleRemove(ctx context.Context, task Task, release func()) {
 	}
 
 	a.removalPending(task.RunnerID, nil, a.now())
+	ws := a.removeWorkingSet(task.RunnerID, a.now())
 	a.untrack(task.RunnerID)
 	a.log.Info("runner removed", "runner", task.RunnerID, "handle", handle)
 	release()
-	a.report(ctx, TaskResult{TaskID: task.ID, Kind: task.Kind, RunnerID: task.RunnerID, OK: true, Handle: handle, State: store.RunnerRemoved, CompletedAt: a.now()})
+	a.reportRemoved(ctx, TaskResult{TaskID: task.ID, Kind: task.Kind, RunnerID: task.RunnerID, OK: true, Handle: handle, State: store.RunnerRemoved, CompletedAt: a.now(), WorkingSet: ws})
 }
 
 // reportRemoveFailure answers a remove task whose removal did not complete.
@@ -2230,14 +2298,33 @@ func (a *Agent) runLogTask(ctx context.Context, task Task) {
 // because a result that never arrives leaves the controller waiting on a task
 // it will redeliver forever.
 func (a *Agent) report(ctx context.Context, res TaskResult) {
+	_ = a.deliver(ctx, res)
+}
+
+// deliver is report, saying whether the controller accepted the result.
+func (a *Agent) deliver(ctx context.Context, res TaskResult) error {
 	if res.CompletedAt.IsZero() {
 		res.CompletedAt = a.now()
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportTimeout)
 	defer cancel()
-	if err := a.tr.ReportResult(rctx, res); err != nil {
+	err := a.tr.ReportResult(rctx, res)
+	if err != nil {
 		a.log.Error("could not report a task result; the controller will redeliver the task",
 			"task", res.TaskID, "runner", res.RunnerID, "ok", res.OK, "error", err)
+	}
+	return err
+}
+
+// reportRemoved answers a remove task that removed the runner, carrying its
+// final working set, which is forgotten only once the controller has the
+// result: a result that is lost is redelivered as a task that finds the
+// workload gone, and that answer carries the same working set.
+func (a *Agent) reportRemoved(ctx context.Context, res TaskResult) {
+	if a.deliver(ctx, res) == nil && res.WorkingSet != nil {
+		a.mu.Lock()
+		delete(a.removedWorkingSets, res.RunnerID)
+		a.mu.Unlock()
 	}
 }
 
@@ -2527,6 +2614,9 @@ func (a *Agent) adopt(runnerID string, kind store.BackendKind, w backend.Workloa
 		phase:      w.Status.Phase,
 		observedAt: now,
 		resources:  w.Resources,
+		// Whatever an earlier agent read of it went with that agent, so its
+		// working set can never be a measurement of its whole job.
+		workingSetIncomplete: true,
 	}
 	if a.runners[runnerID].createdAt.IsZero() {
 		a.runners[runnerID].createdAt = now
@@ -2554,7 +2644,7 @@ func taskRank(kind TaskKind) int {
 	switch kind {
 	case TaskCreateRunner:
 		return 1
-	case TaskStopRunner:
+	case TaskStopRunner, TaskStopIdleRunner:
 		return 2
 	case TaskRemoveRunner:
 		return 3

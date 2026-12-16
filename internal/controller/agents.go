@@ -203,13 +203,32 @@ func taskKey(t agent.Task) string {
 	return string(t.Kind) + "|" + t.RunnerID
 }
 
+// outstanding keeps a retained idle row from spending another withdrawal in
+// each pass while its host is still inspecting or stopping it.
+func (q *taskQueue) outstanding(t agent.Task) bool {
+	key := taskKey(t)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, p := range q.pending {
+		if p.key == key {
+			return true
+		}
+	}
+	for _, f := range q.inflight {
+		if f.key == key {
+			return true
+		}
+	}
+	return false
+}
+
 // requeueAfter is how long a task of this kind may be in flight before the
 // controller assumes the agent died with it.
 func requeueAfter(kind agent.TaskKind) time.Duration {
 	switch kind {
 	case agent.TaskCreateRunner:
 		return createLease
-	case agent.TaskStopRunner:
+	case agent.TaskStopRunner, agent.TaskStopIdleRunner:
 		return stopLease
 	case agent.TaskRemoveRunner:
 		return removeLease
@@ -418,7 +437,7 @@ func (q *taskQueue) withdraw(match func(agent.Task) bool, inFlight bool) int {
 // name.
 func lifecycleTask(kind agent.TaskKind) bool {
 	switch kind {
-	case agent.TaskCreateRunner, agent.TaskStopRunner, agent.TaskRemoveRunner:
+	case agent.TaskCreateRunner, agent.TaskStopRunner, agent.TaskStopIdleRunner, agent.TaskRemoveRunner:
 		return true
 	}
 	return false
@@ -821,6 +840,12 @@ func (c *Controller) join(ctx context.Context, req agent.JoinRequest, ip string,
 		c.withdrawHostUpdates(existing.ID)
 		h.Embedded = existing.Embedded || embedded
 		h.Cordoned = existing.Cordoned
+		// A reservation for device pools is the controller's record of what
+		// the machine's daemon can open, and a re-join (an agent rolled back,
+		// or restarted without agent.devices_only) changes nothing about that
+		// daemon: the host stays reserved, as it does across heartbeats
+		// (store.KeepReservation). Only retiring the host lifts it.
+		h.Features = store.KeepReservation(existing.Features, req.Features)
 		// The reserve is the operator's, and a re-join is something the agent
 		// does: a rebuilt machine reclaiming its row, or an embedded agent
 		// whose credentials no longer match. Letting it drop here would be the
@@ -1042,7 +1067,7 @@ func (c *Controller) Heartbeat(ctx context.Context, hostID string, req agent.Hea
 		// rolled back to a release that cannot move a live quota has to stop
 		// being counted as one that can, or an elastic pool keeps reading its
 		// runners there as boostable when they are held at their share.
-		!slices.Equal(req.Features, h.Features) ||
+		!slices.Equal(store.KeepReservation(h.Features, req.Features), h.Features) ||
 		// A host resized in place -- a VM given more cores, a container's
 		// cgroup limit raised -- has to stop describing itself as the machine
 		// it used to be, or its name and every pool sized from it go stale.
@@ -1057,7 +1082,7 @@ func (c *Controller) Heartbeat(ctx context.Context, hostID string, req agent.Hea
 			h.BackendInfo = probed
 		}
 		h.Version = firstNonEmpty(req.Version, h.Version)
-		h.Features = req.Features
+		h.Features = store.KeepReservation(h.Features, req.Features)
 		if req.CPUs > 0 {
 			h.CPUs = req.CPUs
 		}
@@ -1186,6 +1211,9 @@ func (c *Controller) Heartbeat(ctx context.Context, hostID string, req agent.Hea
 		CachePolicies:      c.cachePolicies(ctx, h),
 		ImageProtection:    c.imageProtection(ctx, h, req.RequestImageProtection),
 		UpdateHeld:         updateHeld,
+		// The 10-second working-set readings, stopped live where they cost
+		// a host's daemon more than they are worth.
+		WorkingSetSamplingOff: c.cfg().Scheduler.WorkingSetSampling == "off",
 	}, nil
 }
 
@@ -1347,7 +1375,7 @@ func (c *Controller) PollTasks(ctx context.Context, hostID string, wait time.Dur
 	if !c.mayAct() {
 		return &agent.TaskBatch{Backoff: time.Second}, nil
 	}
-	if tasks := q.take(maxTasksPerPoll, c.Now()); len(tasks) > 0 {
+	if tasks := c.gateDeviceCreates(ctx, hostID, q, q.take(maxTasksPerPoll, c.Now())); len(tasks) > 0 {
 		c.stampIssued(ctx, tasks)
 		return &agent.TaskBatch{Tasks: tasks}, nil
 	}
@@ -1379,7 +1407,7 @@ func (c *Controller) PollTasks(ctx context.Context, hostID string, wait time.Dur
 		if !c.mayAct() {
 			return &agent.TaskBatch{Backoff: time.Second}, nil
 		}
-		tasks := q.take(maxTasksPerPoll, c.Now())
+		tasks := c.gateDeviceCreates(ctx, hostID, q, q.take(maxTasksPerPoll, c.Now()))
 		c.stampIssued(ctx, tasks)
 		return &agent.TaskBatch{Tasks: tasks}, nil
 	}
@@ -1530,6 +1558,9 @@ func (c *Controller) ReportResult(ctx context.Context, hostID string, res agent.
 	if r.HostID != hostID {
 		return fmt.Errorf("host %s reported on runner %s, which belongs to host %s", hostID, r.ID, r.HostID)
 	}
+	// The final working set of a runner a remove task took off the host:
+	// no runner report carries it any more.
+	c.recordWorkingSet(ctx, r, res.WorkingSet)
 
 	c.recordRunnerCreationResult(ctx, hostID, r, res)
 
@@ -1571,6 +1602,14 @@ func (c *Controller) ReportResult(ctx context.Context, hostID string, res agent.
 			image = task.Spec.Image
 		}
 		c.noteImagePull(ctx, hostID, r.PoolID, image, "start", res.OK, res.Fault, res.Error)
+	}
+
+	if kind == agent.TaskStopIdleRunner && (!res.OK || (res.State != "" && res.State != store.RunnerRemoved)) {
+		// Only an actual exit can release this booking. A failed stop, lost
+		// attempt or unexpected state on a success result is not that evidence.
+		c.log.Info("an idle stop was not confirmed; the runner remains booked",
+			"runner", r.ID, "task", res.TaskID, "state", res.State, "error", res.Error)
+		return nil
 	}
 
 	if !res.OK && res.CleanupPending && kind == agent.TaskRemoveRunner {
@@ -1635,7 +1674,7 @@ func (c *Controller) publishRunnerByID(ctx context.Context, id string) {
 // cleansUp reports whether this task kind is one whose success means there is
 // less of the runner left on the host than there was.
 func cleansUp(kind agent.TaskKind) bool {
-	return kind == agent.TaskStopRunner || kind == agent.TaskRemoveRunner
+	return kind == agent.TaskStopRunner || kind == agent.TaskStopIdleRunner || kind == agent.TaskRemoveRunner
 }
 
 // noteCleanupFailure records on the runner's row that taking it away did not
@@ -1750,6 +1789,10 @@ func (c *Controller) applyReports(ctx context.Context, hostID string, reports []
 				"host", hostID, "runner", r.ID, "owner", r.HostID)
 			continue
 		}
+		// Before anything about the runner's lifecycle, which may stop here:
+		// a live report of a runner this side has finished with still carries
+		// what its job's readings saw, and a verdict that they missed some.
+		c.recordWorkingSet(ctx, r, rep.WorkingSet)
 		if rep.CleanupError != "" && r.State.Terminal() {
 			if err := c.noteCleanupFailure(ctx, r, agent.TaskRemoveRunner, rep.CleanupError); err != nil {
 				errs = append(errs, err)
@@ -2507,4 +2550,32 @@ func (c *Controller) EmbeddedAgent() *agent.Agent {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.embedded
+}
+
+// recordWorkingSet raises the working-set peak of the runner's job to what a
+// report carries (RunnerReport.WorkingSet): the most any of the agent's
+// readings of the runner saw. It is recorded for the job in progress, or for
+// the job the runner has just completed, because an ended runner's last
+// report can arrive after GitHub has closed the job. Whatever the runner's
+// state on this side.
+//
+// It writes jobs.peak_working_set_mb and nothing else: peak_memory_mb, the
+// runner's sample and everything scheduling reads are untouched, and the
+// history reads the column only under scheduler.working_set_history = on.
+//
+// The job's working set is marked untrusted, and its old figure kept, where
+// the agent says its readings did not cover the run, and for a runner that is
+// not ephemeral, whose kept peak may be an earlier job's. A report with no
+// working set (an older agent, or nothing read yet) records nothing. A final
+// verdict (the agent has judged the runner's end) is what makes the job's
+// working set count as a measurement at all (store.RecordJobWorkingSet).
+func (c *Controller) recordWorkingSet(ctx context.Context, r *store.Runner, ws *agent.WorkingSetReport) {
+	if ws == nil {
+		return
+	}
+	mb := ws.PeakBytes >> 20
+	trusted := mb > 0 && !ws.Incomplete && r.Ephemeral
+	if err := c.st.RecordJobWorkingSet(ctx, r.ID, mb, trusted, ws.Final, c.Now()); err != nil {
+		c.log.Debug("could not record a job's working set", "runner", r.ID, "error", err)
+	}
 }

@@ -106,6 +106,18 @@ type Stats struct {
 	CPUPercent  float64 `json:"cpu_percent"`
 	MemoryBytes int64   `json:"memory_bytes"`
 	MemoryLimit int64   `json:"memory_limit,omitempty"`
+	// WorkingSetBytes is the memory the container cannot give back without
+	// being killed: MemoryBytes less the page cache the kernel would drop
+	// first (WorkingSetOf). MemoryBytes is the cgroup's usage less only its
+	// inactive file cache, Docker's own figure, and keeps every file page a
+	// build has read twice: an idle runner measured 90 MB of active file cache
+	// beside 66 MB of its own memory. Zero where the engine did not say (an
+	// older engine, cgroup v1, the process backend): unknown, not empty.
+	WorkingSetBytes int64 `json:"working_set_bytes,omitempty"`
+	// Containers is the containers the sample added up, the runner first and
+	// then a docker-in-docker pair's sidecar: what the agent's faster memory
+	// samples read between two of these. In the agent only, never sent.
+	Containers []string `json:"-"`
 	// CPUAllocationFactor is filled by the agent. One is the creation quota;
 	// above one is elastic CPU and below one is host-pressure throttling.
 	CPUAllocationFactor float64 `json:"cpu_allocation_factor,omitempty"`
@@ -183,6 +195,8 @@ type HalfUse struct {
 	CPULimit    float64 `json:"cpu_limit,omitempty"`
 	MemoryBytes int64   `json:"memory_bytes"`
 	MemoryLimit int64   `json:"memory_limit,omitempty"`
+	// WorkingSetBytes is Stats.WorkingSetBytes for this container alone.
+	WorkingSetBytes int64 `json:"working_set_bytes,omitempty"`
 }
 
 // Info describes a backend's capabilities on this particular host. The agent
@@ -302,8 +316,14 @@ type Spec struct {
 	// daemon together, divided by the shares above rather than given whole to
 	// both (pairLimits). An agent that predates it gives both halves the whole
 	// figure, as it always has.
-	PairSize bool              `json:"pair_size,omitempty"`
-	Cache    store.CacheConfig `json:"cache"`
+	PairSize bool `json:"pair_size,omitempty"`
+	// DinDSharedLimit puts a docker-in-docker runner and its sidecar under one
+	// parent cgroup holding the pair's size between them (see
+	// store.Resources.DinDSharedLimit). An agent that predates it gives each
+	// container its own limit, which the scheduler charges for by the agent's
+	// features rather than by this field.
+	DinDSharedLimit bool              `json:"dind_shared_limit,omitempty"`
+	Cache           store.CacheConfig `json:"cache"`
 	// Tmpfs keeps the runner's work folder and /tmp in memory. A container
 	// backend mounts them; an agent that predates the field ignores it and the
 	// runner simply uses disk, which is why the controller warns about a pool
@@ -330,6 +350,18 @@ type Spec struct {
 	RunAsRoot bool `json:"run_as_root"`
 	// Network is an optional container network to attach to.
 	Network string `json:"network,omitempty"`
+	// ShmSizeMB is the size of the runner container's /dev/shm, in MB: the
+	// pool's runner_settings.shm_size_mb, or else runners.shm_size_mb, as the
+	// controller resolved it. Zero, which is also what a controller older than
+	// the field sends, leaves the engine's own 64 MB. It is held to the
+	// runner's memory limit, which its pages are charged to.
+	ShmSizeMB int64 `json:"shm_size_mb,omitempty"`
+	// Devices are host devices to map into the runner container (not a
+	// docker-in-docker sidecar), from the pool's runner_settings.devices. The
+	// agent refuses a runner whose devices it cannot give (devices.go). An
+	// agent older than the field ignores it, which is why only hosts with a
+	// label the pool selects run such a pool.
+	Devices []string `json:"devices,omitempty"`
 	// WorkDir is the host directory this runner may use as scratch space.
 	WorkDir string `json:"work_dir,omitempty"`
 	// RunnerVersion pins the actions/runner release for the process backend,
@@ -356,6 +388,18 @@ func (s *Spec) Validate() error {
 	}
 	if s.PullPolicy == store.PullPinnedOnly && !isDigestImageReference(s.Image) {
 		return errors.New("backend: pinned-only requires an image digest")
+	}
+	for _, d := range s.Devices {
+		if _, ok := store.PoolDevices[d]; !ok {
+			return fmt.Errorf("backend: %q is not a device a runner may be given", d)
+		}
+	}
+	if len(s.Devices) > 0 && s.DockerMode != store.DockerNone && s.DockerMode != "" {
+		// A privileged docker-in-docker sidecar is given every host device
+		// whatever HostConfig.Devices says, and a host socket lets the job
+		// ask the daemon for any of them: the pool's API validation says the
+		// same (store.DeviceProblems), and this holds it on the host.
+		return fmt.Errorf("backend: a runner that maps %s must use docker_mode none, not %s", strings.Join(s.Devices, ", "), s.DockerMode)
 	}
 	return nil
 }
@@ -427,6 +471,12 @@ type Backend interface {
 // agent reports the merge as unsupported rather than pretending it ran.
 type MergeWorkerRunner interface {
 	RunMergeWorker(ctx context.Context, image, workspace string) ([]byte, error)
+}
+
+// WorkerProber inspects the runner workload without executing a command in it.
+// An unsupported or failed inspection is never evidence that it is idle.
+type WorkerProber interface {
+	RunnerWorkerPresent(context.Context, Handle) (bool, error)
 }
 
 // TimedCreator is implemented by backends that expose creation timing. It is
@@ -541,9 +591,12 @@ type MemoryReading struct {
 	// UsageBytes is the working set -- the memory without the page cache the
 	// kernel gives back when asked -- and LimitBytes the limit it is measured
 	// against.
-	UsageBytes int64     `json:"usage_bytes"`
-	LimitBytes int64     `json:"limit_bytes"`
-	SampledAt  time.Time `json:"sampled_at"`
+	UsageBytes int64 `json:"usage_bytes"`
+	LimitBytes int64 `json:"limit_bytes"`
+	// WorkingSetBytes is the reading's Stats.WorkingSetBytes: the usage less
+	// all of its reclaimable page cache. Zero where the engine did not say.
+	WorkingSetBytes int64     `json:"working_set_bytes,omitempty"`
+	SampledAt       time.Time `json:"sampled_at"`
 }
 
 // LabelPrefix namespaces the container labels Zoomies writes.

@@ -14,6 +14,7 @@
  */
 import type { Host } from '../api/types';
 import { formatMegabytes, formatNumber } from '../format';
+import { bookedMemoryRow } from './booking';
 
 /**
  * The share of what may be placed that is already promised, from which the next
@@ -64,7 +65,12 @@ export function committedRows(host: Host): (CommittedRow & { hint: string })[] |
     });
   }
   const memTotal = host.allocatable_memory_mb ?? 0;
-  if (memTotal > 0) {
+  // With memory overcommitted the scheduler places against its booking
+  // ledger, not the typed sizes against allocatable: show that one.
+  const booked = bookedMemoryRow(host.memory_booking, host.name);
+  if (booked) {
+    rows.push(booked);
+  } else if (memTotal > 0) {
     const used = host.reserved_memory_mb ?? 0;
     rows.push({
       label: 'Memory',

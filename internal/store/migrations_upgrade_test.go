@@ -46,9 +46,6 @@ func atSchemaBefore(t *testing.T, name string) string {
 // existed.
 func atSchema(t *testing.T, n int) string {
 	t.Helper()
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "zoomies.db")
-
 	migs, err := loadMigrations()
 	if err != nil {
 		t.Fatalf("loadMigrations: %v", err)
@@ -56,6 +53,14 @@ func atSchema(t *testing.T, n int) string {
 	if n > len(migs) {
 		t.Fatalf("this build has %d migrations, so it cannot be rolled back to %d", len(migs), n)
 	}
+
+	return withMigrations(t, migs[:n])
+}
+
+func withMigrations(t *testing.T, migs []migration) string {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "zoomies.db")
 
 	// Applied straight onto the file rather than through Open, which would
 	// migrate to head on the way past. Trimming the ledger afterwards was the
@@ -71,7 +76,7 @@ func atSchema(t *testing.T, n int) string {
 		name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
 		t.Fatalf("creating the ledger: %v", err)
 	}
-	for _, m := range migs[:n] {
+	for _, m := range migs {
 		if _, err := db.ExecContext(ctx, m.sql); err != nil {
 			t.Fatalf("applying %s: %v", m.name, err)
 		}
@@ -843,5 +848,37 @@ func TestAnUpgradeDoesNotPromoteWhatWasMadeAfterTheRoleSplit(t *testing.T) {
 	}
 	if got := roleOf("tok_after"); got != string(RoleAdmin) {
 		t.Errorf("a token minted after the split was elevated to %q", got)
+	}
+}
+
+// Vision shipped two migrations with prefixes later used upstream. Opening an
+// existing ledger must apply both upstream names without replaying Vision SQL.
+func TestVisionWorkingSetUpgrade(t *testing.T) {
+	migs, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vision []migration
+	for _, m := range migs {
+		if m.name < "0135_" || m.name == "0135_job_working_set_peak.sql" || m.name == "0136_job_working_set_final.sql" {
+			vision = append(vision, m)
+		}
+	}
+	path := withMigrations(t, vision)
+	ctx := context.Background()
+	s, err := Open(ctx, Options{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	applied, err := s.AppliedMigrations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != len(migs) || len(applied)-len(vision) < 14 {
+		t.Fatalf("upgraded %d names to %d, want all %d", len(vision), len(applied), len(migs))
+	}
+	if err := s.IntegrityCheck(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

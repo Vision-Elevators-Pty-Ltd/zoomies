@@ -15,7 +15,13 @@ import (
 // because that normalises a value before it is stored and a file does not.
 var validatedEnums = map[string]func(c *Config, v string){
 	"scheduler.history_sizing":         func(c *Config, v string) { c.Scheduler.HistorySizing = v },
+	"scheduler.history_raise":          func(c *Config, v string) { c.Scheduler.HistoryRaise = v },
+	"scheduler.oldest_first":           func(c *Config, v string) { c.Scheduler.OldestFirst = v },
 	"scheduler.host_order":             func(c *Config, v string) { c.Scheduler.HostOrder = v },
+	"scheduler.memory_booking":         func(c *Config, v string) { c.Scheduler.MemoryBooking = v },
+	"scheduler.memory_admission":       func(c *Config, v string) { c.Scheduler.MemoryAdmission = v },
+	"scheduler.working_set_history":    func(c *Config, v string) { c.Scheduler.WorkingSetHistory = v },
+	"scheduler.working_set_sampling":   func(c *Config, v string) { c.Scheduler.WorkingSetSampling = v },
 	"scheduler.placement_mode":         func(c *Config, v string) { c.Scheduler.PlacementMode = v },
 	"scheduler.size_routing":           func(c *Config, v string) { c.Scheduler.SizeRouting = v },
 	"scheduler.auto_pools":             func(c *Config, v string) { c.Scheduler.AutoPools = v },
@@ -120,6 +126,10 @@ func TestTheRegistryChoicesAreTheOnesTheSchedulerAndStoreDefine(t *testing.T) {
 		}
 	}
 	sameSet("scheduler.host_order", scheduler.HostOrders)
+	sameSet("scheduler.memory_booking", scheduler.BookingModes)
+	sameSet("scheduler.memory_admission", scheduler.AdmissionModes)
+	sameSet("scheduler.history_raise", scheduler.HistoryRaiseModes)
+	sameSet("scheduler.oldest_first", scheduler.OldestFirstModes)
 	sameSet("scheduler.size_routing", scheduler.SizeModes)
 	sameSet("scheduler.auto_pools", scheduler.SizeModes)
 	sameSet("scheduler.size_default_class", []string{string(store.SizeSmall), string(store.SizeMedium), string(store.SizeLarge)})

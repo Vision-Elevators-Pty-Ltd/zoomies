@@ -172,6 +172,7 @@ func runAgentDaemon(ctx context.Context, e *env, args []string) error {
 		Logger:                  log,
 		UpdateDir:               agentUpdateDir(cfg.Path()),
 		HelperHost:              agent.LocalHelperHost,
+		DevicesOnly:             cfg.Agent.DevicesOnly,
 		// Asked only to look at the helper's units, so that a helper that has
 		// stopped is told from one that is slow; the repair itself is root's.
 		UnitRun:   channel.RunCommand,

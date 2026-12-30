@@ -200,6 +200,12 @@ test('a row stays put for a moment under a mouse aimed at its tick box', async (
   const first = rows.first().getByRole('checkbox');
   const name = (await first.getAttribute('aria-label'))!;
   await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 5_000);
+  // Fleet boot and takeRows can bump fleet.shape after the first render, leaving
+  // a debounced live refresh pending when pauseAt jumps the clock forward. Let
+  // any boot refresh finish and advance past LIVE_EVERY_MS before flipping turned.
+  await page.waitForTimeout(250);
+  await page.clock.runFor(1_500);
+  await page.waitForTimeout(250);
 
   turned = true;
   await first.hover();

@@ -88,6 +88,11 @@ const (
 	// server.bind may move the instance's front door; an operator who may set
 	// scheduler.max_runners may not.
 	//
+	// Who the process believes about identity is on the same side of that line.
+	// oidc.* decides who somebody is and which role they hold, this one
+	// included, so an administrator who could set it could hand themselves the
+	// role above their own.
+	//
 	// On the ordinary single-team instance this separates nothing, because
 	// the account that installed it holds platform and sees what an
 	// administrator saw before. It earns its keep on an instance one team
@@ -298,7 +303,7 @@ var registry = buildRegistry([]Setting{
 	},
 	{
 		Key: "assistant.allow_private_provider", Label: "Allow a private provider address", Env: "ZOOMIES_ASSISTANT_ALLOW_PRIVATE_PROVIDER", Kind: KindBool, Scope: ScopePlatform, Live: true,
-		Summary: "Let an assistant provider's address name this machine or a private network, which is where a local model lives. Off, saving one is refused, and the refusal names this switch. It opens only the assistant's providers; security.allow_private_egress is not consulted for them and stays as it is.",
+		Summary: "Let an assistant provider's address name this machine or a private network, which is where a local model lives. Off, saving one is refused, and a name that resolves there is refused when the assistant connects; both refusals name this switch. It opens only the assistant's providers; security.allow_private_egress is not consulted for them and stays as it is.",
 	},
 	{
 		Key: "assistant.local_only", Label: "Local models only", Env: "ZOOMIES_ASSISTANT_LOCAL_ONLY", Kind: KindBool, Scope: ScopePlatform, Live: true,
@@ -374,7 +379,7 @@ var registry = buildRegistry([]Setting{
 	},
 	{
 		Key: "github.toolchain_scan_interval", Label: "Toolchain scan interval", Env: "ZOOMIES_TOOLCHAIN_SCAN_INTERVAL", Kind: KindDuration, Scope: ScopeInstance, Live: true,
-		Summary: "How often every workflow is read for the toolchain versions each pool's jobs install. 0, the default, scans only when asked: a scan reads every workflow file in every repository, from the GitHub quota the scheduler shares.",
+		Summary: "How often every workflow is read for the toolchain versions each pool's jobs install. 0, the default, scans only when asked, and once after the controller starts if a pool keeps the action archives or a tool cache: a scan reads every workflow file in every repository, from the GitHub quota the scheduler shares.",
 	},
 	{
 		Key: "github.poll_interval", Label: "Poll interval", Env: "ZOOMIES_POLL_INTERVAL", Kind: KindDuration, Scope: ScopeInstance, Live: true,
@@ -868,67 +873,67 @@ var registry = buildRegistry([]Setting{
 	// oidc -- single sign-on.
 	// ---------------------------------------------------------------------
 	{
-		Key: "oidc.enabled", Label: "Single sign-on", Env: "ZOOMIES_OIDC_ENABLED", Kind: KindBool, Scope: ScopeInstance,
+		Key: "oidc.enabled", Label: "Single sign-on", Env: "ZOOMIES_OIDC_ENABLED", Kind: KindBool, Scope: ScopePlatform,
 		Summary:       "Offer single sign-on as well as local accounts.",
 		RestartReason: "the provider is discovered at startup, and discovery is a network call that must not happen inside a settings request",
 	},
 	{
-		Key: "oidc.issuer", Label: "Issuer URL", Env: "ZOOMIES_OIDC_ISSUER", Kind: KindString, Scope: ScopeInstance,
+		Key: "oidc.issuer", Label: "Issuer URL", Env: "ZOOMIES_OIDC_ISSUER", Kind: KindString, Scope: ScopePlatform,
 		Summary:       "The identity provider's issuer URL, from which its endpoints are discovered.",
 		RestartReason: "the provider is discovered at startup",
 	},
 	{
-		Key: "oidc.client_id", Label: "Client ID", Env: "ZOOMIES_OIDC_CLIENT_ID", Kind: KindString, Scope: ScopeInstance,
+		Key: "oidc.client_id", Label: "Client ID", Env: "ZOOMIES_OIDC_CLIENT_ID", Kind: KindString, Scope: ScopePlatform,
 		Summary:       "The client this controller identifies itself as.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.client_secret", Label: "Client secret", Env: "ZOOMIES_OIDC_CLIENT_SECRET", Kind: KindString, Scope: ScopeInstance, Secret: true,
+		Key: "oidc.client_secret", Label: "Client secret", Env: "ZOOMIES_OIDC_CLIENT_SECRET", Kind: KindString, Scope: ScopePlatform, Secret: true,
 		Summary:       "The client secret that goes with it.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.redirect_url", Label: "Redirect URL", Env: "ZOOMIES_OIDC_REDIRECT_URL", Kind: KindString, Scope: ScopeInstance,
+		Key: "oidc.redirect_url", Label: "Redirect URL", Env: "ZOOMIES_OIDC_REDIRECT_URL", Kind: KindString, Scope: ScopePlatform,
 		Summary:       "Where the provider sends the browser back to. Empty derives it from the external URL.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.scopes", Label: "Scopes", Env: "ZOOMIES_OIDC_SCOPES", Kind: KindStrings, Scope: ScopeInstance,
+		Key: "oidc.scopes", Label: "Scopes", Env: "ZOOMIES_OIDC_SCOPES", Kind: KindStrings, Scope: ScopePlatform,
 		Summary:       "The scopes asked for at sign-in.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.username_claim", Label: "Username claim", Env: "ZOOMIES_OIDC_USERNAME_CLAIM", Kind: KindString, Scope: ScopeInstance,
+		Key: "oidc.username_claim", Label: "Username claim", Env: "ZOOMIES_OIDC_USERNAME_CLAIM", Kind: KindString, Scope: ScopePlatform,
 		Summary:       "The token claim that becomes a Zoomies username.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.groups_claim", Label: "Groups claim", Env: "ZOOMIES_OIDC_GROUPS_CLAIM", Kind: KindString, Scope: ScopeInstance,
+		Key: "oidc.groups_claim", Label: "Groups claim", Env: "ZOOMIES_OIDC_GROUPS_CLAIM", Kind: KindString, Scope: ScopePlatform,
 		Summary:       "The token claim listing the groups a user is in.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.platform_groups", Label: "Platform groups", Env: "ZOOMIES_OIDC_PLATFORM_GROUPS", Kind: KindStrings, Scope: ScopeInstance,
+		Key: "oidc.platform_groups", Label: "Platform groups", Env: "ZOOMIES_OIDC_PLATFORM_GROUPS", Kind: KindStrings, Scope: ScopePlatform,
 		Summary:       "Provider groups whose members get the platform role, above administrator.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.admin_groups", Label: "Administrator groups", Env: "ZOOMIES_OIDC_ADMIN_GROUPS", Kind: KindStrings, Scope: ScopeInstance,
+		Key: "oidc.admin_groups", Label: "Administrator groups", Env: "ZOOMIES_OIDC_ADMIN_GROUPS", Kind: KindStrings, Scope: ScopePlatform,
 		Summary:       "Provider groups whose members get the administrator role.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.operator_groups", Label: "Operator groups", Env: "ZOOMIES_OIDC_OPERATOR_GROUPS", Kind: KindStrings, Scope: ScopeInstance,
+		Key: "oidc.operator_groups", Label: "Operator groups", Env: "ZOOMIES_OIDC_OPERATOR_GROUPS", Kind: KindStrings, Scope: ScopePlatform,
 		Summary:       "Provider groups whose members get the operator role. A user in no mapped group is a viewer.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.allow_signup", Label: "Create accounts on first sign-in", Env: "ZOOMIES_OIDC_ALLOW_SIGNUP", Kind: KindBool, Scope: ScopeInstance,
+		Key: "oidc.allow_signup", Label: "Create accounts on first sign-in", Env: "ZOOMIES_OIDC_ALLOW_SIGNUP", Kind: KindBool, Scope: ScopePlatform,
 		Summary:       "Create an account on a first successful single sign-on, rather than refusing anyone not already here.",
 		RestartReason: "the provider is configured at startup",
 	},
 	{
-		Key: "oidc.link_by_username", Label: "Link sign-on to local accounts", Env: "ZOOMIES_OIDC_LINK_BY_USERNAME", Kind: KindBool, Scope: ScopeInstance,
+		Key: "oidc.link_by_username", Label: "Link sign-on to local accounts", Env: "ZOOMIES_OIDC_LINK_BY_USERNAME", Kind: KindBool, Scope: ScopePlatform,
 		Summary:       "Let a first single sign-on take over an existing local account with the same username. Turn it on for the one migration where that is the intention, then turn it off again.",
 		RestartReason: "the provider is configured at startup",
 	},

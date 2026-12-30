@@ -73,6 +73,11 @@ type ToolchainScan struct {
 	// Fills maps a pool ID to its tool cache's latest fill on each host,
 	// for the pools that keep one; see toolfill.go.
 	Fills map[string][]ToolCacheFill `json:"fills"`
+	// Actions is every action the workflows pin to a commit, the ones the
+	// most repositories use first; see actionfill.go.
+	Actions []ActionDemand `json:"actions"`
+	// ActionFills is each host's latest fill of its action archive cache.
+	ActionFills []ActionCacheFill `json:"action_fills"`
 }
 
 // scannedRequirement is one requirement and the repository it was found in.
@@ -89,6 +94,15 @@ type toolchainScans struct {
 	latest  ToolchainScan
 	// fills is pool ID to host ID to that host's latest fill.
 	fills map[string]map[string]ToolCacheFill
+	// actionFills is host ID to that host's latest fill of its action
+	// archive cache.
+	actionFills map[string]ActionCacheFill
+	// actionNames is a repository's name as a workflow wrote it, in lower
+	// case, to what GitHub called that repository when last asked.
+	actionNames map[string]actionName
+	// agentStarts is host ID to when its agent process last said it started,
+	// so a restart inside the heartbeat window can be told from a beat.
+	agentStarts map[string]time.Time
 }
 
 // ErrToolchainScanRunning is returned when a scan is asked for while one is
@@ -111,6 +125,10 @@ func (c *Controller) ToolchainScanResult() ToolchainScan {
 		out.Installations = []ToolchainScanInstallation{}
 	}
 	out.Fills = c.toolFillsByPool()
+	if out.Actions == nil {
+		out.Actions = []ActionDemand{}
+	}
+	out.ActionFills = c.actionFillsByHost()
 	return out
 }
 
@@ -153,6 +171,7 @@ func (c *Controller) startToolchainScan(ctx context.Context) error {
 		// What the scan found is what the pools' caches are filled with, so
 		// every scan, scheduled or asked for, is followed by a fill.
 		c.fillToolCaches(ctx, scan)
+		c.fillActionCaches(ctx, scan)
 	})
 	return nil
 }
@@ -163,6 +182,7 @@ func (c *Controller) scanToolchains(ctx context.Context) ToolchainScan {
 	scan := ToolchainScan{StartedAt: &started}
 
 	var found []scannedRequirement
+	pins := newActionPins()
 	insts, err := c.st.ListInstallations(ctx)
 	if err != nil {
 		c.log.Warn("could not list installations to scan their workflows", "error", err)
@@ -174,7 +194,7 @@ func (c *Controller) scanToolchains(ctx context.Context) ToolchainScan {
 		if IsDemoID(inst.ID) {
 			continue
 		}
-		report, reqs := c.scanInstallation(ctx, inst)
+		report, reqs := c.scanInstallation(ctx, inst, pins)
 		scan.Installations = append(scan.Installations, report)
 		found = append(found, reqs...)
 	}
@@ -184,6 +204,7 @@ func (c *Controller) scanToolchains(ctx context.Context) ToolchainScan {
 		c.log.Warn("could not list pools to match scanned workflows against", "error", err)
 	}
 	scan.Pools, scan.Unmatched = aggregateToolchains(pools, found)
+	scan.Actions = actionDemand(pins.pinned)
 	finished := c.Now()
 	scan.FinishedAt = &finished
 	c.log.Info("scanned workflows for the toolchains they install",
@@ -192,8 +213,10 @@ func (c *Controller) scanToolchains(ctx context.Context) ToolchainScan {
 	return scan
 }
 
-// scanInstallation reads one installation's workflows.
-func (c *Controller) scanInstallation(ctx context.Context, inst *store.Installation) (ToolchainScanInstallation, []scannedRequirement) {
+// scanInstallation reads one installation's workflows. The actions they pin to
+// a commit are added to pins, each under the name GitHub gives its repository
+// and with the repositories that use it.
+func (c *Controller) scanInstallation(ctx context.Context, inst *store.Installation, pins *actionPins) (ToolchainScanInstallation, []scannedRequirement) {
 	report := ToolchainScanInstallation{InstallationID: inst.ID, Target: inst.Target}
 	now := c.Now()
 	if c.githubHeld(inst.ID, now) {
@@ -241,6 +264,13 @@ func (c *Controller) scanInstallation(ctx context.Context, inst *store.Installat
 				// A workflow GitHub itself would refuse to run asks for
 				// nothing; it is not worth failing the repository over.
 				continue
+			}
+			// The file parsed a moment ago, and the local actions it names
+			// are the reader's to remember, so this costs no request.
+			found, _ := toolscan.PinnedActions(wf.Path, wf.Content, toolscan.Options{ReadLocal: local.read})
+			for _, pin := range found {
+				pin.Repository = c.actionRepository(ctx, client, pins, pin.Repository)
+				pins.add(pin, src.repo.FullName)
 			}
 			for _, r := range reqs {
 				out = append(out, scannedRequirement{installationID: inst.ID, repo: src.repo.FullName, req: r})
@@ -376,4 +406,31 @@ func sortDemand(ds []ToolchainDemand) {
 		}
 		return a.Unresolved < b.Unresolved
 	})
+}
+
+// agentRestarted records when hostID's agent process started and reports
+// whether that has changed since its last beat. A host this controller has not
+// heard from since it started is not a restart: it is filled by the scan the
+// controller runs on starting, or by its registration. An agent too old to say
+// never reads as restarted.
+func (c *Controller) agentRestarted(hostID string, started *time.Time) bool {
+	if started == nil {
+		return false
+	}
+	c.toolchains.mu.Lock()
+	defer c.toolchains.mu.Unlock()
+	if c.toolchains.agentStarts == nil {
+		c.toolchains.agentStarts = map[string]time.Time{}
+	}
+	prev, seen := c.toolchains.agentStarts[hostID]
+	c.toolchains.agentStarts[hostID] = *started
+	return seen && !prev.Equal(*started)
+}
+
+// fillCachesOnConnect is what a host that has just connected is sent from the
+// last scan, held in memory so no request to GitHub is made. It queues tasks
+// for the agent to pick up; the controller never dials a host.
+func (c *Controller) fillCachesOnConnect(ctx context.Context, h *store.Host) {
+	c.fillToolCachesOnConnect(ctx, h)
+	c.fillActionCachesOnConnect(ctx, h)
 }

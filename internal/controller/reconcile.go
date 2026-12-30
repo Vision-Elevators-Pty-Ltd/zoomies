@@ -152,6 +152,7 @@ func (c *Controller) reconcileLocked(ctx context.Context) (time.Time, error) {
 	c.noteHolds(ctx, snap, plan)
 	if !c.transferDraining.Load() {
 		done = c.stepTimer(loopReconcile, stepFallbacks)
+		c.syncClaims(ctx, snap, plan)
 		c.routeFallbacks(ctx, snap, plan)
 		c.publishCapacitySignals(ctx, snap, plan)
 		done()
@@ -1128,6 +1129,9 @@ func (c *Controller) DrainRunner(ctx context.Context, runnerID, reason string, c
 	if r.State == store.RunnerBusy && !confirmed {
 		return nil, fmt.Errorf("%w: runner %s has scheduler.drain_grace to finish its job and is then stopped", ErrConfirmationRequired, r.Name)
 	}
+	if waitingForItsJob(r) {
+		return r, nil
+	}
 	if reason == "" {
 		reason = "drained by an operator"
 	}
@@ -1137,7 +1141,8 @@ func (c *Controller) DrainRunner(ctx context.Context, runnerID, reason string, c
 // RemoveRunner tears a runner down now and deletes its GitHub registration.
 // Without force it drains instead, which still ends a running job after the
 // stop timeout -- so the unforced path asks for the same acknowledgement a
-// direct drain does.
+// direct drain does. Asked again while that drain waits for the job, it goes on
+// waiting: only force takes the time back.
 func (c *Controller) RemoveRunner(ctx context.Context, runnerID, reason string, force, confirmed bool) (*store.Runner, error) {
 	r, err := c.st.GetRunner(ctx, runnerID)
 	if err != nil {
@@ -1152,10 +1157,19 @@ func (c *Controller) RemoveRunner(ctx context.Context, runnerID, reason string, 
 		}
 		return c.drainRunner(ctx, r, reason+" (draining first so the running job finishes)", nil, false)
 	}
-	if r.State == store.RunnerRemoved {
+	if r.State == store.RunnerRemoved || (!force && waitingForItsJob(r)) {
 		return r, nil
 	}
 	return c.removeRunner(ctx, r, reason, nil)
+}
+
+// waitingForItsJob is a drained runner whose job still has its drain grace.
+// finishDrainsAfterJobs stops it when the job ends or the grace runs out, so a
+// second request has nothing to add but the loss of the job, and an operator
+// makes one readily: a pool that answers "still finishing" says to delete it
+// again.
+func waitingForItsJob(r *store.Runner) bool {
+	return r.State == store.RunnerDraining && r.DrainAfterJob && r.CurrentJobID != ""
 }
 
 func (c *Controller) drainRunnerID(ctx context.Context, id, reason string, pool *store.Pool) error {
@@ -1286,6 +1300,16 @@ func (c *Controller) drainAfterJob(ctx context.Context, r *store.Runner, reason 
 	return updated, true
 }
 
+// drainGrace is how long a drained runner's job is given to finish: its pool's
+// own figure when the pool sets one, the fleet's otherwise. A pool that cannot
+// be read follows the fleet, which is what it did before pools could say.
+func (c *Controller) drainGrace(ctx context.Context, r *store.Runner) time.Duration {
+	if p, err := c.st.GetPool(ctx, r.PoolID); err == nil && p.RunnerSettings.DrainGrace != nil {
+		return p.RunnerSettings.DrainGrace.Duration()
+	}
+	return c.cfg().Scheduler.DrainGrace
+}
+
 // finishDrainsAfterJobs stops the runners drainAfterJob left to finish their
 // job, once it has ended. Each has its registration withdrawn first, which
 // GitHub refuses while the runner is running a job; a refusal leaves it for the
@@ -1293,7 +1317,9 @@ func (c *Controller) drainAfterJob(ctx context.Context, r *store.Runner, reason 
 // scheduler.drain_grace is stopped with its runner, as every drain's job was
 // after five minutes: the bound is what lets a drained host empty rather than
 // wait on the longest job somebody started, and what changes is that the job
-// has that time to itself. A grace of zero waits for the job.
+// has that time to itself. A grace of zero waits for the job. A pool that sets
+// runner_settings.drain_grace has its own figure, because how long a job may
+// reasonably still need depends on the jobs the pool runs.
 func (c *Controller) finishDrainsAfterJobs(ctx context.Context) {
 	runners, err := c.st.RunnersDrainingAfterJob(ctx)
 	if err != nil {
@@ -1305,7 +1331,7 @@ func (c *Controller) finishDrainsAfterJobs(ctx context.Context) {
 			return
 		}
 		if r.CurrentJobID != "" {
-			grace := c.cfg().Scheduler.DrainGrace
+			grace := c.drainGrace(ctx, r)
 			if grace <= 0 || r.DrainingSince == nil {
 				continue
 			}
@@ -1582,10 +1608,9 @@ func (c *Controller) failRunner(ctx context.Context, id, reason string, fault st
 //
 // A JIT-registered runner carries the ID GitHub minted for it. One registered
 // with a registration token -- a non-ephemeral pool -- has none until GitHub
-// is asked, so it is looked up by name; the alternative was the container's
-// own config.sh remove on exit, with a registration token that expires after
-// an hour and had usually expired, leaving exactly the ghost that comment
-// promised to prevent.
+// is asked, so it is looked up by name. Nothing on the host does this: the
+// container's own config.sh remove on exit needed the registration token kept
+// where every job could take it, and an hour old it no longer worked anyway.
 func (c *Controller) deleteRegistration(ctx context.Context, r *store.Runner, pool *store.Pool) {
 	if !c.mayAct() {
 		return

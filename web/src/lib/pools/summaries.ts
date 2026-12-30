@@ -149,6 +149,7 @@ function timings(draft: PoolDraft): number {
   return [
     draft.provision_timeout,
     draft.drain_timeout,
+    draft.drain_grace,
     draft.max_runner_lifetime,
     draft.scale_up_delay,
     draft.docker_wait,
@@ -185,6 +186,7 @@ function speed(draft: PoolDraft): string {
     draft.cache_enabled
       ? `${draft.cache_scope === 'repository' ? 'per-repository' : 'shared'} cache${draft.cache_tools ? ' with tools' : ''}${draft.cache_service && containers ? ', served from the host' : ''}`
       : 'no cache',
+    draft.cache_actions && containers ? 'action archives from the host' : false,
   ]);
 }
 

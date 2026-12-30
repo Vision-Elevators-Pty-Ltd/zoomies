@@ -1292,9 +1292,20 @@ paths:
       tags: [auth]
       summary: Start turning two-step verification on
       description: >-
-        Returns a new key as text, as an otpauth:// address and as a QR code drawn on the
-        server. Nothing changes at sign-in until /auth/two-step/confirm accepts a code from it.
+        Takes the current password, because whoever finishes the setup holds the phone that
+        signs in afterwards. Returns a new key as text, as an otpauth:// address and as a QR
+        code drawn on the server. Nothing changes at sign-in until /auth/two-step/confirm
+        accepts a code from it.
       x-zoomies-role: viewer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, format: password }
       responses:
         "200":
           description: A new key
@@ -1304,6 +1315,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "409": { $ref: "#/components/responses/Conflict" }
         "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/RateLimited" }
 
   /auth/two-step/confirm:
     post:
@@ -1566,6 +1578,8 @@ paths:
         (an API token, or auth turned off); a client keeps their decisions in the browser.
         These are the account's own reading of the fleet: `GET /problems` is unaffected.
       x-zoomies-role: viewer
+      parameters:
+        - $ref: "#/components/parameters/ControllerSettles"
       responses:
         "200":
           description: OK
@@ -1582,6 +1596,8 @@ paths:
         holds. A patch rather than a replacement, so two open tabs that each snooze a
         different problem both keep theirs.
       x-zoomies-role: viewer
+      parameters:
+        - $ref: "#/components/parameters/ControllerSettles"
       requestBody:
         required: true
         content:
@@ -1643,8 +1659,8 @@ paths:
       description: >-
         Where the identity provider sends the browser back. On success the session cookie is
         set and the browser is redirected into the app; on any failure it is redirected to
-        the login page with the reason in the query string, because whoever is here is a
-        person trying to sign in and that is where they can try again.
+        the login page with the reason in a cookie that page reads once, because whoever is
+        here is a person trying to sign in and that is where they can try again.
       security: []
       parameters:
         - { name: code, in: query, schema: { type: string } }
@@ -2606,10 +2622,11 @@ paths:
                       can say what it is overriding. They are here rather than on
                       `/settings` because creating a pool is an operator action and
                       reading the settings page is an administrator's.
-                    required: [provision_timeout, drain_timeout, max_runner_lifetime, scale_up_delay, docker_wait, shm_size_mb]
+                    required: [provision_timeout, drain_timeout, drain_grace, max_runner_lifetime, scale_up_delay, docker_wait, shm_size_mb]
                     properties:
                       provision_timeout: { type: string, examples: ["20m0s"] }
                       drain_timeout: { type: string, examples: ["5m0s"] }
+                      drain_grace: { type: string, examples: ["5m0s"] }
                       max_runner_lifetime: { type: string, examples: ["24h0m0s"] }
                       scale_up_delay: { type: string, examples: ["0s"] }
                       docker_wait:
@@ -2875,7 +2892,7 @@ paths:
       parameters:
         - name: drain
           in: query
-          description: Let running jobs finish first. The default, and the only safe choice while work is in flight.
+          description: Give running jobs `scheduler.drain_grace` to finish first, five minutes unless changed. The default; a job that takes longer is stopped.
           schema: { type: boolean, default: true }
         - name: force
           in: query
@@ -3116,7 +3133,9 @@ paths:
         against the pool the scheduler would give it. A version the workflows
         do not state -- read from a file in the repository, or chosen by an
         expression -- is listed with the reason rather than guessed. Empty
-        until the first scan finishes.
+        until the first scan finishes. `actions` lists every action the
+        workflows pin to a commit, under the name GitHub gives its repository,
+        and `action_fills` each host's latest fill of its action archive cache.
       x-zoomies-role: viewer
       responses:
         "200":
@@ -3136,7 +3155,9 @@ paths:
         installation can see, which spends the GitHub quota the scheduler
         shares. When it finishes, every pool that keeps a tool cache is filled
         with the versions it found, on each host that can run the pool;
-        GET /toolchains reports each fill under `fills`.
+        GET /toolchains reports each fill under `fills`. Every host that can
+        run a pool with `cache.actions` set is sent the actions the workflows
+        pin to a commit, and reports under `action_fills`.
       x-zoomies-role: operator
       responses:
         "202":
@@ -3375,7 +3396,14 @@ paths:
       description: Always restricted to queued jobs belonging to this fleet. Counts respect all filters except provisioning status.
       x-zoomies-role: viewer
       parameters:
-        - { name: branch, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
+        - name: branch
+          in: query
+          description: >-
+            Only jobs of exactly this branch. Repeat the parameter for several; commas are
+            not separators, because Git allows one in a branch name.
+          schema: { type: array, items: { type: string } }
+          style: form
+          explode: true
         - { name: provisioning, in: query, schema: { type: array, items: { type: string, enum: [ready, expedited, paused, deleted] } }, style: form, explode: true }
         - { name: repo, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: workflow, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
@@ -3384,7 +3412,12 @@ paths:
         - { name: state, in: query, schema: { type: array, items: { $ref: "#/components/schemas/JobState" } }, style: form, explode: true }
         - { name: conclusion, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: label, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
-        - { name: q, in: query, schema: { type: string } }
+        - name: q
+          in: query
+          description: >-
+            Text to find in the repository, workflow, job name, runner name or branch, or a
+            whole run number (with or without its #), GitHub run ID, GitHub job ID or job ID.
+          schema: { type: string }
         - { name: since, in: query, schema: { type: string, format: date-time } }
         - { name: until, in: query, schema: { type: string, format: date-time } }
         - name: unmatched
@@ -3439,7 +3472,14 @@ paths:
       summary: Snapshot all matching queued item IDs, capped at 5000
       x-zoomies-role: viewer
       parameters:
-        - { name: branch, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
+        - name: branch
+          in: query
+          description: >-
+            Only jobs of exactly this branch. Repeat the parameter for several; commas are
+            not separators, because Git allows one in a branch name.
+          schema: { type: array, items: { type: string } }
+          style: form
+          explode: true
         - { name: provisioning, in: query, schema: { type: array, items: { type: string, enum: [ready, expedited, paused, deleted] } }, style: form, explode: true }
         - { name: repo, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: workflow, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
@@ -3448,7 +3488,12 @@ paths:
         - { name: state, in: query, schema: { type: array, items: { $ref: "#/components/schemas/JobState" } }, style: form, explode: true }
         - { name: conclusion, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: label, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
-        - { name: q, in: query, schema: { type: string } }
+        - name: q
+          in: query
+          description: >-
+            Text to find in the repository, workflow, job name, runner name or branch, or a
+            whole run number (with or without its #), GitHub run ID, GitHub job ID or job ID.
+          schema: { type: string }
         - { name: since, in: query, schema: { type: string, format: date-time } }
         - { name: until, in: query, schema: { type: string, format: date-time } }
         - name: unmatched
@@ -3536,7 +3581,14 @@ paths:
       summary: Job history
       x-zoomies-role: viewer
       parameters:
-        - { name: branch, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
+        - name: branch
+          in: query
+          description: >-
+            Only jobs of exactly this branch. Repeat the parameter for several; commas are
+            not separators, because Git allows one in a branch name.
+          schema: { type: array, items: { type: string } }
+          style: form
+          explode: true
         - { name: provisioning, in: query, schema: { type: array, items: { type: string, enum: [ready, expedited, paused, deleted] } }, style: form, explode: true }
         - { name: repo, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: workflow, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
@@ -3554,7 +3606,12 @@ paths:
         - { name: state, in: query, schema: { type: array, items: { $ref: "#/components/schemas/JobState" } }, style: form, explode: true }
         - { name: conclusion, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: label, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
-        - { name: q, in: query, schema: { type: string } }
+        - name: q
+          in: query
+          description: >-
+            Text to find in the repository, workflow, job name, runner name or branch, or a
+            whole run number (with or without its #), GitHub run ID, GitHub job ID or job ID.
+          schema: { type: string }
         - name: since
           in: query
           description: Only jobs queued at or after this instant. The start is included.
@@ -3578,6 +3635,19 @@ paths:
           description: >-
             Only jobs that finished before this instant. The end is not included, so two
             windows cut at one instant count every job once.
+          schema: { type: string, format: date-time }
+        - name: running_since
+          in: query
+          description: >-
+            With `running_until`, only jobs a runner was working on at some point between the
+            two instants: a job counts when it had not finished before this one and started
+            before the other. One still running counts, and one that never started does not.
+          schema: { type: string, format: date-time }
+        - name: running_until
+          in: query
+          description: >-
+            Only jobs that started before this instant. The end is not included. See
+            `running_since`.
           schema: { type: string, format: date-time }
         - name: controller_version
           in: query
@@ -3680,11 +3750,8 @@ paths:
         - name: eli_repairable
           in: query
           description: >-
-            Only the jobs of runs a pull request started, plus those whose trigger the
-            controller has not read yet. Eli repairs a pull request's branch and
-            nothing else, so the failure of a push, merge or scheduled run is left out.
-            The Overview's failures panel sends it with `attention` so that every row it
-            lists is one Eli can be offered.
+            Only include jobs from confirmed pull request runs without runner faults.
+            Omit this filter to see failures regardless of trigger.
           schema: { type: boolean }
         - name: faulted
           in: query
@@ -3778,6 +3845,17 @@ paths:
           description: >-
             Narrow the jobs counted to those that finished before this instant. The end is
             not included.
+          schema: { type: string, format: date-time }
+        - name: running_since
+          in: query
+          description: >-
+            Narrow the jobs counted to those that had not finished before this instant, inside
+            the window `since` and `until` already cut by queue time. With `running_until`,
+            the jobs that were running at some point between the two.
+          schema: { type: string, format: date-time }
+        - name: running_until
+          in: query
+          description: Narrow the jobs counted to those that started before this instant.
           schema: { type: string, format: date-time }
         - name: group_by
           in: query
@@ -3874,16 +3952,17 @@ paths:
     post:
       operationId: rerunJobWorkflow
       tags: [jobs]
-      summary: Ask GitHub to run this run's failed jobs again
+      summary: Ask GitHub to run this job again
       description: >-
         The remedy for a job the fleet broke. A job whose runner died did not fail on
         its merits, and running it again is the ordinary fix; this saves finding the run
         on GitHub to press the button there.
 
-        GitHub has no job-level rerun, so this re-runs **every failed job in the run**,
-        not only this one. The request is asynchronous and nothing local is changed: the
-        rerun arrives as new deliveries with a higher `run_attempt`, through the same
-        webhook path as everything else.
+        GitHub runs this job and any job that names it in `needs`. A job recorded without
+        a GitHub job ID falls back to the run-level call, which re-runs **every failed job
+        in the run**. The request is asynchronous and nothing local is changed: the rerun
+        arrives as new deliveries with a higher `run_attempt`, through the same webhook
+        path as everything else.
 
         It refuses a job that has not finished and a job that did not fail, and it does
         not check whose fault the failure was -- an operator who has looked at one and
@@ -4085,6 +4164,10 @@ paths:
                   repos: { type: array, items: { type: string } }
                   workflows: { type: array, items: { type: string } }
                   conclusions: { type: array, items: { type: string } }
+                  branches:
+                    type: array
+                    items: { type: string }
+                    description: The branches the newest 5,000 jobs ran on, most recently used first, at most 500.
 
   /workflow-runs:
     get:
@@ -4104,11 +4187,20 @@ paths:
         than reduced to the job that matched.
       x-zoomies-role: viewer
       parameters:
-        - { name: branch, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
+        - name: branch
+          in: query
+          description: >-
+            Only jobs of exactly this branch. Repeat the parameter for several; commas are
+            not separators, because Git allows one in a branch name.
+          schema: { type: array, items: { type: string } }
+          style: form
+          explode: true
         - { name: provisioning, in: query, schema: { type: array, items: { type: string, enum: [ready, expedited, paused, deleted] } }, style: form, explode: true }
         - { name: repo, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: workflow, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: pool_id, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
+        - { name: host_id, in: query, description: Runs with a job that ran on one of these hosts., schema: { type: array, items: { type: string } }, style: form, explode: true }
+        - { name: hosted, in: query, description: "`true` keeps the runs with a job on somebody else's hosted runners, `false` the runs with any other job.", schema: { type: boolean } }
         - { name: runner_id, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
         - { name: run_id, in: query, schema: { type: array, items: { type: integer, format: int64 } }, style: form, explode: true }
         - name: state
@@ -4124,7 +4216,12 @@ paths:
           style: form
           explode: true
         - { name: label, in: query, schema: { type: array, items: { type: string } }, style: form, explode: true }
-        - { name: q, in: query, schema: { type: string } }
+        - name: q
+          in: query
+          description: >-
+            Text to find in the repository, workflow, job name, runner name or branch, or a
+            whole run number (with or without its #), GitHub run ID, GitHub job ID or job ID.
+          schema: { type: string }
         - { name: since, in: query, schema: { type: string, format: date-time } }
         - { name: until, in: query, schema: { type: string, format: date-time } }
         - name: completed_since
@@ -4139,6 +4236,19 @@ paths:
           description: >-
             Only jobs that finished before this instant. The end is not included, so two
             windows cut at one instant count every job once.
+          schema: { type: string, format: date-time }
+        - name: running_since
+          in: query
+          description: >-
+            With `running_until`, only jobs a runner was working on at some point between the
+            two instants: a job counts when it had not finished before this one and started
+            before the other. One still running counts, and one that never started does not.
+          schema: { type: string, format: date-time }
+        - name: running_until
+          in: query
+          description: >-
+            Only jobs that started before this instant. The end is not included. See
+            `running_since`.
           schema: { type: string, format: date-time }
         - { name: unmatched, in: query, description: Runs with a job that is still queued and that no enabled pool claims., schema: { type: boolean } }
         - { name: managed, in: query, description: Runs Zoomies has a hand in, through any job of theirs., schema: { type: boolean } }
@@ -7603,7 +7713,10 @@ paths:
       operationId: resetUserPassword
       tags: [admin]
       summary: Reset a user's password
-      description: Sets `must_change_password`, so the user picks their own on next sign-in.
+      description: >-
+        Sets `must_change_password`, so the user has to pick their own on next sign-in before
+        anything else answers them, and ends their sessions and MCP connections. Their API
+        tokens go on working unless `revoke_api_tokens` is set.
       x-zoomies-role: admin
       requestBody:
         required: true
@@ -7614,6 +7727,12 @@ paths:
               required: [new_password]
               properties:
                 new_password: { type: string, minLength: 12, format: password }
+                revoke_api_tokens:
+                  type: boolean
+                  default: false
+                  description: >-
+                    Also revoke every API token the account owns. A token works without the
+                    password, so set it when the password may have been stolen.
       responses:
         "204": { description: Reset }
 
@@ -7675,7 +7794,7 @@ paths:
                 role: { $ref: "#/components/schemas/Role" }
                 scopes:
                   type: array
-                  items: { type: string, examples: ["pools:read", "runners:write"] }
+                  items: { type: string, examples: ["pools:read", "runners:drain"] }
                   description: Optional narrowing within the role. Empty means whatever the role allows.
                 expires_in: { type: string, examples: ["2160h"], description: Omit for a token that never expires, which is worth avoiding. }
       responses:
@@ -8830,7 +8949,8 @@ paths:
         Every key with its value, its kind, the layer it came from and whether it
         can be changed here, plus the same configuration as a nested object. No
         secret's value is ever sent. The validator's findings are included so the
-        UI can show each one next to the setting it concerns.
+        UI can show each one next to the setting it concerns; a caller below platform
+        is given only the ones about a setting they are shown.
       x-zoomies-role: admin
       responses:
         "200":
@@ -8882,7 +9002,8 @@ paths:
       tags: [admin]
       summary: Every setting somebody has set, as a file
       description: >-
-        Stored here, set in the configuration file, or pinned by the environment;
+        Stored here, set in the configuration file, or pinned by the environment,
+        with a value waiting for a restart given as it will be after it;
         never a default, because those are computed on the host that reads them,
         and never a secret's value. `format=json` wraps the tree with when it was
         taken, where from, and which secrets were configured but not exported;
@@ -10493,6 +10614,18 @@ components:
       name: offset
       in: query
       schema: { type: integer, default: 0, minimum: 0 }
+    ControllerSettles:
+      name: controller_settles
+      in: query
+      description: >-
+        Send `true` if you leave it to the controller to forget a dismissal once its problem
+        is over, and so remove only what a person asked to have back. Without it the request
+        is taken for one from a browser tab still running an older UI, which removes whatever
+        it does not see on its own list. That tab is given a dismissal with no end as one
+        whose `until` is a year away, because it leaves those alone, and its removal of a
+        dismissal with no end is honoured only while the problem is on the list. A snooze is
+        answered and removed the same way with or without it.
+      schema: { type: boolean, default: false }
     AnalysisSince:
       name: since
       in: query
@@ -11486,6 +11619,20 @@ components:
       required: [code, severity, title, audience]
       properties:
         code: { type: string, examples: [bind.public_no_tls] }
+        key:
+          type: string
+          description: >-
+            What makes this the same problem as an earlier report of it, whatever its counts
+            and its example say now. At most 300 characters. Absent from a pool's own
+            `warnings`.
+          examples: ["pool.no_capacity|pool|pool_x64||"]
+        raised_at:
+          type: string
+          format: date-time
+          description: >-
+            When the controller raised it this time round. It survives a restart, and a gap of
+            less than five minutes. The same `key` with another `raised_at` is the same fault
+            come back after it had cleared. Absent when the controller could not keep it.
         severity: { $ref: "#/components/schemas/Severity" }
         audience:
           type: string
@@ -11558,7 +11705,7 @@ components:
         has slots for.
     FleetStatus:
       type: object
-      required: [state, since, version, queued, running, median_wait_minutes, p95_wait_minutes, reasons, explanations]
+      required: [state, since, version, queued, running, median_wait_minutes, p95_wait_minutes, waits_measured, oldest_wait_minutes, reasons, explanations]
       properties:
         state:
           type: string
@@ -11573,8 +11720,16 @@ components:
         version: { type: string }
         queued: { $ref: "#/components/schemas/CountBand" }
         running: { $ref: "#/components/schemas/CountBand" }
-        median_wait_minutes: { type: integer, description: The median queue wait over the last hour, rounded to the minute. }
-        p95_wait_minutes: { type: integer, description: The 95th-percentile queue wait over the last hour, rounded to the minute. }
+        median_wait_minutes: { type: integer, description: "The median queue wait over the last hour, rounded to the minute; 0 when `waits_measured` is false." }
+        p95_wait_minutes: { type: integer, description: "The 95th-percentile queue wait over the last hour, rounded to the minute; 0 when `waits_measured` is false." }
+        waits_measured:
+          type: boolean
+          description: >-
+            Whether any job queued in the last hour has reached a runner. When
+            false there is no figure to give, and the median and the 95th
+            percentile are 0 because nothing was measured, not because the wait
+            was short.
+        oldest_wait_minutes: { type: integer, description: "How long the fleet's oldest queued job has been waiting so far, rounded to the minute; 0 when none waits." }
         reasons:
           type: array
           description: The fleet's current problems, one per code, worst first.
@@ -11619,7 +11774,7 @@ components:
             single sign-on is working. An administrator can still ask for the form with /login?password.
         external_url: { type: string }
         webhook_url: { type: string }
-        polling_only: { type: boolean, description: True when no webhook has ever been received and the poller is doing the work. }
+        polling_only: { type: boolean, description: True when no webhook has ever been accepted. What is doing the work then depends on `poller_enabled`. }
         poller_enabled: { type: boolean, description: True when the fallback poller is running. It is off only by configuration, never by failure. }
         workflow_cancellation_enabled: { type: boolean, description: True when operators may ask GitHub to cancel workflow runs. }
         providers_available:
@@ -12352,6 +12507,11 @@ components:
           nullable: true
           description: Fails a runner of this pool that has been draining this long with no job left on it. Overrides `scheduler.drain_timeout`. A runner still finishing a job is never touched by it.
           examples: ["10m"]
+        drain_grace:
+          allOf: [{ $ref: "#/components/schemas/Duration" }]
+          nullable: true
+          description: How long a drained runner of this pool is left to finish the job it is on before it is stopped with it. Overrides `scheduler.drain_grace`. Zero waits for the job however long it takes.
+          examples: ["1h"]
         max_runner_lifetime:
           allOf: [{ $ref: "#/components/schemas/Duration" }]
           nullable: true
@@ -12874,9 +13034,47 @@ components:
         queued_at: { type: string, format: date-time }
         finished_at: { type: string, format: date-time }
 
+    ActionDemand:
+      type: object
+      description: One action at one commit, and the repositories whose workflows use it.
+      required: [repository, sha, repositories]
+      properties:
+        repository: { type: string, description: "The action's repository as GitHub names it, which is the name a runner looks its archive up under." }
+        sha: { type: string, description: The full commit the workflows pin it to. }
+        repositories: { type: array, items: { type: string } }
+    ActionFill:
+      type: object
+      description: What an action archive fill did with one action.
+      required: [repository, sha, outcome]
+      properties:
+        repository: { type: string }
+        sha: { type: string }
+        outcome:
+          type: string
+          enum: [fetched, present, failed]
+          description: present means the host already held the archive.
+        bytes: { type: integer, format: int64, description: "The archive's size, for fetched and present." }
+        reason: { type: string, description: "Why, for failed. An action in a private repository fails here and its jobs download it as before." }
+    ActionCacheFill:
+      type: object
+      description: One host's fill of its action archive cache, the latest there has been.
+      required: [host_id, host_name, state, requested, actions, queued_at]
+      properties:
+        host_id: { type: string }
+        host_name: { type: string }
+        state:
+          type: string
+          enum: [pending, succeeded, failed]
+          description: A fill that succeeded may still have archives it could not fetch; actions says which.
+        requested: { type: integer }
+        actions: { type: array, items: { $ref: "#/components/schemas/ActionFill" } }
+        error: { type: string }
+        queued_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+
     ToolchainScan:
       type: object
-      required: [running, pools, unmatched, installations, fills]
+      required: [running, pools, unmatched, installations, fills, actions, action_fills]
       properties:
         running: { type: boolean }
         started_at: { type: string, format: date-time }
@@ -12900,6 +13098,14 @@ components:
           additionalProperties:
             type: array
             items: { $ref: "#/components/schemas/ToolCacheFill" }
+        actions:
+          type: array
+          description: Every action the workflows pin to a commit, the ones most repositories use first.
+          items: { $ref: "#/components/schemas/ActionDemand" }
+        action_fills:
+          type: array
+          description: Each host's latest fill of its action archive cache, for the hosts that can run a pool with `cache.actions` set.
+          items: { $ref: "#/components/schemas/ActionCacheFill" }
 
     PoolPrewarm:
       type: object
@@ -13062,7 +13268,8 @@ components:
             Maximum apparent bytes shared by this pool's package cache, retained tool
             generations and local Actions cache service on each host. Idle maintenance
             evicts whole package and tool entries, oldest first, independently of new
-            placements. The service receives the remaining budget live. Active jobs,
+            placements. Tool generations of older runner images go as soon as no
+            container has them mounted, even under the limit. The service receives the remaining budget live. Active jobs,
             open transfers and filesystem errors may defer enforcement; this is not a
             filesystem quota. A non-zero limit requires an absolute host source.
             Zero leaves package and tool data unlimited; the service defaults to 10 GiB.
@@ -13095,6 +13302,20 @@ components:
             cache above, and a job that can write to it can plant an entry the
             next job restores. Needs `enabled`, and a container backend. A host
             that cannot run the service leaves its runners on GitHub's cache.
+        actions:
+          type: boolean
+          default: false
+          description: >-
+            Give this pool's runners the host's action archive cache: the
+            archives of the actions the workflows pin to a commit, downloaded
+            once by the agent after a workflow scan
+            (/var/lib/zoomies/shared/cache/actions) and mounted read-only at
+            /opt/zoomies-actions, so a job reads them from the host instead of
+            downloading them when it starts. One folder serves every pool on
+            the host, because no job can write to it. Does not need `enabled`;
+            needs a container backend. Only actions in public repositories are
+            kept, and only ones pinned to a full commit: a tag or a branch can
+            move. An older agent ignores it.
 
     TmpfsMount:
       type: object
@@ -13192,6 +13413,7 @@ components:
           properties:
             provision_timeout: { type: string, nullable: true }
             drain_timeout: { type: string, nullable: true }
+            drain_grace: { type: string, nullable: true }
             max_runner_lifetime: { type: string, nullable: true }
             scale_up_delay: { type: string, nullable: true }
             docker_wait: { type: string, nullable: true }
@@ -14628,8 +14850,8 @@ components:
         queued_at: { type: string, format: date-time }
         started_at: { type: [string, "null"], format: date-time }
         completed_at: { type: [string, "null"], format: date-time }
-        queue_wait_ms: { type: integer, format: int64 }
-        duration_ms: { type: integer, format: int64 }
+        queue_wait_ms: { type: integer, format: int64, description: "How long the job waited for a runner. A job cancelled while it was still queued waited until then, whatever `started_at` GitHub gives it." }
+        duration_ms: { type: integer, format: int64, description: "How long the job ran, or 0 when it has not finished or was cancelled before a runner took it." }
 
     SizeClass:
       type: string
@@ -14833,7 +15055,7 @@ components:
         workflow: { type: string, description: "Absent on a repository's pin." }
         job_name: { type: string, description: "Absent on a repository's pin." }
         class: { $ref: "#/components/schemas/SizeClass" }
-        created_by: { type: string }
+        created_by: { type: string, description: Absent for a visitor to a public view. }
         created_at: { type: string, format: date-time }
 
     SizePinRequest:
@@ -14973,9 +15195,9 @@ components:
         cancelling: { type: boolean, description: Whether a cancellation of the run has been accepted by GitHub and not yet confirmed. }
         jobs: { $ref: "#/components/schemas/RunJobCounts" }
         queued_at: { type: string, format: date-time, description: When the first job was queued. }
-        started_at: { type: [string, "null"], format: date-time, description: When the first job started. }
+        started_at: { type: [string, "null"], format: date-time, description: When the first job started. A job cancelled while it was still queued never did. }
         completed_at: { type: [string, "null"], format: date-time, description: When the last job finished; null until every job has. }
-        queue_wait_ms: { type: integer, format: int64 }
+        queue_wait_ms: { type: integer, format: int64, description: "From the run being queued to its first job starting, or to the end of a run none of whose jobs did." }
         duration_ms: { type: integer, format: int64, description: From the first job starting to the last finishing. }
 
     RunJobCounts:
@@ -14999,6 +15221,8 @@ components:
         expedited: { type: integer, description: Queued jobs an operator has asked to run now. Part of `queued`, not beside it. }
         paused: { type: integer, description: Queued jobs whose provisioning demand an operator has paused. Part of `queued`. }
         removed: { type: integer, description: Queued jobs an operator removed from the queue, which a run-level action leaves alone. Part of `queued`. }
+        fleet_in_progress: { type: integer, description: "The running jobs this fleet has a hand in, less any being cancelled: the run's share of the fleet's own running count. Part of `in_progress`." }
+        fleet_queued: { type: integer, description: "The queued jobs this fleet has a hand in, less any removed from the queue or being cancelled: the run's share of the fleet's own queue depth. Part of `queued`." }
 
     JobSummary:
       type: object
@@ -15018,8 +15242,8 @@ components:
         queued_at: { type: string, format: date-time }
         started_at: { type: [string, "null"], format: date-time }
         completed_at: { type: [string, "null"], format: date-time }
-        queue_wait_ms: { type: integer, format: int64 }
-        duration_ms: { type: integer, format: int64 }
+        queue_wait_ms: { type: integer, format: int64, description: "How long the job waited for a runner. A job cancelled while it was still queued waited until then, whatever `started_at` GitHub gives it." }
+        duration_ms: { type: integer, format: int64, description: "How long the job ran, or 0 when it has not finished or was cancelled before a runner took it." }
         pool: { type: string }
         host: { type: string }
         runner: { type: string }
@@ -16119,7 +16343,9 @@ components:
         limited_by: { type: string, enum: [cpu, memory, disk], description: The figure that set the capacity. }
         ask_cpus: { type: number, description: The CPUs one runner asks for. }
         ask_memory_mb: { type: integer, format: int64 }
-        ask_pool: { type: string, description: The pool whose runner size set the ask. Absent when the fleet default did. }
+        ask_pool: { type: string, description: 'The pool that can run here whose runner size set the ask, or the two joined with "and" when one set the CPUs and the other the memory. Absent when the fleet default did.' }
+        ask_pair: { type: boolean, description: Whether the ask is both containers of a docker-in-docker slot. }
+        fleet_auto_adjust: { type: boolean, description: Whether the fleet keeps hosts that have not chosen for themselves at their recommendation. }
         reason: { type: string, description: The recommendation as one sentence. }
     HostUpdate:
       type: object
@@ -16783,6 +17009,9 @@ components:
           description: >-
             Sealed with the instance key and never returned. An empty string leaves the
             stored credential alone, so a form with a blank password box does not erase it.
+            An edit that gives the endpoint another host, or gives another `tailcat_address`,
+            has to carry it, because the stored one is only sent to the address it was saved
+            for.
         machine_labels: { type: object, additionalProperties: { type: string } }
         machine_capacity: { type: integer, minimum: 1, default: 2 }
         machine_backend: { $ref: "#/components/schemas/BackendKind" }
@@ -17988,7 +18217,11 @@ components:
         name: { type: string }
         role: { $ref: "#/components/schemas/Role" }
         scopes: { type: array, items: { type: string } }
-        must_change_password: { type: boolean }
+        must_change_password:
+          type: boolean
+          description: >-
+            Somebody else set the password. Until its owner changes it, every other route
+            answers this session 403.
 
     UserPreferences:
       type: object
@@ -18092,8 +18325,7 @@ components:
           minLength: 1
           maxLength: 300
           description: >-
-            The UI's identity for one problem, or `type:<code>` for every problem of one
-            kind. Opaque to the controller.
+            The problem's own `key`, or `type:<code>` for every problem of one kind.
         severity:
           type: string
           enum: [error, warning, info]
@@ -18105,7 +18337,22 @@ components:
         until:
           type: [string, "null"]
           format: date-time
-          description: When a snooze ends. Absent or null is a dismissal until the problem resolves.
+          description: >-
+            When a snooze ends. Absent or null is a dismissal until the problem resolves, which
+            is read back that way only with `controller_settles=true`.
+        raised_at:
+          type: [string, "null"]
+          format: date-time
+          description: >-
+            The `raised_at` of the problem that was dismissed. The same problem with another
+            one has cleared and come back since, and is not covered. A snooze needs none. The
+            controller fills it in on a dismissal sent without one, and drops the dismissal
+            once its problem is over.
+        title:
+          type: string
+          description: >-
+            What the problem was called, to name a snooze by once its problem has cleared.
+            Kept to 300 characters.
 
     ProblemDismissals:
       type: object
@@ -18247,6 +18494,12 @@ components:
         value:
           nullable: true
           description: What Zoomies is running. Absent for a secret.
+        pending_value:
+          nullable: true
+          description: >-
+            What `value` becomes at the next restart, when `pending` says a change
+            is waiting for one. Absent when nothing is, when the setting will have
+            no value, and for a secret.
         default:
           nullable: true
           description: What Zoomies uses when nothing says otherwise. Absent for a secret.
@@ -18295,6 +18548,9 @@ components:
           type: array
           items: { type: string }
           description: Settings stored since this process started that it cannot apply to itself.
+        restart_hint:
+          type: string
+          description: How to restart this controller, in a sentence. Only for a caller with the `platform` role.
         pinned_by_environment:
           type: array
           items: { type: string }
@@ -18342,7 +18598,7 @@ components:
         key: { type: string }
         label: { type: string }
         section: { type: string }
-        current: { nullable: true, description: The running value, as the settings page renders it. Never a secret's. }
+        current: { nullable: true, description: "What is stored now, waiting for a restart or not, as the settings page renders it. Never a secret's." }
         incoming: { nullable: true, description: The document's value, parsed. Never a secret's. }
         action: { type: string, enum: [change, unchanged, unset, refused] }
         live: { type: boolean, description: A change is in force at once; false waits for a restart. }
@@ -18896,12 +19152,13 @@ components:
     AgentTaskKind:
       type: string
       description: >-
-        `update_agent` is queued only for a host whose agent advertises the `self-update` feature;
-        an older agent would report it failed as an unknown kind.
+        `update_agent` is queued only for a host whose agent advertises the `self-update` feature,
+        and `fill_action_cache` only for one that advertises `action-cache-fill`;
+        an older agent would report either failed as an unknown kind.
         `stop_idle_runner` requires `idle-worker-guard` and refuses to stop a workload
         unless the host confirms Runner.Worker is absent. Failed or unconfirmed idle
         stops retain their live runner row and capacity booking until an actual exit.
-      enum: [create_runner, stop_runner, stop_idle_runner, remove_runner, stream_logs, cancel_logs, prewarm_image, fill_tool_cache, check_host, update_agent, image_housekeeping]
+      enum: [create_runner, stop_runner, stop_idle_runner, remove_runner, stream_logs, cancel_logs, prewarm_image, fill_tool_cache, fill_action_cache, check_host, update_agent, image_housekeeping]
     AgentTask:
       type: object
       description: One unit of work for an agent. Tasks are idempotent; the controller may redeliver one after a restart.
@@ -18928,6 +19185,15 @@ components:
               tool: { type: string }
               version: { type: string }
               distribution: { type: string }
+        actions:
+          type: array
+          description: What a fill_action_cache task keeps in the host's action archive cache.
+          items:
+            type: object
+            required: [repository, sha]
+            properties:
+              repository: { type: string }
+              sha: { type: string }
         update_id: { type: string, description: "For an update_agent task: the update attempt the controller recorded, which the agent echoes in its heartbeat's `update` report." }
         update_tag: { type: string, description: "For an update_agent task: the release to move to, exactly vMAJOR.MINOR.PATCH. It is the whole instruction; no URL, path or flag travels with it." }
         issued_at: { type: string, format: date-time }
@@ -18994,6 +19260,7 @@ components:
         digest: { type: string }
         state: { $ref: "#/components/schemas/RunnerState" }
         tool_fills: { type: array, items: { $ref: "#/components/schemas/ToolFill" }, description: What a fill_tool_cache task did with each request. }
+        action_fills: { type: array, items: { $ref: "#/components/schemas/ActionFill" }, description: What a fill_action_cache task did with each action. }
         completed_at: { type: string, format: date-time }
     AgentTaskBatch:
       type: object

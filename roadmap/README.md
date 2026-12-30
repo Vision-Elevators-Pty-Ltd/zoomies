@@ -28,7 +28,7 @@ the row in `progress.md` is the record of what shipped.
   Its [README](decisions/README.md) is the index.
 * [validation/](validation/): evidence, written by tests and by hand, one file
   per gate or measured baseline. Some of it is a build product: the drill job
-  in `ci.yml` appends to `drills.md`, and `make load` and `make test-e2e` write
+  in `ci.yml` appends to `drills.md`, and `make measure` and `make test-e2e` write
   here, so a file moved out of this folder is quietly recreated.
 * [plans/](plans/): dated implementation plans, one per pull-request series.
 * [source/](source/): the owner's original follow-on roadmap, kept as the input
@@ -81,6 +81,10 @@ the row in `progress.md` is the record of what shipped.
   pages at `0730e77b`, 29 October 2026: what an operator meets after signing in,
   which figures should be links, and what takes the first screen away from the
   records. It follows the first UI audit, which is in `archive/`.
+* [ui-audit-2026-12-27.md](ui-audit-2026-12-27.md): the review of every page at
+  `9c2036b`, 27 December 2026, at nine sizes and in every role: where a screen
+  says something untrue or acts on something other than what it shows, what the
+  alerts get wrong, and the order to fix it in.
 
 ## Outside this folder
 

@@ -424,7 +424,17 @@ ui:
 Where each setting can live, and when a change to it takes effect. "At once"
 means the running controller picks it up on its next pass; "next restart" means
 the change is stored and applied when the controller starts again, which the
-settings page reports rather than refusing the edit.
+settings page reports rather than refusing the edit: the row gives both values,
+"7d now, 2d after a restart", and the problems drawer carries
+`settings.restart_pending`, with how to restart this controller, until it is
+done.
+
+Every change is checked on top of what is already stored, waiting or not. So
+settings that need each other, such as the ones for single sign-on, can be saved
+one at a time in the order they depend on, and two changes that would stop the
+next start are refused at the second one. A change that applies at once is also
+checked against what is running now: it cannot rely on one that is still
+waiting, or on one saved with it that has to wait.
 
 ### `agent`
 
@@ -510,7 +520,7 @@ means 1,073,741,824 bytes. The reserve needs an agent restart.
 
 | Key | Environment | Takes effect | What it is |
 | --- | --- | --- | --- |
-| `assistant.allow_private_provider` | `ZOOMIES_ASSISTANT_ALLOW_PRIVATE_PROVIDER` | at once | Allow a private provider address: Let an assistant provider's address name this machine or a private network, which is where a local model lives. Off, saving one is refused with a 422 that names this switch in the `base_url` field error. It opens only the assistant's providers; `security.allow_private_egress` is not consulted for them and stays as it is. |
+| `assistant.allow_private_provider` | `ZOOMIES_ASSISTANT_ALLOW_PRIVATE_PROVIDER` | at once | Allow a private provider address: Let an assistant provider's address name this machine or a private network, which is where a local model lives. Off, saving one is refused with a 422 that names this switch in the `base_url` field error, and a name that resolves there is refused when the assistant connects, with an error that names it too. It opens only the assistant's providers; `security.allow_private_egress` is not consulted for them and stays as it is. |
 | `assistant.local_only` | `ZOOMIES_ASSISTANT_LOCAL_ONLY` | at once | Local models only: Refuse any assistant connection that resolves to a public address, after resolving it, so nothing the assistant is told can leave this machine or the LAN whatever a provider row says. A hosted provider cannot be reached while this is on. |
 
 ### `backup`
@@ -652,7 +662,7 @@ migration is the only way back from it.
 | `github.allow_workflow_cancellation` | `ZOOMIES_ALLOW_WORKFLOW_CANCELLATION` | at once | Allow cancelling workflow runs: Let operators ask GitHub to cancel the workflow run that owns a job. Turning it off is what a read-only Actions grant wants. |
 | `github.api_base_url` | `ZOOMIES_GITHUB_API_BASE_URL` | at once | GitHub API base URL, https://api.github.com for github.com, your Enterprise Server's /api/v3, or a GHE.com tenant's address. It is the default for a new installation; each existing one keeps the base it was added with. |
 | `github.poll_fallback` | `ZOOMIES_POLL_FALLBACK` | next restart | Poll for queued jobs: List queued jobs on a timer as well as waiting for webhooks. On by default: a controller that silently stops scaling because a webhook was misconfigured is worse than a few extra API calls. |
-| `github.toolchain_scan_interval` | `ZOOMIES_TOOLCHAIN_SCAN_INTERVAL` | at once | Toolchain scan interval: How often every workflow is read for the toolchain versions each pool's jobs install. 0, the default, scans only when asked: a scan reads every workflow file in every repository, from the GitHub quota the scheduler shares. |
+| `github.toolchain_scan_interval` | `ZOOMIES_TOOLCHAIN_SCAN_INTERVAL` | at once | Toolchain scan interval: How often every workflow is read for the toolchain versions each pool's jobs install. 0, the default, scans only when asked, and once after the controller starts if a pool keeps the action archives or a tool cache: a scan reads every workflow file in every repository, from the GitHub quota the scheduler shares. |
 | `github.poll_interval` | `ZOOMIES_POLL_INTERVAL` | at once | Poll interval: How often the fallback poller looks for queued jobs and checks unfinished ones against GitHub. Each check makes up to 25 GitHub calls, so a short interval spends the App's rate limit quickly. |
 | `github.runner_image` | `ZOOMIES_RUNNER_IMAGE` | at once | Default runner image: The container image a new pool runs when it names neither an image nor an operating system. |
 | `github.runner_version` | `ZOOMIES_RUNNER_VERSION` | at once | Pinned runner release: Pin the actions/runner release. Empty tracks whatever the image carries. |
@@ -732,6 +742,9 @@ the validator says so with `limits.loopback`.
 | `status.mode` | `ZOOMIES_STATUS_MODE` | at once | Fleet status page: Who may read the fleet's status at `/status`, `/status.svg` and `/api/v1/status`: nobody (`off`, the default), anyone signed in (`authenticated`), or anyone who can reach this controller (`public`). It carries no names: a state, banded counts, rounded waits and problem codes. `public` raises the `status.public` warning, and is refused with `status.public_no_tls` on a public bind without TLS. |
 
 ### `oidc`
+
+The identity provider decides who holds which role, so the platform role sets
+these. `oidc.label` and `oidc.hide_password_login` are the fleet administrators'.
 
 | Key | Environment | Takes effect | What it is |
 | --- | --- | --- | --- |
@@ -1062,7 +1075,7 @@ github:
 
 ```yaml
 github:
-  toolchain_scan_interval: 24h   # 0, the default, scans only when asked
+  toolchain_scan_interval: 24h   # 0, the default, scans only when asked (and once on starting, for the host caches)
 ```
 
 A toolchain scan reads every workflow every installation can see and records,
@@ -1815,6 +1828,10 @@ wait on the longest job somebody started, and how long that may be is yours to
 say. Five minutes is what every drain gave a running job before this was a
 setting. `0s` waits for the job however long it takes.
 
+A pool whose jobs need another figure sets its own, `runner_settings.drain_grace`
+(`zoomies pools edit --drain-grace`): a pool of builds that run most of an hour
+can be given the hour while the pools of short jobs keep the fleet's.
+
 GitHub does not let `self-hosted`, the operating system and the architecture
 be taken off a runner, so a job whose `runs-on` asks only for those can still
 be given to a drained runner when its job ends. That runner then works through
@@ -1917,12 +1934,19 @@ A runner that dies under a job (the host rebooted, the container was killed
 for its memory limit, the daemon stopped answering) fails that job in a way
 that is, on GitHub, indistinguishable from a test failure. The job did not
 fail on its merits, and the ordinary remedy is to run it again. With
-`auto_rerun` on, Zoomies asks as soon as GitHub reports the job over.
+`auto_rerun` on, Zoomies asks as soon as GitHub reports the job failed.
 
 It is narrow on purpose:
 
 * **Only the fleet's own failures.** The same split the Jobs page shows: a job
   Zoomies has confessed to breaking. A test that failed is never re-run.
+* **Only when GitHub reports the job failed.** A host that drops off the
+  network and comes back can finish a job Zoomies had given up on, and one that
+  passed is left alone. So is one that was cancelled: re-running a pull
+  request's old run after a new push would cancel the new commit's. GitHub can
+  also call a job cancelled when its runner died before the first step, or when
+  it passes its `timeout-minutes`; the button on the job is still there for
+  those.
 * **Only while GitHub's attempt number is at or below `auto_rerun_limit`.**
   That is what bounds a fault the fleet causes every time (a host out of
   disk, an image that will not pull) rather than re-running the same job
@@ -2587,7 +2611,7 @@ the CLI or the API. These are their fields:
 | `resources` | `cpus`, `memory_mb`, `disk_gb`, `pids_limit` per runner. Leaving `cpus` and `memory_mb` out is how a pool says “the host decides”: each runner is then given one slot's share of whichever machine it lands on, charged against that host and applied as a real cgroup limit. Set them for the same size on every host. `disk_gb` is advisory, enforced only where the backend can, and independent of that choice. Left unset, each runner is charged 10 GB of working room against the host's free disk; a typed figure is charged instead. |
 | `cpu_burst` | The elastic CPU policy: `mode` is `off`, `observe` (decide and publish metrics, move nothing) or `automatic` (lend the host's spare CPU to a busy runner above its guarantee), and `max_cpus` is the most one runner may be lent up to, with `0` meaning the host's allocatable CPU. Needs the pool's CPU to come from the host (no fixed `cpus`; a typed `memory_mb` is fine) on `docker` or `podman`; a new pool that is sized wholly by the host starts on `observe`, an existing one stays `off`. See [Elastic CPU zoomies](elastic-cpu.md). |
 | `memory_burst` | The [elastic memory](elastic-memory.md) policy: `mode` is `off`, `observe` (decide what would be lent and record it, change nothing) or `automatic` (raise a running container's memory limit out of memory the host has not promised to a runner), `max_memory_mb` is the most one runner may hold, its own share and what it is lent together, with `0` meaning half as much again as it starts with, and `spill_mb` is the swap each container may use as the last resort, with `0` allowing none. Needs the `docker` or `podman` backend; a new pool on one starts on `observe`, an existing one stays `off`. The only setting of a pool the controller keeps that is yours beyond its warm count, cap, pause and idle timeout. A host's `runner_profile.standard.burst_max_memory_mb` can lower the ceiling and never raise it. |
-| `runner_settings` | The fleet settings this pool overrides: `provision_timeout`, `drain_timeout`, `max_runner_lifetime`, `scale_up_delay`, `docker_wait` and `shm_size_mb` (the runner container's /dev/shm in MB, a number rather than a duration, overriding `runners.shm_size_mb`; `0` is Docker's own 64 MB). Every field is optional and a pool follows the fleet on the ones it leaves alone, including after the fleet's own figure changes. Zero is an answer in each rather than an absence, so an absent field, an explicit `null` and `"0s"` are three different things. See [Runner settings a pool can override](hosts-and-pools.md#runner-settings-a-pool-can-override). It also holds `devices`, host devices mapped into the pool's runners (only `/dev/kvm`, on an ephemeral pool whose `host_selector` selects `kvm: ok`, whose `docker_mode` is `none`, with a label of its own and its own workflow-restricted runner group; placed only on agents with `agent.devices_only`), which is not a fleet setting, and `devices_changed_at`, when they last changed, which the server sets: see [Host devices](hosts-and-pools.md#host-devices-devkvm). |
+| `runner_settings` | The fleet settings this pool overrides: `provision_timeout`, `drain_timeout`, `drain_grace`, `max_runner_lifetime`, `scale_up_delay`, `docker_wait` and `shm_size_mb` (the runner container's /dev/shm in MB, a number rather than a duration, overriding `runners.shm_size_mb`; `0` is Docker's own 64 MB). Every field is optional and a pool follows the fleet on the ones it leaves alone, including after the fleet's own figure changes. Zero is an answer in each rather than an absence, so an absent field, an explicit `null` and `"0s"` are three different things. See [Runner settings a pool can override](hosts-and-pools.md#runner-settings-a-pool-can-override). It also holds `devices`, host devices mapped into the pool's runners (only `/dev/kvm`, on an ephemeral pool whose `host_selector` selects `kvm: ok`, whose `docker_mode` is `none`, with a label of its own and its own workflow-restricted runner group; placed only on agents with `agent.devices_only`), which is not a fleet setting, and `devices_changed_at`, when they last changed, which the server sets: see [Host devices](hosts-and-pools.md#host-devices-devkvm). |
 | `tmpfs` | Keeps the runner's `work` folder, and `tmp` if asked, in memory instead of on the host's disk. Off for every pool. Each is `{enabled, size_mb}`; `size_mb: 0` fits the folder to the memory limit. `daemon` is a Docker-in-Docker pool's image store. A tmpfs is charged to that limit, so it is proposed raised rather than raised for you, see [Keeping the work folder in memory](hosts-and-pools.md#keeping-the-work-folder-in-memory). Docker and Podman only. |
 | `cache` | A disposable accelerator directory mounted at `/opt/zoomies-cache`, scoped `pool` or `repository`, with an enforced `size_limit`. It is not workflow storage and may be evicted, see [below](#the-pool-cache). |
 | `cost_per_runner_hour` | An optional rate you supply, used only to estimate what the fleet costs. Zoomies never embeds prices of its own. |
@@ -2667,11 +2691,13 @@ give, so two pools never collide, and refuses a source containing `..`.
 retained tool image generation and the local Actions cache service share it.
 The agent checks on its reconciliation tick (normally every 30 seconds), even
 when no new runner can be placed. At an idle point it evicts whole package and
-tool entries, oldest first, then gives the service the room left over. Limit
+tool entries, oldest first, then gives the service the room left over. The
+tool generations of older runner images do not wait for that, nor for the limit
+to be passed: each goes once no container has it mounted. Limit
 changes arrive on heartbeats and apply without restarting the agent or service.
 
 A running or starting container, an in-flight tool fill, an unavailable
-inventory or an unreadable directory defers package/tool eviction. This is not
+inventory or an unreadable directory defers the rest. This is not
 a filesystem quota: a live job can still fill the disk, and a continuously
 busy pool can remain over its limit until it becomes idle. Host cards show
 measured cache bytes and explain deferrals, including an over-limit cache. If
@@ -2766,8 +2792,10 @@ with an image of its own keeps GitHub's cache.
 
 The service listens on the host's address on the network the runners are
 attached to, and on nothing else, on a port of its own for each pool (and each
-repository, for a repository-scoped cache), so it is shared with exactly the
-runners the pool cache is. It keeps its entries in the host's
+repository, for a repository-scoped cache). Every job on the host can reach every
+one of those ports, so the address a runner is given also holds a key, and the
+service answers nobody without it: it is shared with exactly the runners the pool
+cache is. It keeps its entries in the host's
 [shared folder](#the-shared-folder), under `cache/service`, within the cache's
 remaining `size_limit` after packages and tools, or 10 GiB where no limit is
 set, evicting the least recently used first. An agent restart starts a new service on a new port, and runners that
@@ -2791,12 +2819,22 @@ What the service does check, without being able to verify GitHub's signature: a
 token that is not shaped like a runtime token (three parts, a JSON payload)
 cannot restore or save anything, and a token with no write scope cannot save. Both
 are a miss or a failed save, never a failed build. What it cannot do is tell a
-real token from a forged one, so code that can reach a pool's address can read
-every entry the pool holds by sending a well-formed token that names no scopes,
-and can write under any ref it names. The `size_limit` holds for the whole pool,
+real token from a forged one, so code that has a pool's address, key included, can
+read every entry the pool holds by sending a well-formed token that names no
+scopes, and can write under any ref it names. Every job in the pool has that
+address, in `ZOOMIES_CACHE_SERVICE_URL`, and it stays good until the agent
+restarts. So a job that prints its whole environment to a log other people can
+read has shown it to them; only a job on the same host can use it. The
+`size_limit` holds for the whole pool,
 across the repositories of a repository-scoped cache, and bytes of saves still in
 flight count against it; the number of open saves, the blocks in one save and the
 bytes they hold are bounded too.
+
+The key needs a runner image from the same release as the agent, or a later one.
+An older image leaves it out, so the service refuses its calls and each one is a
+miss that says the image needs refreshing. The [image refresh](#imagesrefresh_interval-keeping-a-moving-tag-current)
+brings a stock image up to date; an image you built on one of ours needs building
+again.
 
 It needs the cache on and a container backend. On a docker-in-docker pool it also needs an agent that keeps the runner image's wrapper in the externals volume: agents before that put the real Node over it, so the runner never loaded the redirect and the service sat unused. The volume is refilled once, under a new name, and the old one is swept. Only JavaScript actions are
 redirected, so a Docker action keeps GitHub's cache, and so, by default, does
@@ -2854,9 +2892,79 @@ version. It downloads through the pool's proxy, or the agent's, and trusts the
 host's [extra CA](#agentextra_ca_file-behind-a-proxy-that-re-signs-tls) as the
 runners do.
 
-A host whose agent predates the fill is not asked, and one added since the last
-scan is filled by the next. With `github.toolchain_scan_interval` at 0, the
-default, that is the next scan you start.
+A host whose agent predates the fill is not asked. A host that joins, comes
+back after being out of contact for longer than the heartbeat window, or whose
+agent restarted, is sent what the last scan asked for as it connects, so a
+machine a provider starts is filled without another scan. The controller keeps
+the last scan in memory, so with the interval at 0 it scans once after it
+starts when a pool keeps a cache a scan fills, and hosts are filled from that.
+
+#### Reading actions from the host
+
+A runner downloads the archive of every action a job uses when the job starts,
+and deletes them all when the next job starts, so a runner that is reused pays
+for them again just as a fresh one does. `cache.actions` gives a pool's runners
+the host's action archive cache instead: the archives are kept in
+`cache/actions` in the host's [shared folder](#the-shared-folder) and mounted
+read-only at `/opt/zoomies-actions`, and the runner reads an action from there
+when the archive is present, and downloads it as before when it is not. No
+workflow changes.
+
+```yaml
+cache:
+  actions: true
+```
+
+Turn it on in the pool editor's **Speed-ups** section, or with
+`zoomies pools edit --cache-actions`.
+
+The folder is filled by the agent, not by the jobs. The
+[toolchain scan](#githubtoolchain_scan_interval-what-each-pools-jobs-install)
+reads every `uses:` in every workflow and in the local actions they call, and
+when it finishes, each host that can run a pool with `cache.actions` set is sent
+the actions it found and downloads the archives it does not hold yet. A host
+that joins, comes back after being out of contact for longer than the
+heartbeat window, or whose agent restarted, is sent the last scan's actions as
+it connects, so a machine a provider starts is filled without another scan. A
+controller that has just started has no scan to send, so with the interval at 0
+it runs one once when a pool keeps the archives. A scan keeps:
+
+| A step that uses | Is kept |
+| --- | --- |
+| `actions/checkout@<full commit>` | yes: a commit never changes, so its archive is kept without ever being checked again |
+| `actions/checkout@v6`, or a branch | no: a tag or a branch can move, and the runner asks GitHub which commit it means at every job |
+| `./.github/actions/build`, or `$/.github/actions/build` | no: these come with the job's own repository |
+| an action in a private repository | no: the agent holds no GitHub credentials, so it reports the archive as failed and the job downloads it as before |
+| `docker://...` | no: that is an image, not an archive |
+
+An archive is kept under the name GitHub gives the action's repository, which
+is the name the runner looks it up under: `Actions/Checkout`, and a name the
+repository was renamed from, are the same archive as `actions/checkout`.
+
+One folder serves every pool on the host, and the option has no scope and does
+not need `cache.enabled`. That is safe because of who writes to it: a job is
+given the folder read-only, so nothing one job does can change an action
+another job runs, which is the reason a pool's own cache has a boundary and
+this has none. An archive nothing has asked for in fourteen days is removed,
+and up to 256 actions are kept, the ones the most repositories use first.
+
+For the same reason a pool's own cache may not be kept there. A pool whose
+`cache.source` puts its cache in `cache/actions`, as written or through a
+link, has its runners refused with a message that names the folder: point the
+source somewhere else. The folder is outside every pool's `cache.size_limit`.
+What bounds it is 2 GiB for the whole folder and 128 MiB for one archive; an
+archive is usually a few megabytes. An archive that would take the folder past
+its limit is reported as failed, and its jobs download it as before.
+
+`GET /api/v1/toolchains` lists what the scan found under `actions`, and each
+host's latest fill under `action_fills`, with what became of every archive. The
+download goes through the agent's proxy and trusts the host's
+[extra CA](#agentextra_ca_file-behind-a-proxy-that-re-signs-tls). It needs a
+container backend and a host with a shared folder. A host whose agent predates
+the option is not asked and mounts nothing. With
+`github.toolchain_scan_interval` at 0, the default, the folder is filled from
+the scan the controller runs once on starting and from the scans you start, so
+set an interval for it to follow the workflows as they change.
 
 #### The shared folder
 
@@ -2868,6 +2976,7 @@ purpose:
 | Folder | What is in it |
 | --- | --- |
 | `cache/tools` | each pool's [kept tool cache](#keeping-a-tool-cache) |
+| `cache/actions` | the host's [action archives](#reading-actions-from-the-host), one copy for every pool |
 | `cache/pools` | pool caches whose `source` is pointed here, as `/var/lib/zoomies/shared/cache/pools` |
 
 The agent creates any of these that are missing each time it starts, which is

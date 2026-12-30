@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/eyupio/zoomies/internal/naming"
 )
 
 // runPools is `zoomies pools ...`: everything the Pools page does, over the
@@ -463,16 +465,21 @@ type poolSpec struct {
 	cacheSource  *string
 	cacheRepo    *string
 	cacheService *bool
+	cacheActions *bool
 	// currentCache is the cache the pool has now, so that an edit naming one of
 	// its settings carries the others forward. The API replaces the object
 	// whole, and this CLI's own defaults would otherwise turn the cache off.
 	currentCache poolCache
+	// currentPlatform is the machine the pool asks for now, for the same reason:
+	// an architecture typed alone must not drop the distribution.
+	currentPlatform platformItem
 	// The runner timings this pool overrides of the fleet's. Empty means the
 	// pool follows the fleet, and on an edit an empty string clears an
 	// override rather than setting one -- which is the only way to say "stop
 	// overriding this" from a flag.
 	provisionTimeout  *string
 	drainTimeout      *string
+	drainGrace        *string
 	maxRunnerLifetime *string
 	scaleUpDelay      *string
 	dockerWait        *string
@@ -541,8 +548,10 @@ func registerPoolFlags(fs *flagSet) *poolSpec {
 	spec.cacheSource = fs.String("cache-source", "", "absolute host path or named-volume prefix")
 	spec.cacheRepo = fs.String("cache-repository", "", "owner/name for a repository-scoped cache under an organisation installation")
 	spec.cacheService = fs.Bool("cache-service", false, "run a cache service on each host for this pool's runners, so the Actions cache (actions/cache, setup-*) is kept on the host with no workflow change; needs --cache and a container backend")
+	spec.cacheActions = fs.Bool("cache-actions", false, "give this pool's runners the host's action archive cache, so the actions the workflows pin to a commit are read from the host; does not need --cache; a container backend only")
 	spec.provisionTimeout = fs.String("provision-timeout", "", "override scheduler.provision_timeout for this pool, e.g. 30m (empty follows the fleet; 0 never gives up)")
 	spec.drainTimeout = fs.String("drain-timeout", "", "override scheduler.drain_timeout for this pool (empty follows the fleet; 0 leaves a drain unbounded)")
+	spec.drainGrace = fs.String("drain-grace", "", "override scheduler.drain_grace for this pool (empty follows the fleet; 0 waits for a drained runner's job however long it takes)")
 	spec.maxRunnerLifetime = fs.String("max-runner-lifetime", "", "override scheduler.max_runner_lifetime for this pool (empty follows the fleet; 0 is no limit)")
 	spec.scaleUpDelay = fs.String("scale-up-delay", "", "override scheduler.scale_up_delay for this pool (empty follows the fleet; 0 scales the moment a job is queued)")
 	spec.dockerWait = fs.String("docker-wait", "", "override runners.docker_wait for this pool's runners (empty follows the fleet)")
@@ -594,6 +603,7 @@ func (spec *poolSpec) body(fs *flagSet, onlyChanged bool) map[string]any {
 		cache := map[string]any{
 			"enabled": *spec.cacheEnabled, "scope": *spec.cacheScope, "size_limit": *spec.cacheSize,
 			"source": *spec.cacheSource, "repository": *spec.cacheRepo, "service": *spec.cacheService,
+			"actions": *spec.cacheActions,
 		}
 		if onlyChanged {
 			// The API replaces the cache whole, so a setting the edit did not
@@ -614,6 +624,7 @@ func (spec *poolSpec) body(fs *flagSet, onlyChanged bool) map[string]any {
 			keep("cache-source", "source", cur.Source)
 			keep("cache-repository", "repository", cur.Repository)
 			keep("cache-service", "service", cur.Service)
+			keep("cache-actions", "actions", cur.Actions)
 			cache["tools"] = cur.Tools
 		}
 		body["cache"] = cache
@@ -639,10 +650,23 @@ func (spec *poolSpec) body(fs *flagSet, onlyChanged bool) map[string]any {
 	if fs.changed("env") {
 		body["env"] = map[string]string(spec.envVars)
 	}
-	if fs.changed("os") || fs.changed("os-version") || fs.changed("arch") {
-		body["platform"] = map[string]any{
-			"os": *spec.os, "os_version": *spec.osVersion, "arch": *spec.arch,
+	if spec.platformChanged(fs) {
+		platform := spec.currentPlatform
+		if fs.changed("os") {
+			// A release belongs to its distribution, so moving to another one
+			// lets go of it: Debian has no 24.04 to carry forward.
+			if naming.NormalizeOS(*spec.os) != naming.NormalizeOS(platform.OS) {
+				platform.OSVersion = ""
+			}
+			platform.OS = *spec.os
 		}
+		if fs.changed("os-version") {
+			platform.OSVersion = *spec.osVersion
+		}
+		if fs.changed("arch") {
+			platform.Arch = *spec.arch
+		}
+		body["platform"] = platform
 	}
 	// The overrides go as a group, and only the ones typed. An empty string
 	// is sent as null, which is how the API is told to hand a setting back to
@@ -651,6 +675,7 @@ func (spec *poolSpec) body(fs *flagSet, onlyChanged bool) map[string]any {
 	for flagName, field := range map[string]string{
 		"provision-timeout":   "provision_timeout",
 		"drain-timeout":       "drain_timeout",
+		"drain-grace":         "drain_grace",
 		"max-runner-lifetime": "max_runner_lifetime",
 		"scale-up-delay":      "scale_up_delay",
 		"docker-wait":         "docker_wait",
@@ -664,6 +689,8 @@ func (spec *poolSpec) body(fs *flagSet, onlyChanged bool) map[string]any {
 			v = spec.provisionTimeout
 		case "drain_timeout":
 			v = spec.drainTimeout
+		case "drain_grace":
+			v = spec.drainGrace
 		case "max_runner_lifetime":
 			v = spec.maxRunnerLifetime
 		case "scale_up_delay":
@@ -780,11 +807,17 @@ func (spec *poolSpec) body(fs *flagSet, onlyChanged bool) map[string]any {
 	return body
 }
 
+// platformChanged is whether the edit names any part of the pool's platform.
+func (spec *poolSpec) platformChanged(fs *flagSet) bool {
+	return fs.changed("os") || fs.changed("os-version") || fs.changed("arch")
+}
+
 // tmpfsChanged is whether any in-memory folder flag was typed.
 // cacheChanged is whether the edit names any of the pool's cache settings.
 func (spec *poolSpec) cacheChanged(fs *flagSet) bool {
 	return fs.changed("cache") || fs.changed("cache-scope") || fs.changed("cache-size") ||
-		fs.changed("cache-source") || fs.changed("cache-repository") || fs.changed("cache-service")
+		fs.changed("cache-source") || fs.changed("cache-repository") || fs.changed("cache-service") ||
+		fs.changed("cache-actions")
 }
 
 func (spec *poolSpec) tmpfsChanged(fs *flagSet) bool {
@@ -1073,16 +1106,17 @@ func poolsEdit(ctx context.Context, e *env, args []string) error {
 		fs.changed("size-from-host") ||
 		fs.changed("cpu-burst") || fs.changed("cpu-burst-max") || fs.changed("cpu-burst-size-builds") ||
 		fs.changed("memory-burst") || fs.changed("memory-burst-max") || fs.changed("memory-burst-spill") ||
-		spec.tmpfsChanged(fs) || spec.cacheChanged(fs) {
+		spec.tmpfsChanged(fs) || spec.cacheChanged(fs) || spec.platformChanged(fs) {
 		var existing poolItem
 		if _, err := client.get(ctx, "/pools/"+url.PathEscape(id), nil, &existing); err != nil {
-			return fmt.Errorf("reading the pool as it stands, which an edit to part of its size, elastic CPU policy, in-memory folders or cache has to keep: %w", err)
+			return fmt.Errorf("reading the pool as it stands, which an edit to part of its size, elastic CPU policy, in-memory folders, cache or platform has to keep: %w", err)
 		}
 		spec.current = existing.Resources
 		spec.currentBurst = existing.CPUBurst
 		spec.currentMemoryBurst = existing.MemoryBurst
 		spec.currentTmpfs = existing.Tmpfs
 		spec.currentCache = existing.Cache
+		spec.currentPlatform = existing.Platform
 	}
 
 	body := spec.body(fs, true)
@@ -1121,7 +1155,7 @@ func poolsDelete(ctx context.Context, e *env, args []string) error {
 	fs := newFlagSet(e, "zoomies pools delete <pool-id> [--force]",
 		"Delete a pool. Its runners drain first unless you force it.")
 	cf := registerClientFlags(fs, false)
-	drain := fs.Bool("drain", true, "let running jobs finish first")
+	drain := fs.Bool("drain", true, "give running jobs scheduler.drain_grace to finish first")
 	force := fs.Bool("force", false, "destroy the runners now, interrupting any job they are running")
 	if err := fs.parse(args); err != nil {
 		return err

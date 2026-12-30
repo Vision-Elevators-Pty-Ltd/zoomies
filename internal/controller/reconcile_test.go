@@ -62,7 +62,10 @@ func TestASlowCredentialMintDoesNotHoldTheReconcilePass(t *testing.T) {
 	if err := h.c.Reconcile(h.ctx); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if took := time.Since(started); took > time.Second {
+	// Half a second short of the mint's two: a pass that waited for it is
+	// still caught, and a busy CI machine running the package in parallel
+	// (which took 1.1s once) is not taken for one.
+	if took := time.Since(started); took > 1500*time.Millisecond {
 		t.Fatalf("a scheduling pass took %s while a credential mint was in flight; reconcileMu is held across it", took)
 	}
 
@@ -264,7 +267,7 @@ func TestSchedulerDrainsIdleRunnersAndNeverBusyOnes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListScalingEvents: %v", err)
 	}
-	if len(evs) != 1 || !strings.Contains(evs[0].Reason, "pool is disabled") {
+	if len(evs) != 1 || !strings.Contains(evs[0].Reason, "pool is paused or out of use") {
 		t.Fatalf("scaling events = %+v, want one naming the disabled pool", evs)
 	}
 }

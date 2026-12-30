@@ -10,7 +10,7 @@
   import type { Pool, RunnerSettings } from '$lib/api/types';
   import { formatBytes, formatGoDuration, formatMegabytes, formatNumber } from '$lib/format';
   import CopyButton from '$lib/components/CopyButton.svelte';
-  import PoolLabels from './PoolLabels.svelte';
+  import JobLabels from '$lib/jobs/JobLabels.svelte';
   import {
     backendLabel,
     dockerModeLabel,
@@ -64,6 +64,7 @@
   }[] = [
     { key: 'provision_timeout', label: 'Provision timeout' },
     { key: 'drain_timeout', label: 'Drain timeout' },
+    { key: 'drain_grace', label: 'Drain grace' },
     { key: 'max_runner_lifetime', label: 'Maximum lifetime' },
     { key: 'scale_up_delay', label: 'Scale-up delay' },
     { key: 'docker_wait', label: 'Docker wait' },
@@ -100,7 +101,7 @@
 <dl class="config {className}">
   <div class="pair">
     <dt>Labels</dt>
-    <dd><PoolLabels labels={pool.labels ?? []} max={12} wrap /></dd>
+    <dd><JobLabels labels={pool.labels ?? []} max={0} wrap /></dd>
   </div>
   {#if automatic}
     <div class="pair">
@@ -469,10 +470,32 @@
     font-size: var(--z-text-xs);
     color: var(--z-text-subtle);
   }
+  /* On a phone a value stands at the end of its name's line where the two fit,
+     and under the name where they do not: most values here are a word or a
+     number, and a line each for the name and the value made the list twice the
+     height of what it says. */
   @media (max-width: 768px) {
+    .config {
+      gap: var(--z-space-2);
+    }
     .pair {
-      grid-template-columns: minmax(0, 1fr);
-      gap: var(--z-space-1);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0 var(--z-space-3);
+    }
+    dd.note {
+      flex: 0 0 100%;
+    }
+    /* Scale and Priority are two names in one pair, which a wrapping line
+       would run together: they keep a row each, the value at its end. */
+    .pair:has(dd + dt) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: var(--z-space-2) var(--z-space-3);
+    }
+    .pair:has(dd + dt) dd {
+      justify-content: flex-end;
     }
   }
 </style>

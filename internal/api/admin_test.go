@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/eyupio/zoomies/internal/auth"
+	"github.com/eyupio/zoomies/internal/config"
 	"github.com/eyupio/zoomies/internal/cryptox"
 	"github.com/eyupio/zoomies/internal/store"
 	"github.com/eyupio/zoomies/internal/version"
@@ -42,6 +43,11 @@ func TestUserLifecycle(t *testing.T) {
 		body: map[string]any{"username": "carol", "password": "short", "role": "viewer"}})
 	short.mustStatus(t, http.StatusUnprocessableEntity, "short password")
 
+	_, bobs, err := h.ctrl.Auth().CreateAPIToken(h.ctx, auth.NewToken{Name: "bobs-ci", UserID: bob.ID, Role: store.RoleViewer})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	patched := h.do(request{method: http.MethodPatch, path: "/api/v1/users/" + bob.ID, cookie: cookie,
 		body: map[string]any{"role": "viewer", "display_name": "Bob"}})
 	patched.mustStatus(t, http.StatusOK, "patch user")
@@ -49,6 +55,22 @@ func TestUserLifecycle(t *testing.T) {
 	patched.into(t, &updated)
 	if updated.Role != store.RoleViewer || updated.DisplayName != "Bob" {
 		t.Errorf("updated user = %+v", updated)
+	}
+
+	// An API token is a way in that does not need the password, so a reset
+	// after a theft has to be able to end those too. They are left alone unless
+	// that is asked for: most resets are a forgotten password, and the tokens
+	// may be running somebody's automation.
+	works := func() bool {
+		return h.do(request{method: http.MethodGet, path: "/api/v1/hosts", token: bobs}).status == http.StatusOK
+	}
+	for _, revoke := range []bool{false, true} {
+		h.do(request{method: http.MethodPost, path: "/api/v1/users/" + bob.ID + "/password", cookie: cookie,
+			body: map[string]any{"new_password": testPassword, "revoke_api_tokens": revoke}}).
+			mustStatus(t, http.StatusNoContent, "a reset")
+		if works() == revoke {
+			t.Errorf("after a reset with revoke_api_tokens=%v, the account's token works = %v", revoke, !revoke)
+		}
 	}
 
 	// The last administrator cannot be demoted, disabled or deleted.
@@ -501,6 +523,7 @@ func TestJobsListAndFacets(t *testing.T) {
 	h.job(pool, store.JobQueued)
 	done := h.job(pool, store.JobCompleted)
 	done.Conclusion = "success"
+	done.HeadBranch = "main"
 	if _, err := h.st.UpsertJob(h.ctx, done); err != nil {
 		t.Fatalf("UpsertJob: %v", err)
 	}
@@ -542,6 +565,9 @@ func TestJobsListAndFacets(t *testing.T) {
 	}
 	if len(f.Conclusions) == 0 {
 		t.Errorf("conclusions = %v, want the one that exists", f.Conclusions)
+	}
+	if !slices.Contains(f.Branches, "main") {
+		t.Errorf("branches = %v, want the one the jobs ran on", f.Branches)
 	}
 }
 
@@ -1186,5 +1212,33 @@ func TestAJoinTokenWithNoCapacityLeavesItToTheAgent(t *testing.T) {
 	named.into(t, &pinned)
 	if pinned.Capacity != 12 {
 		t.Errorf("capacity = %d, want the 12 the operator asked for", pinned.Capacity)
+	}
+}
+
+// The reachability check told a fleet with polling off to "leave it on", so an
+// operator whose jobs were not being noticed at all read that they would be.
+func TestWebhookTestSaysWhatHappensUntilTheWebhookIsFixed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		polled bool
+		want   string
+	}{
+		{"polling on", true, "Until then Zoomies polls GitHub for queued jobs"},
+		{"polling off", false, "no queued job will be noticed, because github.poll_fallback is off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, func(c *config.Config) {
+				c.Server.ExternalURL = "http://127.0.0.1:1"
+				c.GitHub.PollFallback = tc.polled
+			})
+			operator, _ := h.user("operator", store.RoleOperator)
+			check := h.do(request{method: http.MethodPost, path: "/api/v1/webhook-test", cookie: h.session(operator)})
+			check.mustStatus(t, http.StatusOK, "webhook test")
+			var verdict webhookCheckResponse
+			check.into(t, &verdict)
+			if verdict.Reachable || !strings.Contains(verdict.Fix, tc.want) {
+				t.Errorf("fix = %q, want it to say %q", verdict.Fix, tc.want)
+			}
+		})
 	}
 }

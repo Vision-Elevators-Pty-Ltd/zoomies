@@ -173,7 +173,7 @@ type memoryRules struct {
 // the way it has to be, which is Linux's procfs; elsewhere there is nothing to
 // check a loan against, and a loan that cannot be checked is not made.
 func (a *Agent) features() []string {
-	out := []string{FeatureCacheMaintenance, FeatureElasticCPU, FeatureToolCacheFill, FeatureTmpfs, FeatureDaemonShare, FeaturePairSize, FeatureDinDSharedLimit, FeatureIdleWorkerGuard}
+	out := []string{FeatureCacheMaintenance, FeatureElasticCPU, FeatureToolCacheFill, FeatureTmpfs, FeatureDaemonShare, FeaturePairSize, FeatureActionCacheFill, FeatureDinDSharedLimit, FeatureIdleWorkerGuard}
 	out = append(out, FeatureDevices)
 	if a.opts.DevicesOnly {
 		out = append(out, FeatureDevicesOnly)

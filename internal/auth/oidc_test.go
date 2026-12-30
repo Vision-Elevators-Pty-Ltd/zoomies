@@ -17,7 +17,7 @@ import (
 // discovery serves just enough of an OpenID provider for oidc.NewProvider to
 // finish its discovery request, so the constructor can be tested without a real
 // identity provider or any network access.
-func discovery(t *testing.T) *httptest.Server {
+func discovery(t *testing.T, issuerSuffix string) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
@@ -25,7 +25,7 @@ func discovery(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"issuer":                                srv.URL,
+			"issuer":                                srv.URL + issuerSuffix,
 			"authorization_endpoint":                srv.URL + "/authorize",
 			"token_endpoint":                        srv.URL + "/token",
 			"jwks_uri":                              srv.URL + "/jwks",
@@ -74,7 +74,7 @@ func TestNewOIDCRequiresItsSettings(t *testing.T) {
 }
 
 func TestNewOIDCDerivesTheRedirectURL(t *testing.T) {
-	srv := discovery(t)
+	srv := discovery(t, "")
 	cfg := config.Default().OIDC
 	cfg.Enabled, cfg.Issuer, cfg.ClientID, cfg.ClientSecret = true, srv.URL, "zoomies", "shh"
 
@@ -109,6 +109,51 @@ func TestNewOIDCDerivesTheRedirectURL(t *testing.T) {
 	}
 	if _, err := p.Complete(t.Context(), state, "code"); err == nil {
 		t.Error("a spent state was accepted a second time")
+	}
+}
+
+// A trailing slash is invisible in a settings form, and an install that had
+// one in oidc.issuer worked before discovery kept the slash, so either spelling
+// of it has to be accepted against either spelling the provider advertises.
+func TestNewOIDCAcceptsAnIssuerThatDiffersOnlyByATrailingSlash(t *testing.T) {
+	for _, tc := range []struct{ name, advertised, configured string }{
+		{"both without", "", ""},
+		{"both with", "/", "/"},
+		{"configured with, advertised without", "", "/"},
+		{"configured without, advertised with", "/", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := discovery(t, tc.advertised)
+			cfg := config.Default().OIDC
+			cfg.Enabled, cfg.ClientID, cfg.ClientSecret = true, "zoomies", "shh"
+			cfg.Issuer = srv.URL + tc.configured
+
+			p, err := NewOIDC(t.Context(), cfg, "https://zoomies.example.com")
+			if err != nil {
+				t.Fatalf("NewOIDC = %v; want success", err)
+			}
+			if !p.Enabled() {
+				t.Error("a constructed provider should be enabled")
+			}
+		})
+	}
+}
+
+// A real mismatch is a setting that waits for a restart, so it must not be a
+// discovery error: the retry loop would try the same wrong value for ever and
+// the problems list would say it was retrying.
+func TestNewOIDCRefusesAnIssuerTheProviderDoesNotAdvertise(t *testing.T) {
+	srv := discovery(t, "/realms/zoomies")
+	cfg := config.Default().OIDC
+	cfg.Enabled, cfg.ClientID, cfg.ClientSecret = true, "zoomies", "shh"
+	cfg.Issuer = srv.URL
+
+	_, err := NewOIDC(t.Context(), cfg, "https://zoomies.example.com")
+	if err == nil || !strings.Contains(err.Error(), "oidc.issuer") || !strings.Contains(err.Error(), "/realms/zoomies") {
+		t.Fatalf("NewOIDC with an issuer the provider does not advertise = %v; want an error naming oidc.issuer and the advertised spelling", err)
+	}
+	if errors.Is(err, ErrOIDCDiscovery) {
+		t.Error("a mismatching issuer should not be retried as a discovery failure")
 	}
 }
 
@@ -499,5 +544,37 @@ func TestSingleSignOnKeepsTheRoleOfTheLastPlatformAccount(t *testing.T) {
 	}
 	if n, _ := st.CountPlatform(ctx); n != 1 {
 		t.Errorf("platform accounts = %d, want 1", n)
+	}
+}
+
+// With username_claim set to email, an address the provider has not verified
+// is whatever the person typed at it. Adopting the account an administrator
+// made ahead for that address would hand its role to anyone who typed a
+// colleague's address, so it is refused unless the provider vouches for it.
+func TestAnUnverifiedEmailDoesNotAdoptTheAccountMadeForThatAddress(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, store.Options{Path: ":memory:", Now: newClock().Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	want := addUser(t, st, "alice@example.com", store.RoleOperator, func(u *store.User) { u.PasswordHash = "" })
+	p := &OIDCProvider{cfg: config.OIDC{UsernameClaim: "email"}}
+
+	typed, err := p.claimsFrom("sub-typed", map[string]any{"email": "alice@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.EnsureUser(ctx, st, typed, true); err == nil || !strings.Contains(err.Error(), "email_verified") {
+		t.Fatalf("EnsureUser with an unverified address = %v; want a refusal that names email_verified", err)
+	}
+
+	verified, err := p.claimsFrom("sub-alice", map[string]any{"email": "alice@example.com", "email_verified": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.EnsureUser(ctx, st, verified, false)
+	if err != nil || got.ID != want.ID {
+		t.Fatalf("EnsureUser with a verified address = %+v, %v; want the account made for it", got, err)
 	}
 }

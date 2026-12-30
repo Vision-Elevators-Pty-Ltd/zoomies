@@ -122,12 +122,14 @@ export interface PoolDraft {
    */
   provision_timeout: string;
   drain_timeout: string;
+  drain_grace: string;
   max_runner_lifetime: string;
   scale_up_delay: string;
   docker_wait: string;
   cache_enabled: boolean;
   cache_tools: boolean;
   cache_service: boolean;
+  cache_actions: boolean;
   cache_scope: 'pool' | 'repository';
   cache_size_limit: string;
   cache_source: string;
@@ -214,12 +216,14 @@ export function emptyDraft(): PoolDraft {
     disk_gb: '',
     provision_timeout: '',
     drain_timeout: '',
+    drain_grace: '',
     max_runner_lifetime: '',
     scale_up_delay: '',
     docker_wait: '',
     cache_enabled: false,
     cache_tools: false,
     cache_service: false,
+    cache_actions: false,
     cache_scope: 'pool',
     cache_size_limit: '',
     cache_source: '',
@@ -296,12 +300,14 @@ export function draftFromPool(pool: Pool): PoolDraft {
     disk_gb: fromNumber(resources.disk_gb),
     provision_timeout: pool.runner_settings?.provision_timeout ?? '',
     drain_timeout: pool.runner_settings?.drain_timeout ?? '',
+    drain_grace: pool.runner_settings?.drain_grace ?? '',
     max_runner_lifetime: pool.runner_settings?.max_runner_lifetime ?? '',
     scale_up_delay: pool.runner_settings?.scale_up_delay ?? '',
     docker_wait: pool.runner_settings?.docker_wait ?? '',
     cache_enabled: pool.cache?.enabled === true,
     cache_tools: pool.cache?.tools === true,
     cache_service: pool.cache?.service === true,
+    cache_actions: pool.cache?.actions === true,
     cache_scope: pool.cache?.scope ?? 'pool',
     cache_size_limit: fromNumber(pool.cache?.size_limit),
     cache_source: pool.cache?.source ?? '',
@@ -356,6 +362,7 @@ export function poolIsTuned(draft: PoolDraft): boolean {
     draft.pids_limit.trim() !== '' ||
     draft.provision_timeout.trim() !== '' ||
     draft.drain_timeout.trim() !== '' ||
+    draft.drain_grace.trim() !== '' ||
     draft.max_runner_lifetime.trim() !== '' ||
     draft.scale_up_delay.trim() !== '' ||
     draft.docker_wait.trim() !== ''
@@ -499,6 +506,9 @@ export function toPoolBody(draft: PoolDraft, options: { complete?: boolean } = {
         draft.cache_enabled &&
         draft.cache_service &&
         (draft.backend === 'docker' || draft.backend === 'podman'),
+      // The action archives are mounted in a container, and need no cache of
+      // the pool's own: nothing a job does can write to them.
+      actions: draft.cache_actions && (draft.backend === 'docker' || draft.backend === 'podman'),
       scope: draft.cache_scope,
       size_limit: toInteger(draft.cache_size_limit) ?? 0,
       source: draft.cache_source.trim(),
@@ -558,6 +568,7 @@ export function toPoolBody(draft: PoolDraft, options: { complete?: boolean } = {
   body.runner_settings = {
     provision_timeout: nullableDuration(draft.provision_timeout),
     drain_timeout: nullableDuration(draft.drain_timeout),
+    drain_grace: nullableDuration(draft.drain_grace),
     max_runner_lifetime: nullableDuration(draft.max_runner_lifetime),
     scale_up_delay: nullableDuration(draft.scale_up_delay),
     docker_wait: nullableDuration(draft.docker_wait),

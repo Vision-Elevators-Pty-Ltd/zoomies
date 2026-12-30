@@ -911,6 +911,10 @@ type RunnerSettings struct {
 	// DrainTimeout fails a runner of this pool that has been draining this
 	// long with no job left on it. Overrides scheduler.drain_timeout.
 	DrainTimeout *Duration `json:"drain_timeout,omitempty"`
+	// DrainGrace is how long a drained runner of this pool is left to finish
+	// the job it is on before it is stopped with it. Overrides
+	// scheduler.drain_grace; zero waits for the job however long it takes.
+	DrainGrace *Duration `json:"drain_grace,omitempty"`
 	// MaxRunnerLifetime drains a runner of this pool that has lived this long,
 	// the next time it is not busy. Overrides scheduler.max_runner_lifetime.
 	// It never ends a job, exactly as the fleet's own does not.
@@ -1067,7 +1071,7 @@ func DeviceProblems(devices []string, hostSelector map[string]string, backend Ba
 // UI asks before it draws a panel and what an explanation asks before it says
 // a figure came from the pool.
 func (r RunnerSettings) Set() bool {
-	return r.ProvisionTimeout != nil || r.DrainTimeout != nil || r.MaxRunnerLifetime != nil ||
+	return r.ProvisionTimeout != nil || r.DrainTimeout != nil || r.DrainGrace != nil || r.MaxRunnerLifetime != nil ||
 		r.ScaleUpDelay != nil || r.DockerWait != nil || r.ShmSizeMB != nil || len(r.Devices) > 0
 }
 
@@ -1165,6 +1169,13 @@ type CacheConfig struct {
 	// workflow. It follows this cache's scope, because what a job saves there a
 	// later job restores. Off unless asked for, and an older agent ignores it.
 	Service bool `json:"service,omitempty"`
+	// Actions gives the pool's runners the host's action archive cache: the
+	// archives of the actions the workflows pin to a commit, downloaded once by
+	// the agent and mounted read-only, so a job reads them from the host
+	// instead of downloading them. It does not need Enabled, and has no scope:
+	// no job can write to it, and a commit's archive is the same for everyone.
+	// Off unless asked for, and an older agent ignores it.
+	Actions bool `json:"actions,omitempty"`
 }
 
 // Pool is a named group of interchangeable runners: what labels they answer to,
@@ -2353,17 +2364,30 @@ func (j *Job) Cancelling() bool {
 // hold, still waiting, and the Queue page lists it by default.
 func (j *Job) RemovedFromQueue() bool { return j.Provisioning == ProvisioningDeleted }
 
-// QueueWait returns how long the job waited before a runner picked it up.
+// NeverRan reports whether the job was over before a runner took it: it ended with no
+// start, or was cancelled while it was still queued. GitHub stamps started_at on the
+// second with the time it was queued, so only the missing runner and host say so.
+// neverRanJobSQL is the same test in SQL.
+func (j *Job) NeverRan() bool {
+	return j.RunnerID == "" && j.RunnerName == "" && j.HostID == "" &&
+		(j.Conclusion == "cancelled" || j.StartedAt == nil && j.CompletedAt != nil)
+}
+
+// QueueWait returns how long the job waited before a runner picked it up, or before
+// it was over if none did.
 func (j *Job) QueueWait() time.Duration {
+	if j.NeverRan() && j.CompletedAt != nil {
+		return j.CompletedAt.Sub(j.QueuedAt)
+	}
 	if j.StartedAt == nil {
 		return 0
 	}
 	return j.StartedAt.Sub(j.QueuedAt)
 }
 
-// Duration returns how long the job executed, or 0 if it has not finished.
+// Duration returns how long the job executed, or 0 if it has not finished or never ran.
 func (j *Job) Duration() time.Duration {
-	if j.StartedAt == nil || j.CompletedAt == nil {
+	if j.NeverRan() || j.StartedAt == nil || j.CompletedAt == nil {
 		return 0
 	}
 	return j.CompletedAt.Sub(*j.StartedAt)
@@ -2523,7 +2547,7 @@ type APIToken struct {
 	OwnerRole Role   `json:"owner_role,omitempty"`
 	UserID    string `json:"user_id,omitempty"`
 	// Scopes optionally narrows a token further than its role, e.g.
-	// ["pools:read", "runners:write"].
+	// ["pools:read", "runners:drain"].
 	Scopes     StringSlice `json:"scopes"`
 	TokenHash  string      `json:"-"`
 	Prefix     string      `json:"prefix"` // first chars, shown in the UI to identify a token

@@ -245,6 +245,7 @@ Flags:
   --backend=docker           docker, podman or process
   --ca-file                  PEM file holding the controller's certificate
   --cache                    mount a disposable performance cache (not workflow storage)
+  --cache-actions            give this pool's runners the host's action archive cache, so the actions the workflows pin to a commit are read from the host; does not need --cache; a container backend only
   --cache-repository         owner/name for a repository-scoped cache under an organisation installation
   --cache-scope=pool         cache isolation: pool or repository
   --cache-service            run a cache service on each host for this pool's runners, so the Actions cache (actions/cache, setup-*) is kept on the host with no workflow change; needs --cache and a container backend
@@ -261,6 +262,7 @@ Flags:
   --disk-gb=0                disk limit per runner, in GiB
   --docker-mode=none         none, dind or host-socket (host-socket gives jobs root on the host)
   --docker-wait              override runners.docker_wait for this pool's runners (empty follows the fleet)
+  --drain-grace              override scheduler.drain_grace for this pool (empty follows the fleet; 0 waits for a drained runner's job however long it takes)
   --drain-timeout            override scheduler.drain_timeout for this pool (empty follows the fleet; 0 leaves a drain unbounded)
   --dry-run                  validate the pool and print the verdict without creating anything
   --enabled=true             whether the pool may create runners
@@ -329,6 +331,7 @@ Flags:
   --backend=docker           docker, podman or process
   --ca-file                  PEM file holding the controller's certificate
   --cache                    mount a disposable performance cache (not workflow storage)
+  --cache-actions            give this pool's runners the host's action archive cache, so the actions the workflows pin to a commit are read from the host; does not need --cache; a container backend only
   --cache-repository         owner/name for a repository-scoped cache under an organisation installation
   --cache-scope=pool         cache isolation: pool or repository
   --cache-service            run a cache service on each host for this pool's runners, so the Actions cache (actions/cache, setup-*) is kept on the host with no workflow change; needs --cache and a container backend
@@ -347,6 +350,7 @@ Flags:
   --disk-gb=0                disk limit per runner, in GiB
   --docker-mode=none         none, dind or host-socket (host-socket gives jobs root on the host)
   --docker-wait              override runners.docker_wait for this pool's runners (empty follows the fleet)
+  --drain-grace              override scheduler.drain_grace for this pool (empty follows the fleet; 0 waits for a drained runner's job however long it takes)
   --drain-timeout            override scheduler.drain_timeout for this pool (empty follows the fleet; 0 leaves a drain unbounded)
   --enabled=true             whether the pool may create runners
   --env                      environment variables for every job in this pool, e.g. HTTP_PROXY=...
@@ -417,7 +421,7 @@ Usage:
 
 Flags:
   --ca-file                  PEM file holding the controller's certificate
-  --drain=true               let running jobs finish first
+  --drain=true               give running jobs scheduler.drain_grace to finish first
   --force                    destroy the runners now, interrupting any job they are running
   --insecure                 do not verify the controller's certificate
   --timeout=30s              how long to wait for one request
@@ -756,7 +760,7 @@ Subcommands:
   why <job>                          Why this job failed, stalled or is waiting
   pr-delay <job-id>                  Observed required-check delay for this job's PR head
   advice                             What a workflow's runs-on could say better, from what its jobs used
-  rerun <job-id>                     Ask GitHub to run this run's failed jobs again
+  rerun <job-id>                     Ask GitHub to run a failed job again
   acknowledge <job-id>               Mark a failed job as known, so the attention list stops asking
   reopen <job-id>                    Put an acknowledged failure back in front of whoever looks next
 
@@ -792,7 +796,7 @@ Flags:
   --ours                     only the failures this fleet caused, not the workflows' own
   --output=table             table, json or yaml
   --pool                     only jobs that ran in this pool (repeatable)
-  --q                        substring match on repository, workflow or job name
+  --q                        substring match on repository, workflow, job name, runner or branch, or a whole run number, run ID or job ID
   --repo                     only this repository, e.g. acme/widgets (repeatable)
   --since                    only jobs queued since then: a duration like 24h, or an RFC 3339 timestamp
   --sort                     column to sort by; an unknown one falls back to the default
@@ -958,14 +962,14 @@ Examples:
 
 #### zoomies jobs rerun
 
-Ask GitHub to run this run's failed jobs again
+Ask GitHub to run a failed job again
 
 ```text
-Ask GitHub to run the failed jobs of this job's workflow run again.
+Ask GitHub to run this failed job again, together with any job that needs it.
 
-GitHub has no job-level rerun, so this re-runs every failed job in the run,
-not only this one. Nothing local changes: the rerun arrives as a new run
-attempt through the ordinary webhook path.
+A job recorded without a GitHub job ID re-runs every failed job in its run
+instead. Nothing local changes: the rerun arrives as a new run attempt
+through the ordinary webhook path.
 
 Usage:
   zoomies jobs rerun <job-id>
@@ -2714,6 +2718,7 @@ Usage:
 Flags:
   --ca-file                  PEM file holding the controller's certificate
   --insecure                 do not verify the controller's certificate
+  --revoke-tokens            also revoke the API tokens the account owns, which work without the password
   --timeout=30s              how long to wait for one request
   --token                    an API token (or ZOOMIES_TOKEN)
   --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)

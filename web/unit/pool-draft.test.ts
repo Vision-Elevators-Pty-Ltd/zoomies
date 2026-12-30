@@ -183,6 +183,7 @@ test('every timing override is sent, as a duration or as null', () => {
   assert.deepEqual(body.runner_settings, {
     provision_timeout: '45m',
     drain_timeout: null,
+    drain_grace: null,
     max_runner_lifetime: null,
     scale_up_delay: null,
     docker_wait: null,
@@ -251,13 +252,14 @@ test('a draft made from a pool and sent back says what the pool said', () => {
     idle_timeout: '10m',
     ephemeral: true,
     host_selector: { arch: 'amd64' },
-    runner_settings: { provision_timeout: '45m' },
+    runner_settings: { provision_timeout: '45m', drain_grace: '1h' },
     cache: {
       enabled: true,
       scope: 'pool',
       source: '/var/cache/zoomies',
       tools: false,
       service: false,
+      actions: false,
     },
     cpu_burst: { mode: 'off', size_for_ceiling: false },
     memory_burst: { mode: 'automatic', max_memory_mb: 24576, spill_mb: 2048 },
@@ -274,6 +276,7 @@ test('a draft made from a pool and sent back says what the pool said', () => {
   assert.equal(body.priority, 2);
   assert.deepEqual(body.host_selector, { arch: 'amd64' });
   assert.equal(body.runner_settings?.provision_timeout, '45m');
+  assert.equal(body.runner_settings?.drain_grace, '1h');
   assert.equal(body.cache?.enabled, true);
   assert.deepEqual(body.memory_burst, { mode: 'automatic', max_memory_mb: 24576, spill_mb: 2048 });
 });
@@ -575,6 +578,23 @@ test('the cache service is sent only for a container runner with the cache on', 
   );
   assert.equal(
     toPoolBody({ ...base, backend: 'process' }, { complete: true }).cache?.service,
+    false,
+  );
+});
+
+test('the action archives need a container runner and no cache of the pool', () => {
+  const base = draftFromPool({
+    id: 'pool_1',
+    name: 'p',
+    backend: 'docker',
+    cache: { enabled: false, scope: 'pool', tools: false, service: false, actions: true },
+  } as Pool);
+  assert.equal(base.cache_actions, true);
+  // No job can write to the archives, so the pool's own cache can stay off.
+  assert.equal(toPoolBody(base, { complete: true }).cache?.actions, true);
+  // The server refuses this one, so the draft never sends it.
+  assert.equal(
+    toPoolBody({ ...base, backend: 'process' }, { complete: true }).cache?.actions,
     false,
   );
 });

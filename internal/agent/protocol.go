@@ -43,6 +43,12 @@ const FeatureElasticMemory = "elastic-memory"
 // safe but would read on the controller as a fill that failed on every host.
 const FeatureToolCacheFill = "tool-cache-fill"
 
+// FeatureActionCacheFill is advertised by an agent that understands
+// TaskFillActionCache and gives a pool that asks for it the host's action
+// archives. The controller sends the task only where it is offered, for the
+// reason FeatureToolCacheFill gives.
+const FeatureActionCacheFill = "action-cache-fill"
+
 // FeatureCacheMaintenance advertises idle cleanup and storage measurements.
 const FeatureCacheMaintenance = "cache-maintenance"
 
@@ -253,6 +259,12 @@ type HeartbeatRequest struct {
 	// service and from an agent too old to send it, which the controller reads
 	// alike; an older controller ignores it, so ProtocolVersion does not move.
 	Caches []backend.CacheStats `json:"caches,omitempty"`
+	// AgentStartedAt is when this agent process started. A process that
+	// restarts inside the heartbeat window never reads as an absence, and what
+	// restarted it may have emptied the host's caches, so a change here is how
+	// the controller knows to fill them again. Absent from an older agent,
+	// which the controller reads as no restart; an older controller ignores it.
+	AgentStartedAt *time.Time `json:"agent_started_at,omitempty"`
 	// RegistryMirror is what this host's registry mirror has done, holds and has
 	// wrong with it: figures cumulative for this agent process, so a reader takes
 	// differences and reads a fall as a restart, the bytes held now, and a problem
@@ -555,6 +567,10 @@ const (
 	// TaskFillToolCache puts the toolchain versions a pool's jobs ask for in
 	// its kept tool cache on this host, ahead of the jobs.
 	TaskFillToolCache TaskKind = "fill_tool_cache"
+	// TaskFillActionCache downloads the archives of the actions the workflows
+	// pin to a commit into this host's action archive cache, ahead of the jobs.
+	// It names no runner and no pool: the cache is the host's.
+	TaskFillActionCache TaskKind = "fill_action_cache"
 	// TaskCheckHost asks the agent to run its OS health checks once, now, and
 	// send the report back in the result. It names no runner and carries no
 	// spec, and nothing on the host is changed.
@@ -598,8 +614,10 @@ type Task struct {
 	// LogOptions configures a log relay.
 	LogOptions *backend.LogOptions `json:"log_options,omitempty"`
 	// Tools is what a TaskFillToolCache installs; its Spec names the pool.
-	Tools    []backend.ToolRequest `json:"tools,omitempty"`
-	IssuedAt time.Time             `json:"issued_at"`
+	Tools []backend.ToolRequest `json:"tools,omitempty"`
+	// Actions is what a TaskFillActionCache downloads.
+	Actions  []backend.ActionRequest `json:"actions,omitempty"`
+	IssuedAt time.Time               `json:"issued_at"`
 	// Attempt counts deliveries of this task, from 1. A create that cannot
 	// establish whether its runner already exists reads it to tell the first
 	// delivery -- when no workload of that runner's can exist yet, so failing
@@ -641,6 +659,8 @@ type TaskResult struct {
 	// ToolFills is what a TaskFillToolCache did with each request, including
 	// when the fill as a whole failed part way.
 	ToolFills []backend.ToolFill `json:"tool_fills,omitempty"`
+	// ActionFills is what a TaskFillActionCache did with each archive.
+	ActionFills []backend.ActionFill `json:"action_fills,omitempty"`
 	// Doctor is the report a TaskCheckHost took. Additive: a controller that
 	// does not know the field drops it, and an agent that does not know the
 	// task never sends it, so ProtocolVersion does not move.

@@ -694,9 +694,11 @@ unless set) that reaches back no further than `retention.jobs` has kept jobs.
 Runner startup needs the runner's own record, which is kept for
 `retention.runners`, so it is empty for older jobs.
 
-`jobs rerun <job-id>` asks GitHub to run that run's failed jobs again, which is
-the remedy for a job the fleet broke: nothing about the workflow has changed.
-GitHub has no job-level re-run, so it re-runs **every** failed job in the run.
+`jobs rerun <job-id>` asks GitHub to run that job again, which is the remedy for
+a job the fleet broke: nothing about the workflow has changed. GitHub runs it
+together with any job that names it in `needs`. A job recorded without a GitHub
+job ID falls back to the run-level call, which re-runs **every** failed job in
+the run.
 It refuses a job that has not finished and one that did not fail, and it does
 not ask whose fault the failure was; if you have looked at one and decided to
 run it again, that is your call to make.
@@ -834,7 +836,7 @@ token scoped `backups:read`. See
 | --- | --- |
 | `users list` | The accounts that can sign in. |
 | `users create` | `--username` and `--role`; omit `--password` for an account that signs in through single sign-on. |
-| `users passwd <user-id>` | Set a password. Read from the terminal without echo, or from stdin when piped, never a flag, because a password in a flag is a password in the shell history. |
+| `users passwd <user-id>` | Set a password. Read from the terminal without echo, or from stdin when piped, never a flag, because a password in a flag is a password in the shell history. `--revoke-tokens` also revokes the API tokens the account owns, for when the old password may have been stolen: a token works without it. |
 | `users reset-two-step <user-id>` | Turn off two-step verification for somebody who has lost their authenticator and their recovery codes. Their sessions end and the reset is audited; see [Two-step verification](two-step.md#lost-your-phone). |
 | `users delete <user-id>` | Refused if it would leave no enabled administrator. |
 | `tokens list` | Metadata only. The value is not stored. Your own tokens; everybody's for an administrator. |
@@ -943,7 +945,7 @@ again.
 | `edit_host` | Only with `--allow-actions --allow-admin`. `PATCH /hosts/{id}` for a host's `name`, `labels` (replaced whole) and `reserve_disk_mb`, and `POST /hosts/{id}/cordon`. Never with `confirm`. Needs an administrator token; over `/mcp` it also needs `security.mcp_admin_tools`. |
 | `clear_host_throttle` | Only with `--allow-actions --allow-admin`. `POST /hosts/{id}/throttle/clear`. Same two conditions as `edit_host`. |
 | `get_settings` | Only with `--allow-actions --allow-admin`. `GET /settings`, optionally under a `prefix`; a secret's value is never sent. Same two conditions. |
-| `update_settings` | Only with `--allow-actions --allow-admin`. `PATCH /settings` for keys under `scheduler.`, `capacity_demand.`, `retention.`, `runners.`, `limits.`, `log.`, `metrics.`, `images.`, `status.` and `ui.`, and for `updates.check_interval`, only. The update mode and its soak (`updates.mode`, `updates.soak`) are refused with the security, sign-in, GitHub, provider, server, database, agent and backup settings, before anything is sent; a person changes those at the Settings page. Same two conditions. |
+| `update_settings` | Only with `--allow-actions --allow-admin`. `PATCH /settings` for keys under `scheduler.`, `capacity_demand.`, `retention.`, `runners.`, `limits.`, `log.`, `metrics.`, `images.`, `status.` and `ui.`, and for `updates.check_interval`, only, and never `runners.env`, `capacity_demand.destination_url`, `capacity_demand.signing_secret` or `metrics.public`, which reach every job's environment, send the fleet's demand elsewhere or hand job names to anyone. The update mode and its soak (`updates.mode`, `updates.soak`) are refused with the security, sign-in, GitHub, provider, server, database, agent and backup settings, before anything is sent; a person changes those at the Settings page. Same two conditions. |
 
 #### Straight to the controller
 
@@ -1119,6 +1121,11 @@ command, file, container name and image recorded during installation. Pass
 `--config-dir` only for an installation outside the platform default. For a
 custom controller image, `deployment update --image <ref>` names the intended
 replacement explicitly.
+
+Run as root, these commands, `upgrade` and `uninstall` use that file only when
+root, or the person who ran `sudo`, owns it and its folder and nobody else can
+write to either: it names commands to run. Otherwise they stop, say whose it is
+and give the command that puts it right.
 
 `uninstall`'s `--deregister` and `--volumes` are three-state in practice: typed,
 they mean what they say; untouched, they mean *ask*. In `--non-interactive` mode

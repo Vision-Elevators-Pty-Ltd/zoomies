@@ -200,6 +200,7 @@ func (o *optionalDuration) UnmarshalJSON(b []byte) error {
 type runnerSettingsIn struct {
 	ProvisionTimeout  optionalDuration `json:"provision_timeout"`
 	DrainTimeout      optionalDuration `json:"drain_timeout"`
+	DrainGrace        optionalDuration `json:"drain_grace"`
 	MaxRunnerLifetime optionalDuration `json:"max_runner_lifetime"`
 	ScaleUpDelay      optionalDuration `json:"scale_up_delay"`
 	DockerWait        optionalDuration `json:"docker_wait"`
@@ -294,6 +295,8 @@ func (in *runnerSettingsIn) apply(rs *store.RunnerSettings, add func(field, msg 
 			"use 0 to let a runner of this pool take as long as it needs to register"},
 		{"drain_timeout", in.DrainTimeout, &rs.DrainTimeout,
 			"use 0 to leave a drain of this pool unbounded"},
+		{"drain_grace", in.DrainGrace, &rs.DrainGrace,
+			"use 0 to let a drained runner of this pool finish its job however long it takes"},
 		{"max_runner_lifetime", in.MaxRunnerLifetime, &rs.MaxRunnerLifetime,
 			"use 0 to let a runner of this pool live until something else removes it"},
 		{"scale_up_delay", in.ScaleUpDelay, &rs.ScaleUpDelay,
@@ -598,6 +601,7 @@ type poolDefaultsResponse struct {
 type poolDefaultTimings struct {
 	ProvisionTimeout  string `json:"provision_timeout"`
 	DrainTimeout      string `json:"drain_timeout"`
+	DrainGrace        string `json:"drain_grace"`
 	MaxRunnerLifetime string `json:"max_runner_lifetime"`
 	ScaleUpDelay      string `json:"scale_up_delay"`
 	// DockerWait is the wait that actually happens rather than the one that
@@ -622,6 +626,7 @@ func (s *Server) handlePoolDefaults(w http.ResponseWriter, _ *http.Request) {
 		RunnerSettings: poolDefaultTimings{
 			ProvisionTimeout:  cfg.Scheduler.ProvisionTimeout.String(),
 			DrainTimeout:      cfg.Scheduler.DrainTimeout.String(),
+			DrainGrace:        cfg.Scheduler.DrainGrace.String(),
 			MaxRunnerLifetime: cfg.Scheduler.MaxRunnerLifetime.String(),
 			ScaleUpDelay:      cfg.Scheduler.ScaleUpDelay.String(),
 			DockerWait:        cfg.Runners.EffectiveDockerWait().String(),
@@ -1004,6 +1009,12 @@ func (s *Server) validatePool(ctx context.Context, p *store.Pool, existingID str
 	} else if p.Cache.Service && p.Backend == store.BackendProcess {
 		add("cache.service", "a process runner is not on a container network the cache service could listen on; the cache service is for container runners")
 	}
+	// The action archives are a host folder bound read-only into a container.
+	// They need no pool cache: no job writes to them, so there is no scope to
+	// take from one.
+	if p.Cache.Actions && p.Backend == store.BackendProcess {
+		add("cache.actions", "the action archive cache is a folder bound into a container; it is for container runners")
+	}
 	if p.Cache.Enabled {
 		if !p.Cache.Scope.Valid() {
 			add("cache.scope", "use pool or repository")
@@ -1314,6 +1325,15 @@ func noHostWarning(p *store.Pool, fit controller.HostFit) (why, fix string) {
 			return fmt.Sprintf("no host reports itself as %s, so every runner this pool asks for would wait for a host that does not exist.", platform),
 				fmt.Sprintf("join a %s host to this fleet, or change the host selector to a platform it already has.", platform)
 		}
+		// An empty selector reaches every host, so there are none.
+		if len(p.HostSelector) == 0 {
+			host := "a host"
+			if platform := p.Platform.Describe(); platform != "" {
+				host = "a " + platform + " host"
+			}
+			return "no host has joined this fleet yet, so every runner this pool asks for would wait for one.",
+				"add " + host + " from the Hosts page."
+		}
 		return "no host matches this pool's host selector, so every runner it asks for would wait for a host that does not exist.",
 			"relax the host selector, or label a host to match it."
 	}
@@ -1607,7 +1627,7 @@ func (s *Server) handleDeletePool(w http.ResponseWriter, r *http.Request) {
 		}
 		conflict(w, fmt.Sprintf("%s still has %s finishing, so it was not deleted: deleting the pool now would "+
 			"take their records with it and the jobs they are running would be killed a couple of minutes later. "+
-			"They have been told to stop and will go as their jobs finish; delete the pool again once they have. "+
+			"They have been told to stop, and go when their jobs finish or the drain grace runs out; delete the pool again once they have. "+
 			"To stop them now and lose those jobs, delete it with force=true.",
 			p.Name, runnerCount(live)))
 		return

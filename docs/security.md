@@ -74,12 +74,13 @@ on its own runners, and cannot read pools, jobs, users or the audit log.
 | --- | --- |
 | A malicious job tries to read another job's secrets or source | Ephemeral runners: the container that ran the previous job no longer exists |
 | A malicious job tries to reach the host | Container isolation, non-root user, dropped capabilities, no `docker.sock` by default |
-| A malicious job steals the runner registration credential and registers its own runner | JIT configurations are single-use and expire; there is no reusable PAT on the host. The entrypoint also starts itself again without the JIT configuration and the registration token, handing them to the second run on a file descriptor it closes before anything is started, so neither is in the environment a workflow step inherits and neither is in the entrypoint's own `/proc/<pid>/environ`, which a step running as the same user could otherwise read; this matters most on a pool with `ephemeral: false`, where the credential is an organisation-scoped registration token good for an hour rather than a single-use one |
+| A malicious job steals the runner registration credential and registers its own runner | JIT configurations are single-use and expire; there is no reusable PAT on the host. The entrypoint also starts itself again without the JIT configuration and the registration token, handing them to the second run on a file descriptor it closes before anything is started, so neither is in the environment a workflow step inherits and neither is in the entrypoint's own `/proc/<pid>/environ`, which a step running as the same user could otherwise read; this matters most on a pool with `ephemeral: false`, where the credential is an organisation-scoped registration token good for an hour rather than a single-use one. That token is read only by the process that becomes `config.sh`, which has ended before the runner takes a job, so it is not in the entrypoint's memory either, and nothing runs `config.sh` again afterwards, when a job could have replaced it. The controller removes the registration instead |
 | Someone forges a webhook to make Zoomies create runners | HMAC-SHA256 signature verification on every delivery, constant-time comparison |
 | Someone reaches the controller's API | Authentication required by default; the listener binds to loopback unless told otherwise |
 | Someone reaches a freshly deployed controller before its owner does | The first-run endpoint needs the setup token printed in the controller's log, not merely an empty database |
 | A host enrolled with a join token tries to become a different host, or to advertise labels that win it another pool's work | Taking over an existing host by name needs that host's own agent token; join-token labels win over the agent's |
 | A host enrolled with a join token names itself so that a problem shows an administrator a command to copy | A host's name may not hold a backtick, a control character or more than 128 characters. The join refuses one before it redeems the token, and a rename is held to the same rule. A name stored before that is shown with its backticks as apostrophes in every sentence about the host, so it cannot open a command either |
+| Someone with no join token asks the join endpoint about host names or IDs, to list the fleet's machines | The join checks the token, without spending it, before it looks up any host, so a request without a token that could enrol one is told only about the token. A rented machine claiming its own enrolment proves it by its address instead |
 | A stolen browser session | Sessions are hashed at rest, `HttpOnly` + `SameSite=Lax` + `Secure` (when the external URL is https), and expire |
 | A stolen API token | Tokens are stored as SHA-256 hashes, scoped by role, optionally expiring, individually revocable |
 | Someone reads the database file or a backup | GitHub App private keys, webhook secrets and OIDC client secrets are AES-256-GCM sealed with a key held outside the database |
@@ -88,7 +89,7 @@ on its own runners, and cannot read pools, jobs, users or the audit log.
 | The controller edits its own fleet (`security.auto_apply_remedies`) | Shadow by default, which records what it would change and changes nothing; `on` makes the changes. Changeable only by an administrator at the Settings page: `update_settings` over MCP refuses it, as it refuses every `security.` key. When on, it applies only the change a problem is proposing now, by asking `POST /problems/apply` as an operator-level `zoomies autopilot` identity, so the route's role check, its refusal of a change that leaves a pool with nowhere to run, and its audit row all apply. A proposal must stand unchanged for two hours first, a pool or host is changed at most once a day, one change is made per pass, and an undone proposal is never made again. Each change is audited as `problem.remedy_auto_applied` with the values it replaced, listed under Problems, and undone with `POST /problems/auto-applied/{id}/undo` unless the target was edited since. A sidecar memory share it changed is taken back by the controller itself, as `problem.remedy_undone`, if a job in the pool is killed for memory within a week of it (never over an edit) |
 | A page the operator visits drives the MCP endpoint with the operator's own session | `/mcp` takes a bearer token only and refuses the session cookie, and answers a foreign `Origin` with a 403 |
 | An OAuth code or token for `/mcp` is intercepted, replayed or sent to the wrong place | Codes go only to a redirect the client registered, work once, for five minutes, and need the PKCE verifier; a replayed code or refresh token revokes the connection; access tokens last an hour, are bound to `/mcp`'s address and are refused everywhere else, see [OAuth for MCP](#oauth-for-mcp) |
-| A compromised agent | Agents can only claim tasks and report on their own runners; they cannot read pools, jobs, users or the audit log |
+| A compromised agent | Agents can only claim tasks and report on their own runners; they cannot read pools, jobs, users or the audit log. The one answer of theirs that could become a commit is Eli's merge of a conflicted pull request, and the controller checks every file of it against its own copy of the three commits first: a file it cannot account for, or a change left out, publishes nothing and is logged with the host's name. Only the controller's own host, or one an enabled pool of the same installation can run on, is given a repository to merge |
 
 ### Out of scope
 
@@ -215,13 +216,14 @@ can do is ask it for a release. This is the whole list, as the code does it:
 | Its service and user | The `zoomies-agent` service (a systemd unit on Linux), running as the `zoomies` system user when the command runs as root, otherwise as the user who ran it | Created by `zoomies agent join`, removed by `zoomies uninstall`. The unit is sandboxed: `NoNewPrivileges`, `ProtectSystem=strict`, and write access to its state directory only. Where the container socket belongs to a group, the service joins that group rather than running as root. |
 | `agent.work_dir` | `work/` under its state directory, `/var/lib/zoomies/work` for a root install | Its credentials (`agent.json`, mode `0600`) and the runners' working directories. |
 | Containers carrying its labels | Every container it creates is labelled `io.zoomies.managed=true`, with its runner and pool | It lists, reaps and removes only containers with that label; a container without it is never touched. Removing one also removes that container's anonymous volumes. |
-| Its per-pool cache | A named volume `zoomies-cache-<identity>`, or a directory `<source>/<identity>` when a pool's cache source is an absolute path, with scope, immutable pool ID and repository hashed into the versioned identity | A cache directory with a size limit is trimmed back under it, oldest entries first, before a runner starts. A named cache volume is never deleted. |
-| Its kept tool cache | A directory `cache/tools/<identity>/image-<digest>` in the host's shared folder, `/var/lib/zoomies/shared` (separated by cache scope and resolved runner image) when the pool sets `cache.tools` | Never trimmed or deleted by Zoomies; it is a cache, so emptying it costs the next job its downloads and nothing else. Created writable by every account, under a shared folder only Zoomies' own account can enter. After a toolchain scan Zoomies fills it too, in a container of the pool's image as its runner user, from each toolchain's publisher (nodejs.org, go.dev, Adoptium and GitHub's `actions/python-versions`) with the publisher's checksum checked where it lists one. Runners get it read-only, beside a folder of their own in `cache/tool-runs/<runner>` that is removed with the runner, so a job cannot change what the next job runs. |
+| Its per-pool cache | A named volume `zoomies-cache-<identity>`, or a directory `<source>/<identity>` when a pool's cache source is an absolute path, with scope, immutable pool ID and repository hashed into the versioned identity | A cache directory with a size limit is trimmed back under it, oldest entries first, while no container uses it. Files the agent may not delete itself, because a job wrote them, are removed by a short-lived container of the pool's own image, as root over that one folder, with no network and no other mount. A named cache volume is never deleted. |
+| Its kept tool cache | A directory `cache/tools/<identity>/image-<digest>` in the host's shared folder, `/var/lib/zoomies/shared` (separated by cache scope and resolved runner image) when the pool sets `cache.tools` | Counted in the pool's cache size limit, and trimmed the same way; the folder of an older image goes as soon as no container has it mounted, whether or not the pool is over its limit. With no limit it is never trimmed. It is a cache, so emptying it costs the next job its downloads and nothing else. Created writable by every account, under a shared folder only Zoomies' own account can enter. After a toolchain scan Zoomies fills it too, in a container of the pool's image as its runner user, from each toolchain's publisher (nodejs.org, go.dev, Adoptium and GitHub's `actions/python-versions`) with the publisher's checksum checked where it lists one. Runners get it read-only, beside a folder of their own in `cache/tool-runs/<runner>` that is removed with the runner, so a job cannot change what the next job runs. |
+| Its action archives | A directory `cache/actions/<owner>_<name>` in the host's shared folder, holding `<commit>.tar.gz` for each action the workflows pin to a commit, when a pool sets `cache.actions` | Written only by the agent, from GitHub's public archive of that commit, and mounted read-only in the runners, so no job can change an action another job runs. An archive nothing has asked for in fourteen days is removed. Emptying the folder costs the next jobs their downloads and nothing else. |
 | Its externals volumes, for `dind` pools | A named volume `zoomies-externals-<hash>` per runner image digest, labelled `io.zoomies.externals` with its own name, the image reference the pool names and the digest, and filled by a container `<volume>-fill` carrying the same label | A job's `container:` block mounts the runner's externals, the Node builds the runner ships, and under `dind` that container is created by the sidecar's daemon, which reads the externals from this volume, read-only. The fill copies them from the runner image and writes a marker last, so a fill cut short is copied again; its container is removed when it ends, and one left by an agent that died mid-fill is removed only if it carries that volume's label. Every five minutes the agent removes the externals volumes whose image reference now has a newer one: only volumes carrying the label, never the newest of a reference, never one a container uses, running or stopped (Docker refuses), and never one handed to a runner in the last ten minutes. A reference no pool uses any more keeps its newest volume, several hundred MB, until removed by hand. |
 | Its superseded runner images | Untagged images in the Docker or Podman daemon: when a runner image's tag moves on (a `:dev` or `:latest` pulled again, or a tag you republish), the image it used to name is left with no tag, about two gigabytes each | Every five minutes the agent removes such an image only when it has no tag at all, every repository it was pulled from is one the agent has prepared a runner, a sidecar or a worker from since it started, no runner was created from it in the last ten minutes, and no container uses it (the daemon refuses to remove one that does, running or stopped; the agent never forces a removal and never prunes parents). An agent that has only just started, or has not prepared an image yet, removes nothing for at least ten minutes. This sweep leaves tagged images, locally built images and images from repositories the agent has never used. Release image housekeeping is described below. |
 | Its registry mirror, only when turned on | `registry-mirror/` in the agent's shared folder | Keeps the public Docker Hub images the host's docker-in-docker sidecars pull, addressed by their hash, and serves the next pull from disk. It is bounded by `agent.registry_mirror.max_bytes` (default 10 GiB) and removes the least recently used first. It fetches anonymously and never holds a credential, so a private image is never kept, and it listens on the host's address on the sidecars' network and nowhere else. |
 | The Docker builder cache | The Docker daemon the agent uses | See below. |
-| The update helper, only where its owner installed it | `zoomies-update.path` and `zoomies-update.service`, systemd units that run as root, `zoomies-update-repair.path` and `zoomies-update-repair.service`, a second pair that repairs them, and root's own folder `/var/lib/zoomies-update` for the helper's limits and its record of where the update folder is | Not the agent, and not installed by it: only the host's owner puts it there, with `sudo zoomies updates helper install` or a yes to the question `zoomies init`, `zoomies agent join` and `zoomies upgrade` ask at a terminal (never `--yes`), or `--update-helper` typed by the person at the host (`update_helper: true` in the answer file they wrote for `zoomies init`), and `sudo zoomies updates helper remove` or `zoomies uninstall` takes it away. For a request it runs `zoomies upgrade --version <tag> --non-interactive` for the release named, never with `--yes`, at most twice for one release and once in ten minutes. Its unit loads no environment file the service could write, and keeps home directories read-only. The agent never touches these units: when a request sits unread it only looks (`systemctl is-active` and `is-enabled`, which need no privilege), and if the helper is stopped it writes `repair.json` naming the attempt and nothing else. The repair unit looks again as root and acts only on what it finds: it clears the failed state, rewrites and starts the path unit, and only then removes a request or lock that is provably abandoned (older than 15 minutes, no helper or upgrade running), at most three times a day and ten minutes apart. |
+| The update helper, only where its owner installed it | `zoomies-update.path` and `zoomies-update.service`, systemd units that run as root, `zoomies-update-repair.path` and `zoomies-update-repair.service`, a second pair that repairs them, and root's own folder `/var/lib/zoomies-update` for the helper's limits and its record of where the update folder is | Not the agent, and not installed by it: only the host's owner puts it there, with `sudo zoomies updates helper install` or a yes to the question `zoomies init`, `zoomies agent join` and `zoomies upgrade` ask at a terminal (never `--yes`), or `--update-helper` typed by the person at the host (`update_helper: true` in the answer file they wrote for `zoomies init`), and `sudo zoomies updates helper remove` or `zoomies uninstall` takes it away. For a request it runs `zoomies upgrade --version <tag> --non-interactive` for the release named, never with `--yes`, at most twice for one release and once in ten minutes. Its unit loads no environment file the service could write, and keeps home directories read-only. As root it takes nothing the service wrote as an instruction: it acts on a `deployment.json` only when root (or the person who ran `sudo`) owns the file and its folder and nobody else can write to either; it takes the copy of the database in a folder only root can write to and then puts it in the backup directory without following a link; and it gives the Docker command an `agent.docker_host` only of a kind the agent itself uses. The agent never touches these units: when a request sits unread it only looks (`systemctl is-active` and `is-enabled`, which need no privilege), and if the helper is stopped it writes `repair.json` naming the attempt and nothing else. The repair unit looks again as root and acts only on what it finds: it clears the failed state, rewrites and starts the path unit, and only then removes a request or lock that is provably abandoned (older than 15 minutes, no helper or upgrade running), at most three times a day and ten minutes apart. |
 | The update folder, only with the helper | `update/` under the state directory (`/var/lib/zoomies/update` for a root install), or under the shared folder for a container deployment, owned by the account Zoomies runs as | Made by the helper's install and by nothing else. The service writes `request.json` there, naming one release and nothing more; the helper reads it as untrusted input, removes it, and answers in `result.json`. `helper.json` says the helper is installed. |
 
 The agent removes labelled containers, their anonymous volumes, superseded
@@ -287,12 +289,18 @@ says so when it does, and a daemon that already applies limits is left alone.
   does would let whoever holds that username at the identity provider take over
   the local account, or the bootstrap account the provisioner's token belongs
   to, so it takes `oidc.link_by_username`. An `email` claim is used as a
-  username only when the provider says `email_verified`.
+  username only when the provider says `email_verified`; with
+  `oidc.username_claim: email`, an address the provider has not verified can
+  sign up a new account but never adopts an existing one without
+  `oidc.link_by_username`. The provider decides who somebody is and which role
+  they hold, platform included, so only the **platform** role changes the
+  `oidc.*` settings. The button's text and whether the password form shows
+  (`oidc.label`, `oidc.hide_password_login`) stay with administrators.
 * **API tokens**: `zoo_<prefix>_<secret>`, sent as `Authorization: Bearer`.
   Carry a role and optionally a narrower scope list. A token can mint tokens,
   but never one wider than itself: the role is capped at the caller's, a
-  scoped token can only mint within its scopes, and the result belongs to the
-  same account, so a leaked token narrowed to one resource cannot be turned
+  scoped token can only mint within its scopes, a token that expires can only
+  mint one that expires no later, and the result belongs to the same account, so a leaked token narrowed to one resource cannot be turned
   into an unscoped one that outlives its revocation. Anybody signed in may
   create, list and revoke their own tokens, never at a role above their own;
   an administrator sees and revokes everybody's, and every one of those acts
@@ -317,10 +325,10 @@ says so when it does, and a daemon that already applies limits is left alone.
 
 | Role | May |
 | --- | --- |
-| **viewer** | Read pools, runners, jobs, hosts, the audit log and metrics. Never sees a secret value, including a pool's `env`, where a registry or proxy credential ends up: a viewer is sent the variable names with empty values, on the API and on the event stream alike. |
+| **viewer** | Read pools, runners, jobs, hosts, the audit log and metrics. An audit row about something a viewer may not read, such as an account, somebody's token or a backup, says who did what and when, and leaves out what changed. Never sees a secret value, including a pool's `env`, where a registry or proxy credential ends up: a viewer is sent the variable names with empty values, on the API and on the event stream alike. |
 | **operator** | Everything a viewer may, plus act on the fleet: create and edit pools, drain/delete/restart runners, cordon hosts, and ask a host's agent to run its read-only OS checks once (scope `hosts:check`). A viewer never can: the check spends the host's CPU and starts a few dozen processes there. |
 | **admin** | Everything an operator may, plus manage users, API tokens, installations, join tokens and settings, take a support bundle or a CPU profile of the controller, and ask a host's agent to update itself (scope `hosts:update`) or start, resume and cancel a rollout that updates the hosts one at a time (scope `updates:rollout`). The update replaces software that runs as root on a machine the controller does not own, and a failed one leaves the host without an agent until somebody reaches it, which is why an operator, who may cordon and drain the host, may not. |
-| **platform** | Everything an administrator may, plus what belongs to whoever runs the process rather than the fleet: lifting the recovery fence; taking, downloading and restoring backups; updating the controller itself (`updates:apply` on a token); reading the machine the controller runs on and where its own time goes (`controller:read`, with the `controller_load` MCP tool);  and changing `updates.mode` and `updates.soak`, which decide whether the controller may update anything at all. A backup is the whole database (every account's password hash and every sealed credential, under the key this host holds) so `backups:read` on a token is the instance, not merely the fleet. The role exists for the instance where one team runs the controller and another uses it; where one team does both, the account that installed it holds this role and nothing looks any different. |
+| **platform** | Everything an administrator may, plus what belongs to whoever runs the process rather than the fleet: lifting the recovery fence; taking, downloading and restoring backups; updating the controller itself (`updates:apply` on a token); reading the machine the controller runs on and where its own time goes (`controller:read`, with the `controller_load` MCP tool);  changing `updates.mode` and `updates.soak`, which decide whether the controller may update anything at all; and setting up single sign-on, because whoever chooses the identity provider and its groups chooses who holds this role. A backup is the whole database (every account's password hash and every sealed credential, under the key this host holds) so `backups:read` on a token is the instance, not merely the fleet. The role exists for the instance where one team runs the controller and another uses it; where one team does both, the account that installed it holds this role and nothing looks any different. |
 
 Reading repository source through [AI Context](ai-context.md) is not part of
 any role. It needs explicit membership of the repository and, for an MCP
@@ -467,6 +475,17 @@ connections**; an administrator sees everybody's there, and the clients.
 terminated by Zoomies. Default lifetime seven days. Changing a password
 invalidates every other session for that user.
 
+**A password somebody else set is good for one thing.** An account an
+administrator created or reset signs in with it and is asked for one of its
+own; until that is given, the API answers its session `403` on everything but
+reading who it is, changing the password and signing out. An account linked to
+single sign-on is not stopped this way, because the password is not what it
+signs in with. A reset ends the account's sessions and MCP connections. It
+leaves its **API tokens** working, since most resets are a forgotten password
+and a token may be running somebody's automation: after a theft, tick **Also
+revoke their API tokens**, or give `zoomies users passwd` the
+`--revoke-tokens` flag.
+
 Login is rate limited per source address (default 10/minute) and, more loosely,
 per account, so a pool of addresses does not buy an unbounded budget against one
 person. An unknown username runs the argon2 KDF anyway, so response timing does
@@ -537,8 +556,10 @@ code) voids the old one.
 
 **Turning it off** takes the current password and a current code, so a stolen
 session cookie cannot remove the second factor from the account it stole.
-Turning it on ends every other session of the account: they were signed in with
-less than the account now asks for.
+Turning it on takes the password too, or somebody at a browser left signed in
+could put their own phone on the account and lock its owner out, and it ends
+every other session of the account: they were signed in with less than the
+account now asks for.
 
 **The reset procedure.** Somebody who has lost their phone and their recovery
 codes asks an administrator, who resets it from the account's row on
@@ -734,7 +755,11 @@ token over a network you trust.
 
 Turns the sign-in rate limit off, so a password can be guessed from one address
 as fast as the controller answers. The default of ten attempts per address per
-minute is generous for a person and hopeless for a dictionary.
+minute is generous for a person and hopeless for a dictionary. An IPv6 address
+is counted with the rest of its /64, since a host can send from any address in
+one, and a request the limit refuses never takes one of the controller's two
+password-check slots, so a flood of refused attempts cannot crowd out real
+sign-ins.
 
 ### `oidc.link_by_username: true`
 
@@ -779,6 +804,12 @@ its own is not enough: loopback behind a reverse proxy is the deployment this
 documentation recommends, and it is reachable by the whole internet. With
 nothing in front of it, this is a warning, because it is genuinely useful for
 local development.
+
+While it is on, the controller answers only requests that name it as
+`localhost`, a `.localhost` name, `127.0.0.1` or `[::1]`, and refuses any other
+`Host` with 403. A web page can re-point its own name at 127.0.0.1 (DNS
+rebinding), and with no credential to check, the browser's same-origin checks
+would then let it act as the administrator on a developer's machine.
 
 ### `security.public_view: true`
 
@@ -898,8 +929,10 @@ machine (Ollama at `http://localhost:11434`) is the ordinary case there and
 the blanket `security.allow_private_egress` would open every other URL with
 it. Off, saving a provider whose address names this machine or a private
 network is refused with a 422 that names this switch in the `base_url` field
-error; the same address in a provider row an upgrade brought along is left
-alone until it is re-saved. On, that address is accepted, and the switch is named at startup and
+error. The address is judged again where it resolves each time the assistant
+connects, so a name that resolves to this machine or a private network is
+refused too, and so is such an address in a provider row an upgrade brought
+along: the connection fails with an error that names this switch. On, that address is accepted, and the switch is named at startup and
 in the problems drawer as `egress.private_provider_allowed`, a warning, for
 the reason the blanket switch is: an administrator who can add a provider can
 aim the assistant's requests at the cloud metadata service or an admin port on

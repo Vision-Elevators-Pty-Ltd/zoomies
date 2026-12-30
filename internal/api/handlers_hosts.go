@@ -36,7 +36,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	for _, h := range hosts {
 		out = append(out, s.ctrl.HostView(h).For(platform))
 	}
-	writeJSON(w, http.StatusOK, newList(out))
+	writeJSON(w, http.StatusOK, forReader(r.Context(), newList(out)))
 }
 
 // handleListHostSamples answers GET /api/v1/hosts/samples: every host's
@@ -72,7 +72,7 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, "reading the host", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.ctrl.HostView(h).For(isPlatform(r)))
+	writeJSON(w, http.StatusOK, forReader(r.Context(), s.ctrl.HostView(h).For(isPlatform(r))))
 }
 
 type hostUpdateRequest struct {
@@ -1074,7 +1074,12 @@ type HostRecommendationView struct {
 	AskCPUs         float64 `json:"ask_cpus,omitempty"`
 	AskMemoryMB     int64   `json:"ask_memory_mb,omitempty"`
 	AskPool         string  `json:"ask_pool,omitempty"`
-	Reason          string  `json:"reason,omitempty"`
+	AskPair         bool    `json:"ask_pair,omitempty"`
+	// FleetAutoAdjust is what a host with no answer of its own follows. The
+	// host's own view only says what it follows now, which is not the same
+	// thing for a host about to be put back to following the fleet.
+	FleetAutoAdjust bool   `json:"fleet_auto_adjust"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 // handleGetHostRecommendation answers with the numbers the controller itself
@@ -1088,12 +1093,12 @@ func (s *Server) handleGetHostRecommendation(w http.ResponseWriter, r *http.Requ
 	}
 	rec, ok := s.ctrl.HostRecommendation(r.Context(), h)
 	if !ok {
-		writeJSON(w, http.StatusOK, HostRecommendationView{})
+		writeJSON(w, http.StatusOK, HostRecommendationView{FleetAutoAdjust: s.cfg().Scheduler.HostAutoAdjust})
 		return
 	}
 	writeJSON(w, http.StatusOK, HostRecommendationView{
 		Available: true, Capacity: rec.Capacity, ReserveCPUs: rec.ReserveCPUs, ReserveMemoryMB: rec.ReserveMemoryMB,
 		ReserveDiskMB: rec.ReserveDiskMB, LimitedBy: rec.LimitedBy, AskCPUs: rec.Ask.CPUs, AskMemoryMB: rec.Ask.MemoryMB,
-		AskPool: rec.Ask.Pool, Reason: rec.Reason(),
+		AskPool: rec.Ask.Pool, AskPair: rec.Ask.Pair, FleetAutoAdjust: s.cfg().Scheduler.HostAutoAdjust, Reason: rec.Reason(),
 	})
 }

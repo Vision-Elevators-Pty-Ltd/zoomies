@@ -263,6 +263,9 @@ type Agent struct {
 	// retention is Options.FinishedRetention: how long a finished runner's
 	// workload outlives its report before the reconciler deletes it.
 	retention time.Duration
+	// startedAt is when this agent process was made, sent on every beat so the
+	// controller can tell a restart it never saw as an absence.
+	startedAt time.Time
 	logs      *logRelay
 	notify    *notifier
 
@@ -598,6 +601,7 @@ func New(opts Options) (*Agent, error) {
 
 		removedWorkingSets: make(map[string]removedWorkingSet),
 	}
+	a.startedAt = a.now()
 	a.logs = newLogRelay(opts.Transport, log)
 	// Built here rather than in Run, so the field is set before any goroutine
 	// exists. Run's loop is not the only caller of heartbeat -- the tests call
@@ -1129,6 +1133,7 @@ func (a *Agent) sendHeartbeat(ctx context.Context, imageProtection *[]string) er
 		RegistryMirror:         a.opts.Backends.RegistryMirrorReport(),
 		DiskPause:              pause,
 		RequestImageProtection: imageProtection != nil,
+		AgentStartedAt:         &a.startedAt,
 	})
 	if err != nil {
 		a.expireBoosts(ctx)
@@ -1532,6 +1537,15 @@ func (a *Agent) dispatch(ctx context.Context, task Task) {
 			a.handleToolFill(ctx, task)
 		}()
 		return
+	case TaskFillActionCache:
+		// Downloads, like a tool cache fill, and beside everything for the
+		// same reason.
+		a.tasks.Add(1)
+		go func() {
+			defer a.tasks.Done()
+			a.handleActionFill(ctx, task)
+		}()
+		return
 	case TaskUpdateAgent:
 		// An update names no runner and holds no slot, and it is not refused to
 		// a cordoned or incompatible host: an incompatible host is exactly the
@@ -1734,6 +1748,10 @@ func validateTask(task Task) error {
 		}
 		if len(task.Tools) == 0 {
 			return errors.New("fill_tool_cache task names no toolchains to fill")
+		}
+	case TaskFillActionCache:
+		if len(task.Actions) == 0 {
+			return errors.New("fill_action_cache task names no actions to keep")
 		}
 	case TaskCheckHost, TaskImageHousekeeping:
 		// Nothing to check beyond the ID: it names no runner and carries no spec.

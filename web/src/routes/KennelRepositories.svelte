@@ -22,9 +22,9 @@
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { capitalise, formatNumber, NO_VALUE } from '$lib/format';
+  import { capitalise, NO_VALUE, pluralise } from '$lib/format';
   import { SvelteMap } from 'svelte/reactivity';
-  import { EyeOff, Search, Trophy } from '@lucide/svelte';
+  import { Copy, EyeOff, Search, Trophy } from '@lucide/svelte';
   import {
     getKennelOverview,
     listInstallations,
@@ -46,17 +46,26 @@
   import EmptyState from '$lib/components/EmptyState.svelte';
   import FilterBar from '$lib/components/FilterBar.svelte';
   import type { FilterChip } from '$lib/components/FilterBar.svelte';
+  import FilterChips from '$lib/components/FilterChips.svelte';
+  import { pickOne } from '$lib/components/chip-selection';
   import Input from '$lib/components/Input.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
   import RelativeTime from '$lib/components/RelativeTime.svelte';
   import Select from '$lib/components/Select.svelte';
   import Skeleton from '$lib/components/Skeleton.svelte';
   import Switch from '$lib/components/Switch.svelte';
+  import Finding from '$lib/kennel/Finding.svelte';
   import BulkTrackingDialog from '$lib/kennel/BulkTrackingDialog.svelte';
   import type { BulkStopResult } from '$lib/kennel/BulkTrackingDialog.svelte';
   import KennelShell from '$lib/kennel/KennelShell.svelte';
   import KennelTurnOn from '$lib/kennel/KennelTurnOn.svelte';
-  import { openFindingsText, planStop, stopOutcome, worstSeverity } from '$lib/kennel/words';
+  import {
+    fixPrompts,
+    openFindingsText,
+    planStop,
+    stopOutcome,
+    worstSeverity,
+  } from '$lib/kennel/words';
   import { kennelClub } from '$lib/state/kennel.svelte';
   import { registerSearch } from '$lib/keys';
   import { router } from '$lib/router';
@@ -376,7 +385,7 @@
   const loaded = new SvelteMap<string, KennelRepository>();
 
   // Stopping silences a repository's errors, which is an administrator's decision,
-  // so nobody else is offered a column of tick boxes that could only be refused.
+  // so nobody else is offered it.
   const canAdmin = $derived(session.can('admin'));
 
   let bulk = $state<{
@@ -424,9 +433,38 @@
     settleBulk = undefined;
   }
 
-  const bulkActions = $derived<BulkAction[]>(
-    canAdmin ? [{ id: 'stop-tracking', label: 'Stop tracking', icon: EyeOff, run: askToStop }] : [],
-  );
+  // Fixing is done in the repositories, by whoever works in them, so what the list
+  // can hand over for several at once is the prompts. Reading them changes nothing,
+  // so anybody who can see the list may copy them.
+  async function copyFixPrompts(ids: string[]): Promise<boolean> {
+    const prompts = fixPrompts(ids, loaded);
+    if (prompts.findings === 0) {
+      toasts.info('Nothing to fix', 'Nothing is open on the repositories you ticked.');
+      return false;
+    }
+    try {
+      await navigator.clipboard.writeText(prompts.text);
+    } catch {
+      toasts.error(
+        'Could not copy to the clipboard',
+        'Your browser did not allow clipboard access. Open a repository and copy its prompts there.',
+      );
+      return false;
+    }
+    toasts.success(
+      'Copied the fix prompts',
+      `${pluralise(prompts.findings, 'finding')} across ${pluralise(prompts.repositories, 'repository', 'repositories')}. Paste them into your coding agent, one repository at a time.`,
+    );
+    // Kept ticked: copying is not something that can be done twice by accident.
+    return false;
+  }
+
+  const bulkActions = $derived<BulkAction[]>([
+    { id: 'copy-fix-prompts', label: 'Copy fix prompts', icon: Copy, run: copyFixPrompts },
+    ...(canAdmin
+      ? [{ id: 'stop-tracking', label: 'Stop tracking', icon: EyeOff, run: askToStop }]
+      : []),
+  ]);
 
   // How many more would be listed without the scope, with the same filters, so the
   // page can say what it is leaving out instead of quietly leaving it out.
@@ -455,6 +493,7 @@
       id: 'name',
       header: 'Repository',
       sortable: true,
+      sorts: 'text',
       hideable: false,
       value: (row) => row.name,
       cell: nameCell,
@@ -498,6 +537,11 @@
     },
   ]);
 
+  // A row opened in place shows the worst few: enough to say what is wrong and
+  // what to change without leaving the list, and short enough to scroll past.
+  // The repository's own page has the rest, with waiving and the fixes.
+  const PREVIEW = 3;
+
   function open(row: KennelRepository): void {
     router.navigate(`/kennel/repositories/${encodeURIComponent(row.id)}`);
   }
@@ -518,7 +562,11 @@
 
 {#snippet findingsCell(row: KennelRepository)}
   {#if row.tracking.tracked}
-    <span>{openFindingsText(row.counts)}</span>
+    {#if row.findings.length > 0}
+      <a href="/kennel/repositories/{encodeURIComponent(row.id)}">{openFindingsText(row.counts)}</a>
+    {:else}
+      <span>{openFindingsText(row.counts)}</span>
+    {/if}
     {#if row.counts.waived > 0}
       <span class="waived">, {row.counts.waived} waived</span>
     {/if}
@@ -535,6 +583,26 @@
   {:else}
     <span class="waived">Not yet</span>
   {/if}
+{/snippet}
+
+{#snippet findingsPreview(row: KennelRepository)}
+  {@const href = `/kennel/repositories/${encodeURIComponent(row.id)}`}
+  <div class="preview">
+    {#if !row.tracking.tracked}
+      <p class="waived">Kennel Club is not looking at this repository.</p>
+    {:else if row.findings.length === 0}
+      <p class="waived">Nothing is open on this repository.</p>
+    {:else}
+      {#each row.findings.slice(0, PREVIEW) as finding (`${finding.code}:${finding.subject}`)}
+        <Finding {finding} files={row.files} repository={row.name} />
+      {/each}
+    {/if}
+    <a {href}>
+      {row.findings.length > PREVIEW
+        ? `See all ${row.findings.length} findings and what to change`
+        : 'Open the repository'}
+    </a>
+  </div>
 {/snippet}
 
 <KennelShell current="repositories">
@@ -564,20 +632,17 @@
       <Skeleton lines={6} />
     {:else}
       {#if views.length > 0}
-        <div class="views" role="group" aria-label="Repository views">
-          {#each views as view (view.id)}
-            <button
-              type="button"
-              class="view"
-              class:current={view.active}
-              aria-pressed={view.active}
-              onclick={() => chooseView(view.id)}
-            >
-              {view.label}
-              <span class="count">{formatNumber(view.count)}</span>
-            </button>
-          {/each}
-        </div>
+        <FilterChips
+          label="Repository views"
+          total={views[0]?.count}
+          options={views.slice(1).map(({ id, label, count }) => ({ value: id, label, count }))}
+          selected={views.filter((v) => v.active && v.id !== 'all').map((v) => v.id)}
+          none={!views.some((v) => v.active)}
+          onchange={(next) => {
+            const current = views.find((v) => v.active && v.id !== 'all')?.id ?? '';
+            chooseView(pickOne(current, next) || 'all');
+          }}
+        />
       {/if}
       <FilterBar {chips} onclear={anyFilter ? clearFilters : undefined}>
         <div class="search">
@@ -669,7 +734,8 @@
           {columns}
           fetcher={fetchRepositories}
           rowId={(row) => row.id}
-          selectable={canAdmin}
+          rowName={(row) => row.name}
+          selectable
           {bulkActions}
           {filters}
           defaultSort="severity"
@@ -677,6 +743,8 @@
           noun="repositories"
           {liveKey}
           onopen={open}
+          expanded={findingsPreview}
+          expandHeader="Findings"
           emptyTitle={anyFilter
             ? activeOnly
               ? 'No active repositories match those filters'
@@ -688,7 +756,7 @@
             ? `${hidden} without a job in the last 30 days ${hidden === 1 ? 'is' : 'are'} not shown.`
             : anyFilter
               ? 'Try a wider search, or clear a filter.'
-              : 'Kennel Club looks at repositories your fleet has run jobs for. None yet.'}
+              : 'Kennel Club looks at repositories this fleet has run jobs for. None yet.'}
         >
           {#snippet emptyAction()}
             {#if hidden}
@@ -725,43 +793,6 @@
     flex-direction: column;
     gap: var(--z-space-4);
   }
-  .views {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--z-space-2);
-  }
-  .view {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--z-space-2);
-    min-height: var(--z-space-8);
-    padding: 0 var(--z-space-3);
-    border: var(--z-border-width) solid var(--z-border);
-    border-radius: var(--z-radius-md);
-    background: var(--z-surface);
-    color: var(--z-text-muted);
-    font-family: inherit;
-    font-size: var(--z-text-xs);
-    cursor: pointer;
-  }
-  .view:hover {
-    border-color: var(--z-accent-border);
-    color: var(--z-text);
-  }
-  .view.current {
-    border-color: var(--z-accent-border);
-    background: var(--z-accent-subtle);
-    color: var(--z-accent);
-    font-weight: var(--z-weight-medium);
-  }
-  .view .count {
-    color: var(--z-text-subtle);
-    font-variant-numeric: tabular-nums;
-  }
-  .view.current .count {
-    color: var(--z-accent);
-  }
   .search {
     flex: 1 1 15rem;
     min-width: 12rem;
@@ -770,27 +801,21 @@
     flex: 0 1 10rem;
     min-width: 8.5rem;
   }
-  @media (pointer: coarse) {
-    .view {
-      min-height: var(--z-control-touch);
-    }
-  }
   @media (max-width: 768px) {
     .search,
     .filter {
       flex: 1 1 100%;
       min-width: 0;
     }
-    /* The five views are one line on a phone, so they do not push the filters
-       they narrow below the fold. The row scrolls itself; the page does not. */
-    .views {
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      padding-bottom: var(--z-space-1);
-    }
-    .view {
-      flex: none;
-    }
+  }
+  .preview :global(.finding) {
+    border-radius: var(--z-radius-md);
+  }
+  .preview {
+    display: flex;
+    flex-direction: column;
+    gap: var(--z-space-3);
+    font-size: var(--z-text-sm);
   }
   .name {
     font-family: var(--z-font-mono);

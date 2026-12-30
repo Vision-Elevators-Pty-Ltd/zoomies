@@ -39,6 +39,7 @@
   import { roleLabel } from '../roles';
   import { router } from '../router';
   import { fleet } from '../state/fleet.svelte';
+  import { pageAnswer } from '../state/page-answer.svelte';
   import { session } from '../state/session.svelte';
   import { theme } from '../state/theme.svelte';
   import ProblemsBell from '../problems/ProblemsBell.svelte';
@@ -69,9 +70,9 @@
       ? 'Live'
       : connection === 'connecting'
         ? 'Connecting'
-        : connection === 'reconnecting'
-          ? 'Reconnecting'
-          : 'Offline',
+        : connection === 'offline'
+          ? 'Offline'
+          : 'Reconnecting',
   );
 
   const connectionHint = $derived(
@@ -239,14 +240,34 @@
     <Logo variant="mark" size={22} label="" />
   </a>
 
-  <div class="title">
+  <div class="title" class:answered={pageAnswer.away && pageAnswer.text !== ''}>
     <p class="page">
       {#if crumb}
-        <a class="crumb" href={crumb.path}>{crumb.label}</a>
+        <a class="crumb" href={crumb.path}><span>{crumb.label}</span></a>
         <span class="crumb-sep" aria-hidden="true">›</span>
       {/if}
       <span>{router.title}</span>
     </p>
+    <!--
+      A phone's band scrolls away with the figure the page opened on, so once it
+      has gone this takes the name's place: the name small, the answer under it.
+      Both are drawn from attributes, not written into the page: the band still
+      holds the words for a screen reader, and for any search of the page's text.
+    -->
+    <!-- A touch on it goes back up to the band it stands for. Touch only, and
+         no key: it is hidden from a screen reader as a repeat of the band, and a
+         keyboard already has Home. -->
+    <p
+      class="answer"
+      aria-hidden="true"
+      data-page={router.title}
+      data-answer={pageAnswer.text}
+      onclick={() =>
+        scrollTo({
+          top: 0,
+          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        })}
+    ></p>
   </div>
 
   <div class="right">
@@ -257,7 +278,7 @@
       text={connectionHint}
       placement="bottom"
     >
-      <p class="connection" data-state={connection}>
+      <p class="connection" data-state={connection === 'slow' ? 'reconnecting' : connection}>
         <span class="dot" aria-hidden="true"></span>
         <span class="connection-text" class:sr-only={connection === 'live'}>{connectionText}</span>
       </p>
@@ -322,7 +343,7 @@
   .topbar {
     position: sticky;
     top: 0;
-    z-index: var(--z-layer-sticky);
+    z-index: var(--z-layer-topbar);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -352,6 +373,7 @@
     */
     flex: 1;
     min-width: 0;
+    container-type: inline-size;
   }
   .page {
     display: flex;
@@ -383,11 +405,39 @@
     color: var(--z-text);
     text-decoration: underline;
   }
+  /* Without the room for both names the way back is an arrow, which is whole
+     where its word was cut to a letter. */
+  @container (max-width: 16rem) {
+    .crumb {
+      display: inline-grid;
+      place-items: center;
+      width: var(--z-space-6);
+      height: var(--z-space-6);
+      /* The room round the arrow is already the gap. */
+      margin-inline-end: calc(var(--z-space-2) * -1);
+    }
+    .crumb::before {
+      /* First for a browser that knows no words for a reader, and would draw nothing. */
+      content: '‹';
+      content: '‹' / '';
+    }
+    .crumb span {
+      position: absolute;
+      clip-path: inset(50%);
+    }
+    .crumb-sep {
+      display: none;
+    }
+  }
+  /* Only a phone loses its band to the scroll, so only a phone draws this. */
+  .answer {
+    display: none;
+  }
   .right {
     display: flex;
     align-items: center;
     gap: var(--z-space-2);
-    flex: none;
+    min-width: 0;
   }
   .connection {
     display: inline-flex;
@@ -447,6 +497,17 @@
     font-family: inherit;
     font-size: var(--z-text-xs);
     cursor: pointer;
+    /* What gives way after the title: with large text and a long name the bar was wider
+       than the window. */
+    min-width: 0;
+  }
+  .palette-hint span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .palette-hint kbd {
+    flex: none;
   }
   .palette-hint:hover {
     border-color: var(--z-border-strong);
@@ -512,15 +573,102 @@
     .palette-hint kbd {
       display: none;
     }
+    .palette-hint {
+      justify-content: center;
+      min-width: var(--z-control-touch);
+      height: var(--z-control-touch);
+    }
     .topbar {
-      gap: var(--z-space-3);
+      gap: var(--z-space-1);
       padding: 0 var(--z-space-3);
     }
+    /*
+      The name and the answer stand in the same place and trade it: the name
+      leaves upwards as the answer comes up from under it, the way the band went.
+      Opacity and a few pixels of travel, so nothing in the bar moves sideways.
+    */
+    .title {
+      display: grid;
+      align-items: center;
+    }
+    .page,
+    .answer {
+      grid-area: 1 / 1;
+      min-width: 0;
+      transition:
+        opacity var(--z-motion-base) var(--z-ease),
+        transform var(--z-motion-base) var(--z-ease),
+        visibility 0s;
+    }
+    .answer {
+      display: block;
+      margin: 0;
+      opacity: 0;
+      visibility: hidden;
+      transform: translateY(var(--z-space-2));
+    }
+    .answer {
+      cursor: pointer;
+    }
+    .answer::before,
+    .answer::after {
+      display: block;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .answer::before {
+      content: attr(data-page);
+      font-size: var(--z-text-2xs);
+      line-height: var(--z-leading-2xs);
+      font-weight: var(--z-weight-medium);
+      color: var(--z-text-muted);
+    }
+    .answer::after {
+      content: attr(data-answer);
+      font-size: var(--z-text-sm);
+      line-height: var(--z-leading-sm);
+      font-weight: var(--z-weight-semibold);
+      font-variant-numeric: tabular-nums;
+      color: var(--z-text);
+    }
+    /* The one that is out waits to be hidden until it has finished leaving. */
+    .answered .page,
+    .title:not(.answered) .answer {
+      transition-delay: 0s, 0s, var(--z-motion-base);
+    }
+    .answered .page {
+      opacity: 0;
+      visibility: hidden;
+      transform: translateY(calc(var(--z-space-2) * -1));
+    }
+    .answered .answer {
+      opacity: 1;
+      visibility: visible;
+      transform: none;
+    }
     /* The Reconnecting word is wider than the live dot, and the bar also
-       carries the bell, the palette, Eli and the account there. A narrower gap
-       keeps a 360px window off its sideways scroll. */
+       carries the bell, the palette, Eli and the account there, each a
+       fingertip wide with its own room round it. No gap between them keeps a
+       360px window off its sideways scroll. */
     .right {
-      gap: var(--z-space-1);
+      flex: 0 1 auto;
+      gap: 0;
+      min-width: 0;
+    }
+    /* With two numbers on the bell even that is too wide, and the word is what
+       gives way: the dot has its colour, and the line under the bar says it. */
+    .connection {
+      flex: 0 9999 auto;
+      min-width: 0;
+    }
+    .connection .dot {
+      flex: none;
+    }
+    .connection-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .home {
       display: inline-flex;
@@ -531,6 +679,13 @@
       its icon; only the word beside the icon goes.
     */
     .right :global(.trigger-label) {
+      display: none;
+    }
+  }
+  /* Too narrow for the way back and the page's name, so the name has it. */
+  @media (max-width: 380px) {
+    .crumb,
+    .crumb-sep {
       display: none;
     }
   }

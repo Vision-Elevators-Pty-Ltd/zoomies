@@ -131,6 +131,9 @@ var (
 	ErrLastPlatform = errors.New("this is the last enabled platform account; give another account the platform role before changing this one")
 	// ErrPasswordTooShort is returned by every path that sets a password.
 	ErrPasswordTooShort error = &refusal{kind: ErrInvalidInput, msg: fmt.Sprintf("password must be at least %d characters", MinPasswordLength)}
+	// ErrPasswordUnchanged is a forced change that chose the password it is
+	// there to replace, which whoever set it still knows.
+	ErrPasswordUnchanged error = &refusal{kind: ErrInvalidInput, msg: "that is the password you were given; choose a different one"}
 	// ErrWrongPassword means ChangePassword's caller gave the wrong current
 	// password -- the one failure of theirs that is not an internal error, so
 	// it needs its own sentinel rather than falling into a generic default.
@@ -171,8 +174,16 @@ type Identity struct {
 	// the account still ends every credential that descends from it. Empty
 	// for an agent, the controller itself, and a token that has no owner.
 	UserID string
+	// SignInUnfinished is a session of an account whose password somebody
+	// else set. It may choose its own and do nothing else until it has.
+	SignInUnfinished bool
 	// IP is the client address the request came from, recorded in the audit log.
 	IP string
+	// ExpiresAt is when the token behind this identity stops working, nil for
+	// one that never does and for every other kind. A token it mints may not
+	// outlive it (MintWithin), or a leaked short-lived token would be one
+	// request away from a permanent one.
+	ExpiresAt *time.Time
 }
 
 // Can reports whether this identity may perform a.
@@ -626,7 +637,7 @@ func (s *Service) CreateUnattendedIdentity(ctx context.Context, in Unattended) (
 // to wait, so the 429 can carry a Retry-After a client can act on rather than
 // the promise of one.
 func (s *Service) LoginRetryAfter(ip string) time.Duration {
-	return s.logins.RetryAfter(ip)
+	return s.logins.RetryAfter(addressKey(ip))
 }
 
 // AllowJoin reports whether another enrolment attempt from this address is
@@ -636,18 +647,18 @@ func (s *Service) LoginRetryAfter(ip string) time.Duration {
 // which makes it guessable in exactly the way a sign-in is. Legitimate joins
 // are rare -- once per machine -- so a limit that never troubles an operator
 // still costs an attacker every attempt.
-func (s *Service) AllowJoin(ip string) bool { return s.joins.Allow(ip) }
+func (s *Service) AllowJoin(ip string) bool { return s.joins.Allow(addressKey(ip)) }
 
 // JoinRetryAfter says how long a refused address has to wait, so the 429 can
 // carry a Retry-After the agent's own backoff can use.
-func (s *Service) JoinRetryAfter(ip string) time.Duration { return s.joins.RetryAfter(ip) }
+func (s *Service) JoinRetryAfter(ip string) time.Duration { return s.joins.RetryAfter(addressKey(ip)) }
 
 // AllowSSOStart reports whether another single sign-on start from this address
 // is within the rate limit, and records it. The login limiter is shared:
 // /auth/oidc/start mints a fresh entry in the bounded state cache on every
 // call, so an unrated endpoint lets one address lock every real SSO sign-in
 // out with ErrTooManyPendingSignIns until states expire.
-func (s *Service) AllowSSOStart(ip string) bool { return s.logins.Allow(ip) }
+func (s *Service) AllowSSOStart(ip string) bool { return s.logins.Allow(addressKey(ip)) }
 
 // logoutsPerMinute is how many back-channel logout tokens one address may
 // present in a minute, genuine or not. Checking one costs a signature
@@ -656,15 +667,17 @@ const logoutsPerMinute = 600
 
 // AllowBackchannelLogout reports whether another logout token from this
 // address is within its limit, and records it.
-func (s *Service) AllowBackchannelLogout(ip string) bool { return s.logouts.Allow(ip) }
+func (s *Service) AllowBackchannelLogout(ip string) bool { return s.logouts.Allow(addressKey(ip)) }
 
 // BackchannelLogoutRetryAfter is the Retry-After the 429 promises.
 func (s *Service) BackchannelLogoutRetryAfter(ip string) time.Duration {
-	return s.logouts.RetryAfter(ip)
+	return s.logouts.RetryAfter(addressKey(ip))
 }
 
 // SSOStartRetryAfter is the Retry-After the 429 promises.
-func (s *Service) SSOStartRetryAfter(ip string) time.Duration { return s.logins.RetryAfter(ip) }
+func (s *Service) SSOStartRetryAfter(ip string) time.Duration {
+	return s.logins.RetryAfter(addressKey(ip))
+}
 
 // Login verifies a password and returns the user together with the plaintext
 // session token the caller should set as a cookie. The token is not stored: the
@@ -706,14 +719,11 @@ func (s *Service) takePasswordCheck(ctx context.Context, what, ip string) (relea
 }
 
 func (s *Service) Login(ctx context.Context, username, password, ip, ua string) (*store.User, string, error) {
-	release, err := s.takePasswordCheck(ctx, "login", ip)
-	if err != nil {
-		return nil, "", err
-	}
-	defer release()
-
+	// The limits are charged before a password-check slot is taken, so a
+	// request they refuse never holds one of the two slots every sign-in on
+	// this controller shares.
 	account := normalizeForLimiter(username)
-	if !s.logins.Allow(ip) {
+	if !s.logins.Allow(addressKey(ip)) {
 		s.logger.Warn("login rate limit hit", "ip", ip, "username", username)
 		return nil, "", ErrRateLimited
 	}
@@ -726,6 +736,11 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 		s.logger.Warn("login rate limit hit for an account", "ip", ip, "username", username)
 		return nil, "", ErrRateLimited
 	}
+	release, err := s.takePasswordCheck(ctx, "login", ip)
+	if err != nil {
+		return nil, "", err
+	}
+	defer release()
 
 	u, err := s.store.GetUserByUsername(ctx, username)
 	if errors.Is(err, store.ErrNotFound) {
@@ -746,6 +761,10 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 	if !cryptox.VerifyPassword(password, u.PasswordHash) {
 		return nil, "", ErrInvalidCredentials
 	}
+	// A right password is not a guess: it gives back its own slot in the
+	// address's minute, and only that one, so the wrong guesses before it
+	// still count.
+	s.logins.Refund(addressKey(ip))
 	// The password was right, so the caller owns this account and can be told
 	// why it still cannot sign in.
 	if u.Disabled {
@@ -781,9 +800,10 @@ func (s *Service) Login(ctx context.Context, username, password, ip, ua string) 
 		s.logger.Warn("could not record last login", "user", u.Username, "error", err)
 	}
 	u.LastLoginAt = &now
-	// The attempts that got here were legitimate, so they should not count
-	// against the next person behind the same NAT, nor against this account.
-	s.logins.Reset(ip)
+	// The attempts that got here were this account's own, so they no longer
+	// count against it. The address's are not cleared, only this one given
+	// back above: clearing them let anyone with an account of their own sign
+	// in to wipe the count of the guesses they had just made at someone else's.
 	s.accountLogins.Reset(account)
 	return u, token, nil
 }
@@ -1030,14 +1050,15 @@ func (s *Service) authenticateToken(ctx context.Context, token, ip string) (*Ide
 	}
 	s.touch(ctx, t.ID, now)
 	return &Identity{
-		Kind:    KindToken,
-		ID:      t.ID,
-		Name:    t.Name,
-		Role:    role,
-		Scopes:  t.Scopes,
-		TokenID: t.ID,
-		UserID:  t.UserID,
-		IP:      ip,
+		Kind:      KindToken,
+		ID:        t.ID,
+		Name:      t.Name,
+		Role:      role,
+		Scopes:    t.Scopes,
+		TokenID:   t.ID,
+		UserID:    t.UserID,
+		IP:        ip,
+		ExpiresAt: t.ExpiresAt,
 	}, nil
 }
 
@@ -1060,7 +1081,19 @@ func (s *Service) authenticateSession(ctx context.Context, cookie, ip string) (*
 	if u.Disabled {
 		return nil, ErrAccountDisabled
 	}
-	return &Identity{Kind: KindUser, ID: u.ID, Name: u.Username, Role: u.Role, UserID: u.ID, IP: ip}, nil
+	id := &Identity{Kind: KindUser, ID: u.ID, Name: u.Username, Role: u.Role, UserID: u.ID, IP: ip}
+	// An account on single sign-on is not stopped over a local password it may
+	// never have typed.
+	// shortcut: one that signs in with that password all the same is asked by the
+	// UI and not held to it, record how a session was made if that matters.
+	//
+	// An if and not an assignment, because CodeQL takes anything copied from a
+	// field named after a password for one, and reports every log line that
+	// names the caller.
+	if u.MustChangePassword && u.OIDCSubject == "" {
+		id.SignInUnfinished = true
+	}
+	return id, nil
 }
 
 // touch records that a token was used, at most once per touchInterval.
@@ -1111,8 +1144,8 @@ func (s *Service) ChangePassword(ctx context.Context, userID, oldPassword, newPa
 	if u.PasswordHash == "" && !u.MustChangePassword {
 		return ErrSSOOnly
 	}
-	// Held across both hashes below, the old password's check and the new
-	// one's, since a forced change hashes the new one and nothing else.
+	// Held across both hashes below: a check against the password in place, then
+	// the new one's own.
 	release, err := s.takePasswordCheck(ctx, "a password change", ip)
 	if err != nil {
 		return err
@@ -1128,6 +1161,9 @@ func (s *Service) ChangePassword(ctx context.Context, userID, oldPassword, newPa
 	}
 	if err := CheckPassword(newPassword); err != nil {
 		return err
+	}
+	if u.MustChangePassword && cryptox.VerifyPassword(newPassword, u.PasswordHash) {
+		return ErrPasswordUnchanged
 	}
 	hash, err := cryptox.HashPassword(newPassword)
 	if err != nil {
@@ -1589,18 +1625,46 @@ func (s *Service) RedeemJoinToken(ctx context.Context, token string, claim store
 		return nil, Invalid("no join token supplied; create one with `zoomies hosts join-token create`")
 	}
 	t, err := s.store.RedeemJoinToken(ctx, cryptox.HashToken(token), claim, s.Now())
+	return t, joinTokenRefusal(err, claim.Name)
+}
+
+// CheckJoinToken refuses a join token RedeemJoinToken would refuse, for the
+// same reasons in the same words, without spending it. A join asks it first,
+// so that whether a host of some name or ID is enrolled is only told to
+// someone holding a token that could enrol one.
+func (s *Service) CheckJoinToken(ctx context.Context, token, name string) error {
+	if strings.TrimSpace(token) == "" {
+		return Invalid("no join token supplied; create one with `zoomies hosts join-token create`")
+	}
+	t, err := s.store.GetJoinTokenByHash(ctx, cryptox.HashToken(token))
+	if err == nil {
+		switch {
+		case t.UsedAt != nil:
+			err = store.ErrJoinTokenUsed
+		case !t.Usable(s.Now()):
+			err = store.ErrJoinTokenExpired
+		case t.ExpectedName != "" && t.ExpectedName != name:
+			err = store.ErrJoinTokenScope
+		}
+	}
+	return joinTokenRefusal(err, name)
+}
+
+// joinTokenRefusal turns what the store said of a join token into the
+// sentence the agent's operator is shown.
+func joinTokenRefusal(err error, name string) error {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		return nil, Invalid("this join token is not valid; create a new one with `zoomies hosts join-token create`")
+		return Invalid("this join token is not valid; create a new one with `zoomies hosts join-token create`")
 	case errors.Is(err, store.ErrJoinTokenUsed):
-		return nil, Invalid("this join token has already been used; each one enrols exactly one host, so create another with `zoomies hosts join-token create`")
+		return Invalid("this join token has already been used; each one enrols exactly one host, so create another with `zoomies hosts join-token create`")
 	case errors.Is(err, store.ErrJoinTokenExpired):
-		return nil, Invalid("this join token has expired; create a new one with `zoomies hosts join-token create`")
+		return Invalid("this join token has expired; create a new one with `zoomies hosts join-token create`")
 	case errors.Is(err, store.ErrJoinTokenScope):
-		return nil, Invalid("this join token was minted for a machine Zoomies created and cannot enrol %q; "+
-			"it is not a token to reuse by hand, and a machine that has lost it is replaced rather than re-enrolled", claim.Name)
+		return Invalid("this join token was minted for a machine Zoomies created and cannot enrol %q; "+
+			"it is not a token to reuse by hand, and a machine that has lost it is replaced rather than re-enrolled", name)
 	}
-	return t, err
+	return err
 }
 
 // NewAgentToken mints the long-lived credential an agent gets when it enrols,

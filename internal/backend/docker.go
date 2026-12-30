@@ -362,6 +362,12 @@ type DockerBackend struct {
 	// because it cannot write to it; see prepareCacheDirs.
 	toolCacheMu      sync.Mutex
 	toolCacheProblem string
+	// actionArchiveBase is where action archives are downloaded from; empty is
+	// GitHub. Tests point it at a server of their own.
+	actionArchiveBase string
+	// actionArchiveBudget overrides maxActionFolderBytes when positive, so a
+	// test can fill the folder without gigabytes.
+	actionArchiveBudget int64
 	// cacheSvcs runs the pool cache services runners are pointed at.
 	cacheSvcs     *cacheServices
 	cacheGate     sync.Mutex
@@ -369,6 +375,9 @@ type DockerBackend struct {
 	cacheBusy     int
 	cachePolicies []CachePolicy
 	cacheStorage  []CacheStorage
+	// removeEntry deletes one evicted cache entry as the agent. A field so a
+	// test can refuse it, which a test running as root otherwise cannot.
+	removeEntry func(root *os.Root, name string) error
 	// regMirror is the host's registry mirror, which the sidecars that run the
 	// default image are pointed at; nothing when it is off.
 	regMirror *registryMirror
@@ -486,6 +495,7 @@ func newContainerBackend(opts DockerOptions, fl flavor, detect func() []string, 
 		extraCA: strings.TrimSpace(opts.ExtraCAFile),
 
 		sharedDir:     strings.TrimSpace(opts.SharedDir),
+		removeEntry:   (*os.Root).RemoveAll,
 		sharedProblem: opts.SharedDirProblem,
 		log:           log.With("backend", string(fl.kind)),
 
@@ -699,6 +709,10 @@ type containerOptions struct {
 	// ToolFarmDir is the host folder holding this runner's own tool cache,
 	// bound at RunnerToolCacheMount; it is set whenever ToolCacheDir is.
 	ToolFarmDir string
+	// ActionCacheDir is the host folder holding the action archives, bound
+	// read-only at RunnerActionCacheMount; empty mounts nothing and leaves the
+	// runner downloading every action, as it does without it.
+	ActionCacheDir string
 	// CacheServiceURL is the address, as the runner reaches it, of the cache
 	// service this runner's pool is offered; empty when there is none.
 	CacheServiceURL string
@@ -901,6 +915,9 @@ func buildRunnerConfig(spec Spec, fl flavor, o containerOptions) ContainerCreate
 			o.ToolCacheDir+":"+RunnerToolCacheSharedMount+":ro"+strings.ReplaceAll(fl.mountSuffix, ":", ","),
 			o.ToolFarmDir+":"+RunnerToolCacheMount+fl.mountSuffix)
 	}
+	if o.ActionCacheDir != "" {
+		hc.Binds = append(hc.Binds, o.ActionCacheDir+":"+RunnerActionCacheMount+":ro"+strings.ReplaceAll(fl.mountSuffix, ":", ","))
+	}
 	if o.ExtraCAFile != "" && o.VolumesFrom == "" {
 		hc.Binds = append(hc.Binds, extraCABind(fl, o.ExtraCAFile))
 	}
@@ -945,6 +962,9 @@ func runnerEnv(spec Spec, o containerOptions) []string {
 	// its own in env keeps it: the daemon keeps the last of a repeated name.
 	if o.ToolCacheDir != "" && o.ToolFarmDir != "" {
 		env = append(env, EnvToolsDirectory+"="+RunnerToolCacheMount)
+	}
+	if o.ActionCacheDir != "" {
+		env = append(env, EnvActionArchiveCache+"="+RunnerActionCacheMount)
 	}
 
 	keys := make([]string, 0, len(spec.Env))
@@ -1502,6 +1522,9 @@ func (b *DockerBackend) CreateWithResult(ctx context.Context, spec Spec) (result
 	if _, err := cacheSource(spec); err != nil {
 		return CreateResult{}, err
 	}
+	if err := poolCacheInActionArchives(spec, b.sharedDir); err != nil {
+		return CreateResult{}, err
+	}
 	if strings.TrimSpace(spec.Image) == "" {
 		return CreateResult{}, fmt.Errorf("backend: pool %q has no image; set the pool's image to a runner image before creating runners", spec.PoolName)
 	}
@@ -1940,6 +1963,15 @@ func (b *DockerBackend) ensureWorkDir(spec Spec) (string, bool, error) {
 // the tool cache is left out, which costs the job its downloads and nothing
 // else. Both are logged, because a cache that never warms is otherwise silent.
 func (b *DockerBackend) prepareCacheDirs(spec Spec, opts *containerOptions) {
+	if dir := actionCacheDir(b.sharedDir); dir != "" && spec.Cache.Actions {
+		// An empty folder is still worth mounting: the runner looks in it for
+		// each action and downloads the ones it does not find.
+		if err := ensureActionCacheDir(dir); err != nil {
+			b.log.Warn("could not create the action archive folder; this runner downloads its actions", "runner", spec.Name, "dir", dir, "error", err)
+		} else {
+			opts.ActionCacheDir = dir
+		}
+	}
 	if dir, ok := cacheDirectory(spec); ok {
 		if err := ensureRunnerWritableDir(dir); err != nil {
 			b.log.Warn("could not create the pool cache folder; the daemon will create it, owned by root", "runner", spec.Name, "dir", dir, "error", err)

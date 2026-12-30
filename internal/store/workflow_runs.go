@@ -93,6 +93,13 @@ type RunJobCounts struct {
 	Expedited int `json:"expedited"`
 	Paused    int `json:"paused"`
 	Removed   int `json:"removed"`
+	// FleetInProgress and FleetQueued are the run's share of the fleet's own
+	// running and queued counts (StatsSince with managedOnly), by the same
+	// rules, so a picture summed from runs agrees with the figure beside it. A
+	// run with one job here and ten on hosted runners is eleven in progress and
+	// one of the fleet's.
+	FleetInProgress int `json:"fleet_in_progress"`
+	FleetQueued     int `json:"fleet_queued"`
 }
 
 // Controllable is how many of the run's queued jobs a run-level provisioning
@@ -103,10 +110,14 @@ func (c RunJobCounts) Controllable() int {
 	return c.Queued - c.Removed
 }
 
-// QueueWait is how long the run waited before any of its jobs was picked up.
+// QueueWait is how long the run waited before any of its jobs was picked up, or
+// before it was over if none was.
 func (r *WorkflowRun) QueueWait() time.Duration {
 	if r.StartedAt == nil {
-		return 0
+		if r.CompletedAt == nil {
+			return 0
+		}
+		return r.CompletedAt.Sub(r.QueuedAt)
 	}
 	return r.StartedAt.Sub(r.QueuedAt)
 }
@@ -150,8 +161,8 @@ var workflowRunSortCols = map[string]string{
 	"run_number":   "run_number",
 	"state":        "run_state",
 	"jobs":         "total",
-	"duration":     "(COALESCE(completed_at,0) - COALESCE(started_at,0))",
-	"queue_wait":   "(COALESCE(started_at,0) - queued_at)",
+	"duration":     "CASE WHEN started_at IS NULL THEN 0 ELSE COALESCE(completed_at,0) - started_at END",
+	"queue_wait":   "(COALESCE(started_at,completed_at,0) - queued_at)",
 }
 
 // ListWorkflowRuns returns a filtered page of workflow runs and the matching
@@ -172,12 +183,23 @@ func (s *Store) ListWorkflowRuns(ctx context.Context, f JobFilter, p Page) ([]*W
 	if err != nil {
 		return nil, 0, err
 	}
-	if runs, ok, err := s.listWorkflowRunsNewestFirst(ctx, f, p, total); err != nil || ok {
-		return runs, total, err
+	// A search that keeps a page of runs or fewer is somebody looking one up. The
+	// newest jobs seldom hold it, so the shortcut would widen four times and then
+	// sum every job in the table; the runs the search matched are few, and are
+	// summed directly.
+	lookup := f.Search != "" && total <= p.limit(50, 500)
+	if !lookup {
+		if runs, ok, err := s.listWorkflowRunsNewestFirst(ctx, f, p, total); err != nil || ok {
+			return runs, total, err
+		}
 	}
 	restrict, restrictArgs := "", []any(nil)
 	if pred, predArgs := runNarrowing(f); pred != "" {
 		restrict, restrictArgs = wholeRuns(pred), predArgs
+	} else if f.Search != "" {
+		// Exact, because a run is kept only when one of its jobs meets this half.
+		where, whereArgs := jobWhere(jobHalf(f), s.Now())
+		restrict, restrictArgs = wholeRuns(strings.TrimPrefix(where, "WHERE ")), whereArgs
 	}
 	from, args := workflowRunsFromRestricted(f, restrict, restrictArgs, s.Now())
 	q := `SELECT ` + workflowRunCols + ` ` + from +
@@ -242,7 +264,8 @@ func everyState(states []JobState) bool {
 const workflowRunCols = `repo, github_run_id, workflow, run_number, run_attempt, head_branch, head_sha,
 		installation_id, html_url, run_state, run_conclusion, queued_at, started_at, completed_at,
 		total, waiting, queued, in_progress, completed, succeeded, failed, cancelled, skipped,
-		faulted, unmatched, expedited, paused, removed, managed, hosted, cancelling`
+		faulted, unmatched, expedited, paused, removed, fleet_in_progress, fleet_queued,
+		managed, hosted, cancelling`
 
 func (s *Store) queryWorkflowRuns(ctx context.Context, q string, args []any, total int) ([]*WorkflowRun, int, error) {
 	rows, err := s.read.QueryContext(ctx, q, args...)
@@ -378,6 +401,16 @@ func runNarrowing(f JobFilter) (string, []any) {
 	return "", nil
 }
 
+// jobHalf is the half of a filter that keeps a run whenever any of its jobs
+// matches. The status half is cleared here and applied to the run's own
+// aggregates, since a job's state says nothing about its run's.
+func jobHalf(f JobFilter) JobFilter {
+	f.States, f.Conclusions = nil, nil
+	f.FailedOnly, f.FaultedOnly, f.WorkflowFailedOnly = false, false, false
+	f.Cancelling = nil
+	return f
+}
+
 // wholeRuns keeps every job of the runs with a job meeting cond, named
 // (github_run_id, repo) in that order so that idx_jobs_run finds them.
 func wholeRuns(cond string) string {
@@ -399,14 +432,7 @@ func workflowRunsFrom(f JobFilter, now time.Time) (string, []any) {
 // without that, "the runs this fleet had a hand in" read every job's labels to
 // list a handful of runs.
 func workflowRunsFromRestricted(f JobFilter, restrict string, restrictArgs []any, now time.Time) (string, []any) {
-	// The job half of the filter keeps a run whenever any of its jobs matches.
-	// The status half is cleared here and applied to the run's own aggregates
-	// below, since a job's state says nothing about its run's.
-	jobs := f
-	jobs.States, jobs.Conclusions = nil, nil
-	jobs.FailedOnly, jobs.FaultedOnly, jobs.WorkflowFailedOnly = false, false, false
-	jobs.Cancelling = nil
-	where, args := jobWhere(jobs, now)
+	where, args := jobWhere(jobHalf(f), now)
 	inner := `WHERE run_attempt = latest_attempt`
 	outerJobs := ""
 	if restrict != "" {
@@ -470,7 +496,7 @@ func workflowRunsFromRestricted(f JobFilter, restrict string, restrictArgs []any
 	SELECT repo, github_run_id, MAX(workflow) AS workflow, MAX(run_number) AS run_number,
 		MAX(run_attempt) AS run_attempt, MAX(head_branch) AS head_branch, MAX(head_sha) AS head_sha,
 		MAX(installation_id) AS installation_id, MAX(html_url) AS html_url,
-		MIN(queued_at) AS queued_at, MIN(started_at) AS started_at,
+		MIN(queued_at) AS queued_at, MIN(CASE WHEN NOT ` + neverRanJobSQL + ` THEN started_at END) AS started_at,
 		CASE WHEN SUM(state != 'completed') = 0 THEN MAX(completed_at) END AS completed_at,
 		COUNT(*) AS total,
 		SUM(state = 'waiting') AS waiting, SUM(state = 'queued') AS queued,
@@ -484,6 +510,8 @@ func workflowRunsFromRestricted(f JobFilter, restrict string, restrictArgs []any
 		SUM(state = 'queued' AND provisioning = '' AND provision_now = 1) AS expedited,
 		SUM(state = 'queued' AND provisioning = '` + ProvisioningPaused + `') AS paused,
 		SUM(state = 'queued' AND provisioning = '` + ProvisioningDeleted + `') AS removed,
+		SUM(managed AND ` + runningJobSQL("jobs") + `) AS fleet_in_progress,
+		SUM(managed AND ` + queuedJobSQL("jobs") + `) AS fleet_queued,
 		MAX(managed) AS managed, MIN(hosted) AS hosted,
 		SUM(cancel_requested_at IS NOT NULL AND state != 'completed') AS cancelling,
 		` + runStateSQL + ` AS run_state, ` + runConclusionSQL() + ` AS run_conclusion
@@ -509,7 +537,8 @@ func scanWorkflowRun(sc interface{ Scan(...any) error }) (*WorkflowRun, error) {
 		&r.HeadSHA, &r.InstallationID, &r.HTMLURL, &r.State, &r.Conclusion, &queued, &started, &completed,
 		&r.Jobs.Total, &r.Jobs.Waiting, &r.Jobs.Queued, &r.Jobs.InProgress, &r.Jobs.Completed,
 		&r.Jobs.Succeeded, &r.Jobs.Failed, &r.Jobs.Cancelled, &r.Jobs.Skipped, &r.Jobs.Faulted,
-		&r.Jobs.Unmatched, &r.Jobs.Expedited, &r.Jobs.Paused, &r.Jobs.Removed, &managed, &hosted, &cancelling)
+		&r.Jobs.Unmatched, &r.Jobs.Expedited, &r.Jobs.Paused, &r.Jobs.Removed,
+		&r.Jobs.FleetInProgress, &r.Jobs.FleetQueued, &managed, &hosted, &cancelling)
 	if err != nil {
 		return nil, err
 	}

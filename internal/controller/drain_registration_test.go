@@ -264,6 +264,41 @@ func TestADrainedBusyRunnerFinishesItsJobAndTakesNoOther(t *testing.T) {
 	}
 }
 
+// Asking twice is ordinary: a pool with a busy runner answers "still finishing,
+// delete it again", and Delete is offered on a runner that is already draining.
+// The second request used to find a runner that was no longer busy and stop it
+// under its job, minutes into the grace every screen had promised.
+func TestAskingAgainDoesNotTakeAwayTheTimeADrainedRunnersJobHas(t *testing.T) {
+	h := newHarness(t)
+	r, host, _ := h.busyReusableRunner(t)
+	if _, err := h.c.DrainRunner(h.ctx, r.ID, "", true); err != nil {
+		t.Fatal(err)
+	}
+	again := map[string]func() (*store.Runner, error){
+		"a drain":  func() (*store.Runner, error) { return h.c.DrainRunner(h.ctx, r.ID, "", true) },
+		"a delete": func() (*store.Runner, error) { return h.c.RemoveRunner(h.ctx, r.ID, "", false, true) },
+	}
+	for name, ask := range again {
+		got, err := ask()
+		if err != nil {
+			t.Fatalf("%s of a runner already waiting for its job: %v", name, err)
+		}
+		if got.State != store.RunnerDraining || !got.DrainAfterJob {
+			t.Errorf("%s left the runner %s (after job %v), want it still waiting", name, got.State, got.DrainAfterJob)
+		}
+		if h.hasTaskOfKind(host.ID, agent.TaskStopRunner) || h.hasTaskOfKind(host.ID, agent.TaskRemoveRunner) {
+			t.Fatalf("%s stopped the runner under its job", name)
+		}
+	}
+	// Force is how somebody says they do not want to wait.
+	if _, err := h.c.RemoveRunner(h.ctx, r.ID, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if !h.hasTaskOfKind(host.ID, agent.TaskRemoveRunner) {
+		t.Error("a forced delete waited for the job too")
+	}
+}
+
 // GitHub can still have handed the runner a job between the labels coming off
 // and the last one ending. It then refuses to give up the registration, and
 // the sweep waits for that job too instead of stopping the runner under it.
@@ -383,6 +418,60 @@ func TestADrainGraceOfZeroWaitsForTheJob(t *testing.T) {
 	h.c.finishDrainsAfterJobs(h.ctx)
 	if h.hasTaskOfKind(host.ID, agent.TaskStopRunner) {
 		t.Fatal("a drain with no grace limit stopped a runner whose job was still running")
+	}
+}
+
+// How long a job may still need depends on the jobs a pool runs, so a pool
+// that sets its own grace is timed by it and not by the fleet's.
+func TestAPoolsOwnDrainGraceReplacesTheFleets(t *testing.T) {
+	h := newHarness(t)
+	r, host, _ := h.busyReusableRunner(t)
+	fleet := h.c.cfg().Scheduler.DrainGrace
+	own := store.Duration(4 * fleet)
+	p, err := h.st.GetPool(h.ctx, r.PoolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.RunnerSettings.DrainGrace = &own
+	if err := h.st.UpdatePool(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.c.DrainRunner(h.ctx, r.ID, "", true); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(fleet + time.Second)
+	h.c.finishDrainsAfterJobs(h.ctx)
+	if h.hasTaskOfKind(host.ID, agent.TaskStopRunner) {
+		t.Fatal("a pool with a longer grace of its own had a job cut at the fleet's")
+	}
+	h.advance(own.Duration())
+	h.c.finishDrainsAfterJobs(h.ctx)
+	if !h.hasTaskOfKind(host.ID, agent.TaskStopRunner) {
+		t.Fatal("a job that outlasted its pool's own grace was never stopped")
+	}
+}
+
+// Zero on the pool is an answer too: this pool's jobs are waited for, whatever
+// the fleet gives the others.
+func TestAPoolsDrainGraceOfZeroWaitsForTheJob(t *testing.T) {
+	h := newHarness(t)
+	r, host, _ := h.busyReusableRunner(t)
+	zero := store.Duration(0)
+	p, err := h.st.GetPool(h.ctx, r.PoolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.RunnerSettings.DrainGrace = &zero
+	if err := h.st.UpdatePool(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.c.DrainRunner(h.ctx, r.ID, "", true); err != nil {
+		t.Fatal(err)
+	}
+	h.advance(24 * time.Hour)
+	h.c.finishDrainsAfterJobs(h.ctx)
+	if h.hasTaskOfKind(host.ID, agent.TaskStopRunner) {
+		t.Fatal("a pool that waits for its jobs had one stopped at the fleet's grace")
 	}
 }
 

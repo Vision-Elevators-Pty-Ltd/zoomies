@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -677,6 +678,73 @@ func TestPoolsEditTurnsTheCacheServiceOnAndOffWithoutTouchingTheRest(t *testing.
 		cache, _ := sent["cache"].(map[string]any)
 		if cache["service"] != tc.service || cache["enabled"] != true || cache["tools"] != true {
 			t.Errorf("%v sent %v, want service=%v with the cache and tool cache left on", tc.args, cache, tc.service)
+		}
+	}
+}
+
+// The action archives need no cache of the pool's own, so the flag is sent
+// with the cache off, and an edit that names another cache setting carries it.
+func TestPoolsEditTurnsTheActionArchivesOnAndCarriesThem(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		current bool
+		want    bool
+	}{
+		{[]string{"--cache-actions"}, false, true},
+		{[]string{"--cache-actions=false"}, true, false},
+		{[]string{"--cache-size", "0"}, true, true},
+	} {
+		var sent map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method {
+			case http.MethodGet:
+				_, _ = w.Write([]byte(`{"id":"pool_1","name":"p","resources":{},"sizing":"automatic",
+					"cache":{"enabled":false,"scope":"pool","actions":` + fmt.Sprint(tc.current) + `}}`))
+			case http.MethodPatch:
+				_ = json.NewDecoder(r.Body).Decode(&sent)
+				_, _ = w.Write([]byte(`{"id":"pool_1","name":"p","enabled":true}`))
+			}
+		}))
+		runCLI(t, append([]string{"pools", "edit", "pool_1", "--url", srv.URL}, tc.args...)...)
+		srv.Close()
+		cache, _ := sent["cache"].(map[string]any)
+		if cache["actions"] != tc.want || cache["enabled"] != false {
+			t.Errorf("%v sent %v, want actions=%v with the cache left off", tc.args, cache, tc.want)
+		}
+	}
+}
+
+// The API replaces the platform whole. An edit that named only the release sent
+// the distribution and architecture empty, so an arm64 pool quietly became one
+// that any host could run, booting the default image.
+func TestPoolsEditOfPartOfThePlatformKeepsTheRest(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want map[string]any
+	}{
+		{[]string{"--arch", "amd64"}, map[string]any{"os": "ubuntu", "os_version": "22.04", "arch": "amd64"}},
+		{[]string{"--os-version", "24.04"}, map[string]any{"os": "ubuntu", "os_version": "24.04", "arch": "arm64"}},
+		{[]string{"--os", "Ubuntu"}, map[string]any{"os": "Ubuntu", "os_version": "22.04", "arch": "arm64"}},
+		// A release means nothing to another distribution, or to none.
+		{[]string{"--os", "debian"}, map[string]any{"os": "debian", "os_version": "", "arch": "arm64"}},
+		{[]string{"--os", ""}, map[string]any{"os": "", "os_version": "", "arch": "arm64"}},
+	} {
+		var sent map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method {
+			case http.MethodGet:
+				_, _ = w.Write([]byte(`{"id":"pool_1","name":"p","platform":{"os":"ubuntu","os_version":"22.04","arch":"arm64"}}`))
+			case http.MethodPatch:
+				_ = json.NewDecoder(r.Body).Decode(&sent)
+				_, _ = w.Write([]byte(`{"id":"pool_1","name":"p","enabled":true}`))
+			}
+		}))
+		runCLI(t, append([]string{"pools", "edit", "pool_1", "--url", srv.URL}, tc.args...)...)
+		srv.Close()
+		if !reflect.DeepEqual(sent, map[string]any{"platform": tc.want}) {
+			t.Errorf("%v sent %v, want only the platform %v", tc.args, sent, tc.want)
 		}
 	}
 }

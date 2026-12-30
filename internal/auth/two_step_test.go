@@ -50,7 +50,7 @@ func currentCode(t *testing.T, secret string, c *clock) string {
 // then moves the clock on a step so the confirming code is not the next one.
 func enrol(t *testing.T, s *Service, u *store.User, c *clock) (string, []string) {
 	t.Helper()
-	setup, err := s.BeginTwoStep(t.Context(), u.ID, "ci.example.com")
+	setup, err := s.BeginTwoStep(t.Context(), u.ID, testPassword, "ci.example.com", "")
 	if err != nil {
 		t.Fatalf("BeginTwoStep: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestAnAccountWithoutTwoStepSignsInExactlyAsBefore(t *testing.T) {
 	addUser(t, st, "ada", store.RoleOperator, nil)
 	// An enrolment started and abandoned asks nothing at sign-in.
 	u, _ := st.GetUserByUsername(t.Context(), "ada")
-	if _, err := s.BeginTwoStep(t.Context(), u.ID, "ada"); err != nil {
+	if _, err := s.BeginTwoStep(t.Context(), u.ID, testPassword, "ada", ""); err != nil {
 		t.Fatal(err)
 	}
 	_, token, err := s.Login(t.Context(), "ada", testPassword, "192.0.2.1", testUA)
@@ -150,7 +150,7 @@ func TestACodeIsRefusedTheSecondTime(t *testing.T) {
 	// And the confirming code of an enrolment counts as used.
 	s2, st2, c2 := newTwoStepService(t, nil)
 	u2 := addUser(t, st2, "grace", store.RoleOperator, nil)
-	setup, _ := s2.BeginTwoStep(t.Context(), u2.ID, "grace")
+	setup, _ := s2.BeginTwoStep(t.Context(), u2.ID, testPassword, "grace", "")
 	first := currentCode(t, setup.Secret, c2)
 	if _, err := s2.ConfirmTwoStep(t.Context(), u2.ID, first, "", ""); err != nil {
 		t.Fatal(err)
@@ -192,15 +192,16 @@ func TestWrongCodesEndThePendingSignIn(t *testing.T) {
 }
 
 // A code is no cheaper to guess than the password in front of it: every
-// attempt is charged to the same per-address counter, and a success is what
-// clears it.
+// wrong code is charged to the same per-address counter a wrong password is.
+// The right password in front of them gave its slot back, so it is the three
+// wrong codes that fill the minute.
 func TestCodeFailuresCountTowardTheSignInLimit(t *testing.T) {
 	s, st, c := newTwoStepService(t, func(cfg *config.Config) { cfg.Security.RateLimitLogins = 3 })
 	u := addUser(t, st, "ada", store.RoleOperator, nil)
 	secret, _ := enrol(t, s, u, c)
 
-	pending := signInPassword(t, s, "ada") // attempt 1
-	for i := 0; i < 2; i++ {               // attempts 2 and 3
+	pending := signInPassword(t, s, "ada")
+	for i := 0; i < 3; i++ {
 		if _, err := s.VerifySignIn(t.Context(), pending.Challenge, "000000", "192.0.2.1", testUA); !errors.Is(err, ErrInvalidTwoStepCode) {
 			t.Fatalf("wrong code = %v", err)
 		}
@@ -292,7 +293,7 @@ func TestSingleSignOnAccountsAreNotAskedForTwoStep(t *testing.T) {
 	if err != nil || status.Available || status.Enabled {
 		t.Fatalf("status = %+v, %v; want unavailable", status, err)
 	}
-	if _, err := s.BeginTwoStep(t.Context(), u.ID, "sso"); !errors.Is(err, ErrTwoStepUnavailable) {
+	if _, err := s.BeginTwoStep(t.Context(), u.ID, testPassword, "sso", ""); !errors.Is(err, ErrTwoStepUnavailable) {
 		t.Fatalf("BeginTwoStep for an SSO account = %v", err)
 	}
 	// The callback's path into a session is NewSession, which two-step does
@@ -365,7 +366,7 @@ func TestTurningTwoStepOnEndsEveryOtherSession(t *testing.T) {
 	here, _ := s.NewSession(t.Context(), u, "", testUA)
 	elsewhere, _ := s.NewSession(t.Context(), u, "", testUA)
 
-	setup, err := s.BeginTwoStep(t.Context(), u.ID, "ada")
+	setup, err := s.BeginTwoStep(t.Context(), u.ID, testPassword, "ada", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +379,7 @@ func TestTurningTwoStepOnEndsEveryOtherSession(t *testing.T) {
 	if _, err := s.Authenticate(t.Context(), AuthInput{SessionCookie: elsewhere}); err == nil {
 		t.Error("a session signed in with the password alone outlived turning two-step on")
 	}
-	if _, err := s.BeginTwoStep(t.Context(), u.ID, "ada"); !errors.Is(err, ErrTwoStepAlreadyOn) {
+	if _, err := s.BeginTwoStep(t.Context(), u.ID, testPassword, "ada", ""); !errors.Is(err, ErrTwoStepAlreadyOn) {
 		t.Errorf("beginning again over a working enrolment = %v", err)
 	}
 }
@@ -412,7 +413,7 @@ func TestAnAdministratorsResetRemovesTheSecondFactorAndEndsSessions(t *testing.T
 func TestTwoStepRefusesToStartWithoutTheInstanceKey(t *testing.T) {
 	s, st, _ := newService(t)
 	u := addUser(t, st, "ada", store.RoleOperator, nil)
-	if _, err := s.BeginTwoStep(t.Context(), u.ID, "ada"); !errors.Is(err, ErrNoEncryptionKey) {
+	if _, err := s.BeginTwoStep(t.Context(), u.ID, testPassword, "ada", ""); !errors.Is(err, ErrNoEncryptionKey) {
 		t.Fatalf("BeginTwoStep without a key = %v", err)
 	}
 	if _, err := st.GetTwoStep(t.Context(), u.ID); !errors.Is(err, store.ErrNotFound) {
@@ -423,7 +424,7 @@ func TestTwoStepRefusesToStartWithoutTheInstanceKey(t *testing.T) {
 func TestTheSecretIsStoredSealed(t *testing.T) {
 	s, st, _ := newTwoStepService(t, nil)
 	u := addUser(t, st, "ada", store.RoleOperator, nil)
-	setup, err := s.BeginTwoStep(t.Context(), u.ID, "ada")
+	setup, err := s.BeginTwoStep(t.Context(), u.ID, testPassword, "ada", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +442,7 @@ func TestTheSecretIsStoredSealed(t *testing.T) {
 func TestConfirmingSetupIsChargedToTheSignInLimit(t *testing.T) {
 	s, st, _ := newTwoStepService(t, func(cfg *config.Config) { cfg.Security.RateLimitLogins = 3 })
 	u := addUser(t, st, "ada", store.RoleOperator, nil)
-	if _, err := s.BeginTwoStep(t.Context(), u.ID, "ci.example.com"); err != nil {
+	if _, err := s.BeginTwoStep(t.Context(), u.ID, testPassword, "ci.example.com", ""); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {

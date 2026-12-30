@@ -19,6 +19,7 @@ import {
   openEventsFeed,
   pageHeading,
   readThrough,
+  reload,
   useSystemTheme,
 } from './support/fixtures';
 
@@ -322,7 +323,10 @@ test('Enter submits a dialog with text fields, and a typed-name confirmation onl
   await page.getByRole('menuitem', { name: 'Reset password' }).click();
   const reset = dialog(page, new RegExp(`Reset password for ${username}`));
   await reset.getByLabel('New password').fill('another-long-enough-password');
+  await reset.getByRole('checkbox', { name: 'Also revoke their API tokens' }).check();
+  const sent = page.waitForRequest((r) => /\/users\/[^/]+\/password$/.test(r.url()));
   await reset.getByLabel('New password').press('Enter');
+  expect((await sent).postDataJSON()).toMatchObject({ revoke_api_tokens: true });
   await expect(reset).toBeHidden();
 
   // The irreversible one. Enter with the wrong name is nothing at all; with
@@ -348,6 +352,64 @@ test('Enter submits a dialog with text fields, and a typed-name confirmation onl
   await mint.getByRole('textbox', { name: 'Name' }).press('Enter');
   await expect(mint).toContainText('This is the only time it exists in plain text');
   await mint.getByRole('button', { name: 'Done' }).click();
+});
+
+test('a scope breaks between its words and never inside one', async ({ page, isMobile }) => {
+  test.skip(!!isMobile, 'a phone draws each token as a card');
+  const token = (id: string, scopes: string[]) => ({
+    id,
+    name: id,
+    prefix: 'zmt_a1b2c3',
+    role: 'admin',
+    scopes,
+    created_at: new Date().toISOString(),
+    // Old enough to be a whole date, which wants more room than "4m ago".
+    last_used_at: new Date(Date.now() - 10 * 86_400_000).toISOString(),
+  });
+  await page.route('**/api/v1/tokens', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          token('prometheus', ['pools:read', 'runners:drain', 'hosts:cordon']),
+          token('ci', ['optimisations:publish']),
+        ],
+      },
+    }),
+  );
+  for (const width of [1440, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await goto(page, '/settings/tokens', 'API tokens');
+    // The font is whichever the machine has, so there has to be room for a wider one.
+    await page.addStyleTag({ content: 'td.scopes { letter-spacing: 0.5px }' });
+    const cells = page.locator('td.scopes');
+    await expect(cells).toHaveCount(2);
+    await expect(cells.first()).toHaveText('pools:read runners:drain hosts:cordon');
+    const broken = await cells.evaluateAll((all) =>
+      all.flatMap((cell) => {
+        const out: string[] = [];
+        const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          for (const word of (node.textContent ?? '').matchAll(/[^\s:]+:?/g)) {
+            const range = document.createRange();
+            range.setStart(node, word.index);
+            range.setEnd(node, word.index + word[0].length);
+            if (new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size > 1)
+              out.push(word[0]);
+          }
+        }
+        return out;
+      }),
+    );
+    expect(broken, `at ${width}`).toEqual([]);
+    // Nor is the button at the end cut by the edge of the table.
+    const cut = await page
+      .getByRole('button', { name: 'Revoke ci' })
+      .evaluate(
+        (node) =>
+          node.getBoundingClientRect().right - node.closest('table')!.getBoundingClientRect().right,
+      );
+    expect(cut, `at ${width}`).toBeLessThanOrEqual(0.5);
+  }
 });
 
 test('a token is shown once, in plain text, and says so', async ({ page }) => {
@@ -388,6 +450,85 @@ test('a token is shown once, in plain text, and says so', async ({ page }) => {
   await expect(row.getByRole('button', { name: 'Revoke' })).toHaveCount(0);
 });
 
+// A client ID is in the table for as long as the client is. Told it was shown
+// once, a person would revoke a working client to get a new one.
+test('a new MCP client says its secret is shown once, and never says it of the ID', async ({
+  page,
+}) => {
+  await page.route('**/api/v1/mcp-clients', async (route) => {
+    if (route.request().method() !== 'POST') return route.fulfill({ json: { items: [] } });
+    const { name, confidential } = route.request().postDataJSON();
+    return route.fulfill({
+      status: 201,
+      json: {
+        id: 'oac_1',
+        client_id: 'oac_1',
+        kind: 'admin',
+        name,
+        redirect_uris: [],
+        confidential,
+        created_at: '2026-12-01T09:00:00Z',
+        connections: 0,
+        client_secret: confidential ? 'zoocs_not-a-real-secret' : undefined,
+      },
+    });
+  });
+  await goto(page, '/settings/mcp-clients', 'MCP clients');
+  for (const [name, confidential] of [
+    ['Public app', false],
+    ['Secret app', true],
+  ] as const) {
+    await page.getByRole('button', { name: 'Create a client' }).first().click();
+    const form = dialog(page, 'Create an MCP client');
+    await form.getByRole('textbox', { name: 'Name' }).fill(name);
+    await form.getByRole('switch').setChecked(confidential);
+    await form.getByRole('button', { name: 'Create client' }).click();
+
+    const made = dialog(page, name);
+    await expect(made.getByText('oac_1', { exact: true })).toBeVisible();
+    await expect(made.getByRole('button', { name: 'Copy the client ID' })).toBeVisible();
+    await expect(made.getByText(/is shown once/)).toHaveCount(confidential ? 1 : 0);
+    await made.getByRole('button', { name: 'Done' }).click();
+  }
+});
+
+// An administrator deciding whether to revoke a token needs to know whose work
+// stops, and the document has always carried the account it belongs to.
+test("everybody's tokens say whose each one is", async ({ page }) => {
+  const token = (id: string, user_id?: string) => ({
+    id,
+    name: `ci-${id}`,
+    role: 'operator',
+    scopes: [],
+    prefix: 'zmt_abcd',
+    revoked: false,
+    created_at: '2026-12-01T09:00:00Z',
+    expires_at: null,
+    last_used_at: null,
+    user_id,
+  });
+  await page.route('**/api/v1/tokens', (route) =>
+    route.fulfill({
+      json: { items: [token('one', 'usr_sam'), token('two'), token('three', 'usr_gone')] },
+    }),
+  );
+  await page.route('**/api/v1/users', (route) =>
+    route.fulfill({ json: { items: [{ id: 'usr_sam', username: 'sam', role: 'admin' }] } }),
+  );
+  const owner = (name: string) =>
+    page.getByRole('row', { name: new RegExp(name) }).locator('[data-label="Owner"]');
+
+  await goto(page, '/settings/tokens', 'API tokens');
+  await expect(owner('ci-one')).toHaveText('sam');
+  await expect(owner('ci-two')).toHaveText('No owner');
+  await expect(owner('ci-three')).toHaveText('usr_gone');
+
+  // The accounts not answering costs the names and not the tokens.
+  await page.route('**/api/v1/users', (route) => route.fulfill({ status: 500, json: {} }));
+  await reload(page, 'API tokens');
+  await expect(owner('ci-one')).toHaveText('usr_sam');
+});
+
 test('a revoked token is deleted from the list, and the bulk action takes only spent ones', async ({
   page,
 }) => {
@@ -423,6 +564,9 @@ test('a revoked token is deleted from the list, and the bulk action takes only s
   await other.getByRole('button', { name: `Revoke ${kept}` }).click();
   await dialog(page, 'Revoke token').getByRole('button', { name: 'Revoke' }).click();
   await expect(dialog(page, 'Revoke token')).toBeHidden();
+  // The table is a skeleton while it reads the list again, and counting does
+  // not wait: a count taken then is nought whatever is still live.
+  await expect(other.getByRole('button', { name: `Delete ${kept}` })).toBeVisible();
   const live = await page.getByRole('button', { name: /^Revoke / }).count();
 
   await page.getByRole('button', { name: 'Delete revoked and expired' }).click();

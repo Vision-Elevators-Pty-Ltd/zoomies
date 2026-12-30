@@ -34,6 +34,7 @@ const SECTIONS = [
   'Toasts',
   'Surfaces and text',
   'Status tones',
+  'Page header',
   'Type and density',
   'Overlays',
   'Notices',
@@ -591,6 +592,30 @@ test('the Eli repair components show every state they can be in', async ({ page 
   }
 });
 
+// The page header's description: all of it and no control where the window
+// holds it, one line and Read more on a phone, and Read less once it is open.
+test('the page header offers the rest of its description only where a line cannot hold it', async ({
+  page,
+}) => {
+  await open(page, 'mission-control', 'dark');
+  const header = page.locator('[data-gallery="page-header"]');
+  const about = header.locator('.subtitle');
+  await expect(about).toBeVisible();
+  await expect(header.getByRole('button', { name: /^Read / })).toHaveCount(0);
+
+  await page.setViewportSize({ width: 412, height: 800 });
+  const more = header.getByRole('button', { name: 'Read more' });
+  await expect(more).toHaveAttribute('aria-expanded', 'false');
+  const line = (await about.boundingBox())?.height ?? 0;
+  await more.click();
+  const less = header.getByRole('button', { name: 'Read less' });
+  await expect(less).toHaveAttribute('aria-expanded', 'true');
+  expect((await about.boundingBox())?.height ?? 0, 'the whole description').toBeGreaterThan(line);
+  await less.click();
+  await expect(more).toBeVisible();
+  expect((await about.boundingBox())?.height ?? 0, 'one line again').toBe(line);
+});
+
 // A panel with an icon draws it in a tile beside the title: the Overview's
 // cards share one head, so no page draws its own.
 test('a panel with an icon draws it in a tile beside the title', async ({ page }) => {
@@ -629,9 +654,10 @@ test('the list card is one frame: an eyebrow over the title, chips in a toolbar,
   ]);
   expect(gridBorder).toBe('0px');
   expect(parseFloat(cardBorder)).toBeGreaterThan(0);
-  // The titles keep a readable width only on a list card, whose actions are a
-  // row of controls; an ordinary panel's titles still shrink before its
-  // actions wrap, so a narrow Overview card keeps its badge beside its title.
+  // The titles keep a readable width on a list card, whose actions are a row of
+  // controls, and a smaller one beside a tile, whose controls are in its heading;
+  // any other panel's titles still shrink before its actions wrap, so a narrow
+  // Overview card keeps its badge beside its title.
   // The computed basis comes back in pixels: 14rem at the root's font size.
   const basis = (locator: import('@playwright/test').Locator) =>
     locator.evaluate((el) => {
@@ -642,6 +668,11 @@ test('the list card is one frame: an eyebrow over the title, chips in a toolbar,
   expect(
     await basis(
       page.locator('.panel', { hasText: 'Panel with a tile' }).first().locator('header .titles'),
+    ),
+  ).toBeCloseTo(6, 1);
+  expect(
+    await basis(
+      page.locator('.panel:not(.list):not(:has(.tile))').first().locator('header .titles'),
     ),
   ).toBe(0);
 });

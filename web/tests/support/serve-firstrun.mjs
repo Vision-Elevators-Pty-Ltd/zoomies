@@ -18,7 +18,13 @@ serveController({
   // MCP sign-in is on, although this is plain HTTP on loopback, because
   // mcp-oauth.spec.ts drives the consent screen here: it is the one fixture
   // with authentication on and a person to sign in.
-  env: { ZOOMIES_MCP_OAUTH: 'true' },
+  // Sign-in and two-step verification share the per-IP limiter (10/min); the
+  // specs run back-to-back over loopback, while the limiter itself is covered
+  // by the Go tests.
+  env: {
+    ZOOMIES_MCP_OAUTH: 'true',
+    ZOOMIES_RATE_LIMIT_LOGINS: '1000',
+  },
   // Where to leave the setup token for the spec. playwright.config.ts passes
   // it, from the one definition in tests/support/fixtures.ts.
   tokenFile: process.argv[3],

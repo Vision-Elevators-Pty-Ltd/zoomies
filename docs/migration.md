@@ -18,8 +18,8 @@ Open it at **Migrate** in the navigation, or `g` then `m`.
 
 ## What it does
 
-![The migration wizard's review step: the exact diff for one repository, changing runs-on from ubuntu-latest to the pool's labels, and the jobs it will not touch](screenshots/migrate-dark.webp#only-dark){ .zoomies-shot }
-![The migration wizard's review step: the exact diff for one repository, changing runs-on from ubuntu-latest to the pool's labels, and the jobs it will not touch](screenshots/migrate-light.webp#only-light){ .zoomies-shot }
+![The migration wizard's review step: how many jobs move and how many stay on GitHub's runners, the README badge option, and the exact diff for one repository, changing runs-on from ubuntu-latest to the pool's label, with the job it leaves alone and why under it](screenshots/migrate-dark.webp#only-dark){ .zoomies-shot }
+![The migration wizard's review step: how many jobs move and how many stay on GitHub's runners, the README badge option, and the exact diff for one repository, changing runs-on from ubuntu-latest to the pool's label, with the job it leaves alone and why under it](screenshots/migrate-light.webp#only-light){ .zoomies-shot }
 
 1. **Reads.** It lists the repositories your GitHub App installation can see and
    reads the workflow files at the top of each one's `.github/workflows`. A large
@@ -116,10 +116,11 @@ that is one inserted line on the same terms.
        - uses: actions/checkout@v4
 ```
 
-Five things it leaves alone, and says so:
+Six things it leaves alone, and says so:
 
 | It sees | It does | Because |
 | --- | --- | --- |
+| `# zoomies:keep` on the `runs-on` line, or in the comments directly above it | Skips it | You marked the job as one that has to stay where it is: a publishing service that accepts only GitHub's runners, or a watchdog for this fleet. |
 | `runs-on: ${{ matrix.os }}` | Skips it | What it resolves to is decided elsewhere in the file, or in a reusable workflow, or by a repository variable. |
 | `runs-on: [self-hosted, linux]` | Skips it | Somebody already pointed this job somewhere deliberate. |
 | `runs-on: acme-bigbox` | Skips it | Not a label any hosted-runner vendor publishes, so it is a runner group or a fleet of your own. |
@@ -363,6 +364,6 @@ Nothing else to do. The next `workflow_job` webhook for that repository arrives
 with your pool's label on it, the scheduler matches it, and a runner starts. If
 a job queues and nothing happens, the **Jobs** page has an "unmatched" filter
 that finds *queued* jobs no pool claims and says why, usually a label typo, or a
-pool that is disabled. A job that already ran is never listed there, however its
+pool that is paused. A job that already ran is never listed there, however its
 labels read: half-migrated repositories are the normal state of a migration, and
 their jobs run on somebody else's machines rather than being stuck.

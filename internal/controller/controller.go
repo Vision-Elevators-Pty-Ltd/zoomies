@@ -144,10 +144,15 @@ type Controller struct {
 	// sso is what the API last said about single sign-on, for the problems
 	// list; see sso.go.
 	sso ssoBox
+	// certificateEnds is when the certificate the API serves expires, nil without
+	// TLS; see certificate.go.
+	certificateEnds atomic.Pointer[time.Time]
 
 	// problemsFlight shares one computation of the problems list between
 	// callers that overlap; see problems_flight.go.
 	problemsFlight problemsFlight
+	// spells is when each problem on that list began.
+	spells problemSpells
 	// slower is what the slower-job check last found, reused for a minute; see
 	// jobtrends.go.
 	slower slowerMemo
@@ -291,6 +296,9 @@ type Controller struct {
 	// says out loud because a fleet scaling on the poller looks healthy until
 	// somebody wonders why it is slow.
 	pollingOnly atomic.Bool
+	// unannounced is when the poller first found a job for each installation that
+	// no webhook had told this controller about; see noteUnannounced.
+	unannounced sync.Map // installation ID -> time.Time
 
 	// profiling is set while a CPU profile is being taken. The runtime has one
 	// profiler, so this is what lets a second request be refused rather than
@@ -1390,8 +1398,8 @@ func (c *Controller) publishRunnerDeleted(id string) {
 	c.publish(events.KindRunnerDeleted, "runner:"+id, deletedPayload{ID: id})
 }
 
-// announceEach is the most individual deletions worth putting on the bus in one
-// go.
+// announceEach is the most individual deletions, or jobs changing pool, worth
+// putting on the bus in one go.
 //
 // A subscriber's queue is 256 deep and the bus drops a subscriber that falls
 // behind it. The hourly prune deletes everything past the retention window in
@@ -1485,12 +1493,19 @@ func (c *Controller) DeleteHostForgettingMachine(ctx context.Context, id, machin
 // rows, forgets its GitHub client, and announces each thing that went in the
 // order a page wants them: runners, pools, then the installation.
 func (c *Controller) DeleteInstallation(ctx context.Context, id string) error {
+	return c.removeInstallation(ctx, id, c.st.DeleteInstallation)
+}
+
+// removeInstallation runs remove, the store's delete or purge, and announces
+// what went. What the installation owns is read first, because nothing can say
+// which pools and Kennel rows were its once the store has removed them.
+func (c *Controller) removeInstallation(ctx context.Context, id string, remove func(context.Context, string) ([]string, error)) error {
 	pools, err := c.st.ListPools(ctx)
 	if err != nil {
 		return fmt.Errorf("listing the installation's pools: %w", err)
 	}
 	kennelRows := c.kennelRowsOf(ctx, id)
-	runners, err := c.st.DeleteInstallation(ctx, id)
+	runners, err := remove(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -1511,25 +1526,7 @@ func (c *Controller) DeleteInstallation(ctx context.Context, id string) error {
 // the audit rows that name any of them. It announces what the page shows the
 // same way the delete does; history rows have no live view to retract.
 func (c *Controller) PurgeInstallation(ctx context.Context, id string) error {
-	pools, err := c.st.ListPools(ctx)
-	if err != nil {
-		return fmt.Errorf("listing the installation's pools: %w", err)
-	}
-	kennelRows := c.kennelRowsOf(ctx, id)
-	runners, err := c.st.PurgeInstallation(ctx, id)
-	if err != nil {
-		return err
-	}
-	c.Forget(id)
-	c.publishRunnersDeleted(runners)
-	for _, p := range pools {
-		if p.InstallationID == id {
-			c.PublishPoolDeleted(p.ID)
-		}
-	}
-	c.publishKennelDeleted(kennelRows)
-	c.PublishInstallationDeleted(id)
-	return nil
+	return c.removeInstallation(ctx, id, c.st.PurgeInstallation)
 }
 
 // PublishHost announces a host an operator changed: its capacity, its labels,

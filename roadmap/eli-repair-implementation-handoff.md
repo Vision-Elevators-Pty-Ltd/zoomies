@@ -1,6 +1,6 @@
 # Eli Repair implementation handoff
 
-Last updated: 14 November 2026.
+Last updated: 27 December 2026.
 
 This file is the continuation record for the repository-first Eli Repair setup,
 continuous PR watching and merge-conflict repair work. Read it before changing
@@ -2439,3 +2439,125 @@ Not done: the readiness answer (`EliReadiness`) does not name this blocker ahead
 of the request, so the page learns of it when the request is refused. Copilot's
 question is still one command line argument, which Linux caps at 128 KiB; with
 repairs refused, a chat's 32 KiB bound keeps it under that.
+
+## 12 December 2026 • Repair discovery
+
+[PR #1657](https://github.com/eyupio/zoomies/pull/1657) is open for review.
+The shared job action and repair picker now wait
+for a PR trigger and exclude runner faults. The jobs API applies the same
+rule when eli_repairable is set. The attention inbox retains all failures.
+Automatic discovery also skips legacy runner faults without a category.
+
+Overview groups the first 50 attention jobs by repository and run, showing
+two runs with a link to the full list. The Overview and job drawer check
+readiness before offering review. The repair page checks again and keeps
+the start action behind explicit confirmation. Unsupported run links show
+details without a PR chooser. The approved layouts are implemented on the PR branch.
+
+Focused store tests, controller tests matching Eli, all 16 repair unit test
+files and the production build passed. Desktop and mobile Chromium passed
+14 focused layout and action checks plus 12 setup and stale-target checks.
+These used fixture GitHub responses. Next, verify against a live installation
+after deployment, including a push with a delayed trigger and a writable PR.
+
+The gallery check caught a missing assurance about merging and force-pushing.
+Restored it in repair settings and verified the original Playwright gallery test locally.
+
+## Corrective fix from the 24 December 2026 security review
+
+PR: https://github.com/eyupio/zoomies/pull/1698. Not a slice; S4's remaining items in
+the checkpoint table are unchanged and still the next unfinished step.
+
+**Claude Code no longer opens the files a question names.** The 26 November fix
+above kept Claude Code for repairs because it is run with every tool off. That does
+not cover attachments: Claude Code replaces `@/path` in its input with the file's
+contents before the question is sent, with no tool and no model involved. A repair's
+question holds the pull request's text and its failing job's log, so a line in either
+could name any file the controller's user can read, and that file went to the
+provider with the question.
+
+Scope: `claudeEnv` in `internal/assistant/provider/claudecode.go` sets Claude Code's
+documented `CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, for chats and repairs alike. The
+question itself is not changed, because a repair's answer is matched against the
+source it quotes. `repairKindRefusal` is unchanged. `docs/eli.md` says so under
+"Using your own subscription".
+
+Validation: `TestClaudeCodeIsToldNotToReadTheFilesItsInputNames` failed first and
+passes. The adapter was also run against the real program with no network, a stand-in
+for the API and a made-up key file, on 2.1.259 (the oldest release that takes the
+options Zoomies passes) and 2.1.358: without the setting both sent the file's
+contents, and with it neither did. No live model and no real pull request.
+
+**A host no longer decides what a conflict repair commits.** The controller published
+whatever a merge worker's answer held. The worker runs on an agent's host, where jobs
+run too, so a host, or anybody with its token, could have put any file on a
+contributor's branch, workflows included and with `allow_workflows` off, or left out
+the target's changes so that merging the pull request took them back out. Any host with
+the feature was also sent the repository, whichever installation its pools served.
+
+Scope: `conflictresolve.Verify` holds the answer to the controller's own copy of the
+three commits, read back by `internal/gitbare`. A file only the target changed must be
+the target's exactly and must be there. A file both changed is accepted when the
+controller's own line merge (`threeway.go`) reaches the same text, including across a
+rename; otherwise the model is asked, from the controller's text. Anything else
+publishes nothing, is held for an hour and is logged with the host's name. The prepared
+repository is now kept until the answer has been dealt with. `mergeHost` asks only the
+controller's own host or one an enabled pool of the same installation can run on, so an
+installation with neither gets no conflict repairs, and the log says so. Decision 0022
+records why.
+
+Validation: the tests that tamper with an answer each failed first, among them a host
+returning a workflow and a Makefile with no conflict left, which was published, and
+pass. Against real Git, over random histories: 9,366 files Git merged cleanly were each
+either published byte for byte as Git has them or, for 171 of them, handed to the model;
+and none of 203 merges with renames and deletions that Git finished was refused. A
+smaller run of the first is kept as a test. Not run: the worker image, a live model or a
+real pull request, so the live validation in S4 is still the next unfinished step.
+
+## Corrective fixes from the 27 December 2026 UI audit
+
+PR: https://github.com/eyupio/zoomies/pull/1714. Not a slice; S4's
+remaining items in the checkpoint table are unchanged and still the next
+unfinished step. Interface only: no API, store or controller change.
+
+Scope:
+
+- **Needs you** offers **Clear from history** on each stopped repair, through the
+  bulk route History already uses and the hub's own confirmation. There is no undo:
+  the API has no restore action and none was added.
+- Repair settings lists the configured repositories first. The form that adds or
+  edits them is a `<details>` below, open when there are no policies, when a
+  repository is handed in, and on **Edit**. Closing it keeps what was typed.
+  A repository handed in by a link is scrolled to and focused, as **Edit** does,
+  because its form is under the list.
+- The settings page no longer says that nothing is being watched when it means that
+  no pull request is followed from start to finish, because automatic repairs go on
+  without a watch.
+- A finished attempt shows its outcome and next steps above the five-step track.
+  `trackSteps` is unchanged: the worker did finish every step.
+- The attempt page's closed list of failed jobs no longer opens a lone job by
+  itself, which asked GitHub for a log nobody could see.
+- Every summary on these pages draws the chevron that says it opens.
+
+Validation: the browser tests for each of these in `repair-hub`, `repair-settings`,
+`repair-attempt` and `repair-watching` failed first and pass, on a Vite server with
+fixture answers. Not run: a live model, a live GitHub installation or a real pull
+request. The Eli repair screenshots have not been recaptured.
+
+## Repair pictures retaken from the script (interface and docs only)
+
+PR: https://github.com/eyupio/zoomies/pull/1716. Not a slice; S4's remaining
+items in the checkpoint table are unchanged and still the next unfinished step.
+No API, store or controller change to repairs.
+
+- Every Eli repair picture now comes from `web/tests/support/screenshots.mjs`, the
+  hand-made ones included, so the note above that they had not been recaptured no
+  longer holds. The sample history's times add up to the time the attempt took.
+- A finished repair's **Progress** card has one line above its steps, not two, and
+  a fold with nothing to report is outlined all round.
+- `docs/eli.md` says when the setup line appears, and its pictures' text names the
+  five steps.
+
+Validation: `repair-attempt` has the test for the line and the outline, which failed
+first and passes on desktop and phone. Not run: a live model, a live GitHub
+installation or a real pull request.

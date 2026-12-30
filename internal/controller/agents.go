@@ -187,6 +187,10 @@ func taskKey(t agent.Task) string {
 	if t.Kind == agent.TaskFillToolCache {
 		return string(t.Kind) + ":" + t.PoolID
 	}
+	// One fill of the action archives per host, for the same reason.
+	if t.Kind == agent.TaskFillActionCache {
+		return string(t.Kind)
+	}
 	// One per attempt, so a task left in flight by an attempt that has ended
 	// does not hold back the next attempt's.
 	if t.Kind == agent.TaskUpdateAgent {
@@ -234,7 +238,7 @@ func requeueAfter(kind agent.TaskKind) time.Duration {
 		return removeLease
 	case agent.TaskPrewarmImage:
 		return prewarmLease
-	case agent.TaskFillToolCache:
+	case agent.TaskFillToolCache, agent.TaskFillActionCache:
 		return toolFillLease
 	case agent.TaskCheckHost:
 		return hostCheckLease
@@ -625,6 +629,16 @@ func (c *Controller) join(ctx context.Context, req agent.JoinRequest, ip string,
 		return nil, auth.Invalid("the join request carried no host name; start the agent with --name or set agent.name, since it is how this host appears in the UI")
 	}
 
+	// The token is checked, not yet spent, before anything below can say
+	// whether a host of this name or ID is enrolled: those refusals named the
+	// host and its ID to anyone who asked, with no token at all. A claim is
+	// proved by the machine's address instead, further down.
+	if !embedded && req.JoinToken != agent.ClaimToken {
+		if err := c.authsvc.CheckJoinToken(ctx, req.JoinToken, name); err != nil {
+			return nil, err
+		}
+	}
+
 	// Reuse the row this machine already owns, so re-joining a rebuilt machine
 	// does not leave a duplicate behind. The join token has to be redeemed
 	// against the final ID, so this lookup comes first.
@@ -945,6 +959,10 @@ func (c *Controller) join(ctx context.Context, req agent.JoinRequest, ip string,
 	c.log.Info("a host joined", "host", h.ID, "name", h.Name, "capacity", h.Capacity,
 		"backends", strings.Join(h.Backends, ","), "embedded", h.Embedded)
 
+	// A host that has just joined holds none of the caches the last scan
+	// filled, and may be on a machine a provider started minutes ago.
+	c.fillCachesOnConnect(ctx, h)
+
 	// A new host changes where runners can be placed, and which pools exist.
 	c.Nudge()
 	c.KickAutoPools()
@@ -1182,10 +1200,18 @@ func (c *Controller) Heartbeat(ctx context.Context, hostID string, req agent.Hea
 	}
 
 	h.LastHeartbeat = now
+	restarted := c.agentRestarted(hostID, req.AgentStartedAt)
 	if !wasHealthy {
 		// The host was over its heartbeat window and has come back; the Hosts
 		// page should say so without waiting for the health sweep.
 		c.publishHost(h)
+	}
+	if !wasHealthy || restarted {
+		// It may have been gone long enough for its process to restart, or its
+		// process restarted too quickly to be missed, and either can follow its
+		// folders being emptied; the fill is one task per host, so a host that
+		// is still filling is left to finish.
+		c.fillCachesOnConnect(ctx, h)
 	}
 	c.setHostHealth(hostID, true)
 
@@ -1480,6 +1506,10 @@ func (c *Controller) ReportResult(ctx context.Context, hostID string, res agent.
 	}
 	if known && task.Kind == agent.TaskFillToolCache {
 		c.recordToolFill(hostID, task, res)
+		return nil
+	}
+	if known && task.Kind == agent.TaskFillActionCache {
+		c.recordActionFill(hostID, task, res)
 		return nil
 	}
 	if known && task.Kind == agent.TaskPrewarmImage {
@@ -1978,7 +2008,7 @@ func (c *Controller) reconcileLateReport(ctx context.Context, r *store.Runner, r
 // without the guard a runner that takes ten minutes to finish would write the
 // same line into its job's timeline forty times.
 func (c *Controller) noteRunnerReturned(ctx context.Context, r *store.Runner, running []*store.Job) {
-	message := fmt.Sprintf("host %s returned with this runner still running; it was given up as lost, and its job is being left to finish", c.hostName(ctx, r.HostID))
+	message := fmt.Sprintf("host %s went quiet long enough for this runner to be given up as lost; the host then came back with the runner still running, and its job was left to finish", c.hostName(ctx, r.HostID))
 	if r.Message != message {
 		if updated, err := c.st.TransitionRunner(ctx, r.ID, r.State, message); err == nil {
 			c.publishRunner(ctx, events.KindRunnerUpdated, updated)

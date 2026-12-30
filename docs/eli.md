@@ -125,15 +125,16 @@ Things to know before you add one:
   setting and no key or token. What you type to Eli does leave this machine, for the
   vendor.
 * **Codex and Copilot have tools of their own, and cannot be run without them.**
-  Claude Code is run with every one of its tools off, in its safe mode. Codex has no
-  such mode: it is run in its read-only sandbox, so it can read files the controller's
-  user can read, and it is asked in the prompt not to. Copilot is run with nobody to
-  ask and none of its approval options passed, so a tool that needs permission does
-  not run. For both, whatever their tools did is ignored: it is not shown and Eli
-  does nothing on the strength of it, but ignoring what a tool did is not the same as
-  the tool not having done it. Only the person who added the provider can ask it
-  anything, and in a chat nothing about your fleet is put in the question, so what
-  could lead one to read a file is the person's own words.
+  Claude Code is run with every one of its tools off, in its safe mode, and with file
+  attachments off, so a path written as `@/path` in a question is only text to it.
+  Codex has no such mode: it is run in its read-only sandbox, so it can read files
+  the controller's user can read, and it is asked in the prompt not to. Copilot is
+  run with nobody to ask and none of its approval options passed, so a tool that
+  needs permission does not run. For both, whatever their tools did is ignored: it is
+  not shown and Eli does nothing on the strength of it, but ignoring what a tool did is
+  not the same as the tool not having done it. Only the person who added the provider
+  can ask it anything, and in a chat nothing about your fleet is put in the question,
+  so what could lead one to read a file is the person's own words.
 * **Codex and Copilot do not answer repairs.** A repair's question is not only your
   words: it holds the pull request's text, its diff and its failing job's log, which
   whoever opened the pull request wrote, and what the model answers is committed to
@@ -141,7 +142,8 @@ Things to know before you add one:
   the controller's machine and put it in the fix. So a repair through either is
   refused, in the answer to the request or in a comment on the pull request, and
   says what to use: an API provider (Anthropic, OpenAI or OpenAI-compatible) or
-  Claude Code, which has no tool to read with.
+  Claude Code, which has no tool to read with and does not open the files a
+  question names.
 * **Copilot's question is a command line argument.** Anyone who can list processes on
   the controller's machine can read it while the answer is being made.
 * **They follow the programs' releases.** The options Zoomies uses are the
@@ -601,8 +603,8 @@ The [UI tour](ui.md#ask-eli) shows the current panel beside the fleet. This
 capture uses the built-in demo model and a real fleet lookup. It presents the
 result with clear headings, labelled metrics and a next step, without credentials.
 
-![Eli in an expanded panel beside Overview: a question about the fleet, the demo model's reply and the fleet lookup listed under What Eli looked at](screenshots/eli-chat-dark.webp#only-dark){ .zoomies-shot }
-![Eli in an expanded panel beside Overview: a question about the fleet, the demo model's reply and the fleet lookup listed under What Eli looked at](screenshots/eli-chat-light.webp#only-light){ .zoomies-shot }
+![Eli in an expanded panel beside Overview: a question about the fleet, a chip saying Eli looked at the fleet at a glance, and the demo model's summary with a next step](screenshots/eli-chat-dark.webp#only-dark){ .zoomies-shot }
+![Eli in an expanded panel beside Overview: a question about the fleet, a chip saying Eli looked at the fleet at a glance, and the demo model's summary with a next step](screenshots/eli-chat-light.webp#only-light){ .zoomies-shot }
 
 ## Hybrid provider ownership
 
@@ -623,32 +625,33 @@ installation provider leaves repository policies in place; automatic repairs sto
 
 The [repair UI tour](ui.md#eli-repairs) shows the four pages repairs live on:
 the hub, the repair page for one failure, a page for each repair, and repair
-settings. The history below uses labelled sample outcomes; no real PR was changed
+settings. The repairs below are labelled sample outcomes; no real PR was changed
 to produce these images. A stopped attempt explains what needs attention before
 you spend another attempt, while a passed repair still needs normal PR review.
 
-![Eli repairs: the section navigation, an empty Needs you, History with the latest repairs, and the Automatic repairs section closed below it](screenshots/eli-repairs-dark.webp#only-dark){ .zoomies-shot }
-![Eli repairs: the section navigation, an empty Needs you, History with the latest repairs, and the Automatic repairs section closed below it](screenshots/eli-repairs-light.webp#only-light){ .zoomies-shot }
+![Eli repairs: the section navigation, the Pull request field, and Needs you open on four repairs that ended needing somebody, each with its failed job and the reason, with History and Automatic repairs closed below it](screenshots/eli-repairs-dark.webp#only-dark){ .zoomies-shot }
+![Eli repairs: the section navigation, the Pull request field, and Needs you open on four repairs that ended needing somebody, each with its failed job and the reason, with History and Automatic repairs closed below it](screenshots/eli-repairs-light.webp#only-light){ .zoomies-shot }
 
-The hub opens on **Needs you**, with a sticky **On this page** navigation counting
-the failed pull requests that need a person, the running repairs and the
-history. **Needs you** and **In progress** open when they hold work; **History**
+The hub opens on **Needs you**, with a sticky section navigation counting
+the failed pull requests that need a person, the running repairs and, for an
+administrator, the repositories that repair themselves. **Needs you** and **In progress** open when they hold work; **History**
 and the administrator's **Automatic repairs** section are closed summaries, one
 press away. History's filter fields sit behind **Filters**. A setup line appears
-only when the person cannot repair yet.
+when sign-in is off, when an administrator has set up no repository, or when
+anyone else has no linked and confirmed GitHub account. The repair page checks
+the rest for each failure.
 
-From **Recent failures**, click the failure summary to inspect its failed step,
-explanation and timeline, or choose **Fix with Eli**. Eli repairs a pull
-request's branch and never raises a pull request, so **Fix with Eli** is not
-offered for a failure of a run that no pull request started (a push to the
-default branch, a merge, a schedule or a manual run). The controller reads what
-started each failed run from GitHub, so a failure it has not read yet is still
-offered, and the repair page says why if it turns out not to be a pull request's.
-The repair page opens with the decision card beside the failure and an **On this
-page** navigation for the next step, the setup when it is needed and the failure.
-It names the pull request, its branch, the commit and the run, each linked to
-GitHub, lists every failed job with the step it stopped at, and checks readiness
-without invoking a model. A run this fleet did not run, so it has nothing
+In **Recent failures**, choose **View details** to inspect the jobs in a run.
+**Review with Eli** appears only after Zoomies confirms a pull request trigger
+and checks readiness. Pushes, unknown triggers and runner faults stay visible
+for investigation. Opening the repair page checks readiness again without
+calling a model. Expand the failed jobs or **Pull request details** to inspect
+the failure before deciding whether to start a repair.
+
+![Recent failures on a phone: pull request 17 with two failed jobs and a Review with Eli button, above a push to main that has View details and no Eli button](screenshots/eli-mobile-overview-dark.webp#only-dark){ .zoomies-shot .zoomies-phone }
+![Recent failures on a phone: pull request 17 with two failed jobs and a Review with Eli button, above a push to main that has View details and no Eli button](screenshots/eli-mobile-overview-light.webp#only-light){ .zoomies-shot .zoomies-phone }
+
+A run this fleet did not run, so it has nothing
 recorded of, is named as GitHub reports it: `Fix with Eli` works for a job that
 never touched this fleet's runners, and the error output is read from GitHub when
 the job is opened. **Can Eli act on this?** appears only when something is
@@ -677,16 +680,19 @@ Pending checks ask the reader to wait; unavailable GitHub checks offer a retry.
 Starting a repair checks again before using an attempt. If the target changed
 since review, the page replaces the stale offer with the current explanation.
 
-![A closed PR failure explains that a repair is no longer needed and offers the original GitHub run, the overview and a status recheck](screenshots/eli-stale-failure-mobile.png){ .zoomies-shot }
+![This PR is closed, on a phone: why the failure no longer needs a repair, Check again, View the original run on GitHub, and a line saying that no repair was started](screenshots/eli-stale-failure-dark.webp#only-dark){ .zoomies-shot .zoomies-phone }
+![This PR is closed, on a phone: why the failure no longer needs a repair, Check again, View the original run on GitHub, and a line saying that no repair was started](screenshots/eli-stale-failure-light.webp#only-light){ .zoomies-shot .zoomies-phone }
 
-The wizard below uses a sample failure; no real PR was changed.
+The setup form below is for a sample failure; nothing was saved and no real PR was
+changed. The preview checkbox is optional, and repairs do not need it.
 
-![Eli repair setup for a sample failed run, with the repository's installation preselected and a single save action](screenshots/eli-failure-setup-dark.png){ .zoomies-shot }
+![Set up repairs for acme/widgets: a GitHub username filled in, the acme installation already chosen, an optional workflow preview checkbox left clear, and one button, Save and check this failure](screenshots/eli-failure-setup-dark.webp#only-dark){ .zoomies-shot }
+![Set up repairs for acme/widgets: a GitHub username filled in, the acme installation already chosen, an optional workflow preview checkbox left clear, and one button, Save and check this failure](screenshots/eli-failure-setup-light.webp#only-light){ .zoomies-shot }
 
 For repository automation:
 
 1. Open **Eli repairs** from the navigation and choose **Repair settings**, or
-   use **Fix with Eli** beside a failed job. **Fix a failed check** lists recent
+   use **Review with Eli** beside a failed job. **Fix a failed check** lists recent
    failures and checks readiness without invoking a model; **Paste a pull request
    link** is the fallback.
 2. Under **Choose repositories**, search and select a few repositories or use
@@ -694,15 +700,17 @@ For repository automation:
    connection it is already selected; with several, choose the connection first.
    Discovery is bounded to 500 repositories and says when it is capped. Selection
    alone enables nothing, and a failed discovery page leaves the selection intact.
-3. Choose **Fix failed checks automatically**, **Offer a fix for failed checks**
-   or **Manual requests only**. Automatic repairs use an enabled installation
+3. Answer **What should Eli do in these repositories?** Eli then repairs without
+   asking; to be asked first, or to repair only on request, open **When Eli acts,
+   and what it may edit** and set **Repair mode** to **Offer a fix for failed
+   checks** or **Manual requests only**. Automatic repairs use an enabled installation
    provider, with the saved default or sole provider preselected. The page explains
    a missing provider. Personal GitHub linking is not needed for automation.
    Save reports each repository's result; partial or failed saves offer a retry
    for only the failed repositories, using the settings from that save.
    **Configured repositories** shows the saved behaviour and **Pause** or
    **Resume**. Pausing does not need a working model provider. Existing policies
-   keep their settings, and workflow edits remain under **Advanced**.
+   keep their settings, and workflow edits remain in the same fold.
    Filter configured repositories by name to find their controls. The list shows
    enabled and paused totals. **Edit** moves focus to that repository's settings;
    **Add repositories instead** starts a fresh selection with workflow edits off.
@@ -740,7 +748,9 @@ PR offers are retired during reconciliation. External notifications are not sent
 
 **Needs you** also shows the latest failed, blocked, interrupted or unverified
 attempt for each PR. A newer attempt, including one cleared from history,
-supersedes an older failure. The same five-minute reconciliation asks GitHub
+supersedes an older failure. **Clear from history** on a row removes that one
+after a question; it cannot be undone from the page, and Eli will not repair its
+own commits from it again. The same five-minute reconciliation asks GitHub
 about each of them, and an attempt whose PR was closed or merged, has a newer
 commit than the one the attempt was about, or now passes its checks leaves
 **Needs you** and reads **No longer needed** in the history, with the reason
@@ -838,8 +848,8 @@ GitHub's report that a job failed, so a failure reported before Automatic was
 switched on, or whose report never arrived, is not picked up on its own. Anyone
 else who opens that page sees one sentence saying the repository repairs itself.
 
-![An automatic repair that did not fix its failure: Started automatically, the outcome and next steps, and the Automatic repairs card with who pays, Stop automatic repairs and a link to its policy](screenshots/eli-repair-automatic-dark.webp#only-dark){ .zoomies-shot }
-![An automatic repair that did not fix its failure: Started automatically, the outcome and next steps, and the Automatic repairs card with who pays, Stop automatic repairs and a link to its policy](screenshots/eli-repair-automatic-light.webp#only-light){ .zoomies-shot }
+![An automatic repair that did not fix its failure: Started automatically, the outcome, next steps and the five Progress steps all done, and the Automatic repairs card with who pays, Stop automatic repairs and a link to its policy](screenshots/eli-repair-automatic-dark.webp#only-dark){ .zoomies-shot }
+![An automatic repair that did not fix its failure: Started automatically, the outcome, next steps and the five Progress steps all done, and the Automatic repairs card with who pays, Stop automatic repairs and a link to its policy](screenshots/eli-repair-automatic-light.webp#only-light){ .zoomies-shot }
 
 The panel reads `GET /api/v1/assistant/repairs/automatic` and the stop is
 `POST /api/v1/assistant/repairs/automatic/stop`, both for administrators; the
@@ -1017,8 +1027,8 @@ rules; the input prompt and hidden model reasoning are not retained.
 
 An example of a rejected reply, with its validation reason and copy controls:
 
-![A model response with its validation error and copy buttons](screenshots/eli-repair-response-dark.webp#only-dark){ .zoomies-shot }
-![A model response with its validation error and copy buttons](screenshots/eli-repair-response-light.webp#only-light){ .zoomies-shot }
+![Technical details of a failed repair: its facts and two model calls, the first response open with its validation error, the rejected JSON and a copy button, the second closed, and Copy investigation details](screenshots/eli-repair-response-dark.webp#only-dark){ .zoomies-shot }
+![Technical details of a failed repair: its facts and two model calls, the first response open with its validation error, the rejected JSON and a copy button, the second closed, and Copy investigation details](screenshots/eli-repair-response-light.webp#only-light){ .zoomies-shot }
 
 A repair keeps what it was about. When it starts it records the run whose failure
 you were looking at, and a short summary of the failure: the pull request's

@@ -214,7 +214,9 @@ test('a wrong setup token is refused, and nobody is created', async ({ page }) =
   await page.getByRole('button', { name: 'Create the account' }).click();
 
   // The refusal lands on the field it is about and says where the real one is.
-  await expect(page.getByText(/is not this controller's setup token/i).first()).toBeVisible();
+  // Once: the same sentence used to stand in a banner above the form as well.
+  await expect(page.getByText(/is not this controller's setup token/i)).toHaveCount(1);
+  await expect(page.getByLabel('Setup token')).toBeFocused();
   // Still on the first-run form: the route has not closed, so the operator who
   // does have the token can still use it. The test after this one does.
   await expect(page.getByRole('heading', { name: 'Create the first account' })).toBeVisible();
@@ -233,7 +235,14 @@ test('creating the administrator lands somewhere that names the next step', asyn
   // can actually be completed, and it is not "Create a pool".
   const checklist = page.getByRole('region', { name: 'Finish setting up' });
   await expect(checklist).toBeVisible();
-  await expect(checklist.getByRole('link', { name: /Connect GitHub/ })).toBeVisible();
+  // Here that is the address: this fixture has no external URL, and "Connect
+  // GitHub" would open a dialog that can only refuse.
+  await expect(checklist.getByRole('link', { name: 'Set the external URL' })).toHaveAttribute(
+    'href',
+    '/settings/configuration?setting=server.external_url',
+  );
+  await expect(checklist.getByText('then restart the controller')).toBeVisible();
+  await expect(checklist.getByRole('link', { name: /Connect GitHub/ })).toHaveCount(0);
   // A pool is impossible without an installation, so it is not offered as one.
   await expect(checklist.getByText('After GitHub is connected.')).toBeVisible();
 });
@@ -251,10 +260,12 @@ test('a fleet that has done nothing says so in dashes, and blames no filter', as
   // into a disclosure under the headline tiles, so open it before reading them.
   await page.locator('details.performance summary').click();
   for (const name of [/^Median queue wait/, /^Runner startup/, /^Registration/]) {
+    // Read from the link's name, which holds the figure whether the text of the link
+    // does, as in the band, or the figure stands beside it, as in a tile.
     const tile = page.getByRole('link', { name });
     await expect(tile).toBeVisible();
-    await expect(tile).toContainText('--');
-    await expect(tile).not.toContainText(/\b0\s?ms\b/);
+    await expect(tile).toHaveAccessibleName(/--/);
+    await expect(tile).not.toHaveAccessibleName(/\b0\s?ms\b/);
   }
 
   // Two kinds of event are off by default, and a fleet that has done nothing
@@ -312,6 +323,16 @@ test('signing out and back in reports the three kinds of failure differently', a
 test('the checklist button opens the connect dialog instead of a page that asks again', async ({
   page,
 }) => {
+  // With an address set, GitHub is the step's own action again.
+  await page.route('**/api/v1/meta', async (route) => {
+    const read = await readThrough<Record<string, unknown>>(route);
+    if (!read) return;
+    const { response, body } = read;
+    await route.fulfill({
+      response,
+      json: { ...body, external_url: 'https://zoomies.example.com' },
+    });
+  });
   await signIn(page);
   const checklist = page.getByRole('region', { name: 'Finish setting up' });
   await checklist.getByRole('link', { name: /Connect GitHub/ }).click();
@@ -349,7 +370,7 @@ test('a page that needs GitHub first says so, neutrally, with the button', async
   // Nothing has been connected, so nothing can have failed to deliver a webhook.
   await page.goto('/installations');
   await expect(page.getByText('No GitHub connection yet')).toBeVisible();
-  await expect(page.getByText(/No webhook has been received/)).toHaveCount(0);
+  await expect(page.getByText(/No webhook has been accepted/)).toHaveCount(0);
 });
 
 test('the connect dialog refuses before the form when GitHub cannot reach here', async ({
@@ -445,6 +466,90 @@ test('a private address can still be connected, once the operator says so', asyn
   expect((await asked).postDataJSON()).toMatchObject({ target: 'acme', target_type: 'org' });
   // On to the step that sends the operator to GitHub.
   await expect(dialog.getByRole('button', { name: 'Create the App on GitHub' })).toBeVisible();
+});
+
+test('a link cannot put words on the sign-in page, and the controller still can', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  // Anybody can write a link, and what this page says it says as the instance.
+  await page.goto('/login?error=Call+555-0100+to+unlock+your+account');
+  await expect(page.getByRole('heading', { name: 'Sign in to Zoomies' })).toBeVisible();
+  await expect(page.getByText('555-0100')).toHaveCount(0);
+
+  // What a failed single sign-on leaves, which only the controller can set.
+  const { hostname } = new URL(baseURL!);
+  await context.addCookies([
+    {
+      name: 'zoomies_sign_in_error',
+      value: encodeURIComponent('no Zoomies account exists for "grace"; ask'),
+      domain: hostname,
+      path: '/login',
+    },
+  ]);
+  await page.goto('/login');
+  await expect(page.getByRole('alert')).toContainText('No Zoomies account exists for "grace"; ask');
+  // Said once: a reload is somebody starting again.
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Sign in to Zoomies' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('a password somebody else set has to be changed before anything else', async ({
+  page,
+  playwright,
+  baseURL,
+}) => {
+  const platform = await apiAs(playwright.request, baseURL!, ADMIN.username);
+  const made = await platform.post('/api/v1/users', {
+    data: { username: 'newcomer', password: 'handed over on paper', role: 'viewer' },
+  });
+  expect(made.status()).toBe(201);
+  const { id } = await made.json();
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    // Followed a link while signed out, so that is where choosing leads.
+    await page.goto('/jobs');
+    await page.fill('input[name="username"]', 'newcomer');
+    await page.fill('input[name="password"]', 'handed over on paper');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    const heading = page.getByRole('heading', { name: 'Choose a new password', level: 1 });
+    await expect(heading).toBeVisible();
+    await expectPhoneSafe(page, 'choosing a password');
+    // Reloading is not a way past it.
+    await page.reload();
+    await expect(heading).toBeVisible();
+
+    const first = page.getByLabel('New password', { exact: true });
+    const again = page.getByLabel('New password again');
+    const save = page.getByRole('button', { name: 'Save and continue' });
+    await expect(first).toBeFocused();
+    await first.fill('short');
+    await save.click();
+    await expect(page.getByText('Use at least 12 characters.')).toBeVisible();
+    await expect(first).toBeFocused();
+    await first.fill('known to nobody else');
+    await again.fill('known to nobody els');
+    await save.click();
+    await expect(page.getByText('These do not match.')).toBeVisible();
+    await expect(again).toBeFocused();
+
+    // Signing out is the other way off this page, and it comes back.
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(page.getByRole('heading', { name: 'Sign in to Zoomies' })).toBeVisible();
+    await page.fill('input[name="username"]', 'newcomer');
+    await page.fill('input[name="password"]', 'handed over on paper');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await first.fill('known to nobody else');
+    await again.fill('known to nobody else');
+    await again.press('Enter');
+    await expect(page.getByRole('heading', { name: 'Jobs', level: 1 })).toBeVisible();
+    await expect(page).toHaveURL(/\/jobs/);
+  } finally {
+    await platform.delete(`/api/v1/users/${id}`);
+    await platform.dispose();
+  }
 });
 
 test('Enter in the change-password dialog submits it', async ({ page }) => {
@@ -668,6 +773,8 @@ type ApiResponse = import('@playwright/test').APIResponse;
 
 const FLEET_ROLES = ['viewer', 'operator', 'admin'] as const;
 const PASSWORD = ADMIN.password;
+/** What an account is made with; choosing it again is refused. */
+const TEMPORARY = 'a-temporary-password-1';
 /** Set by the platform while each role watches, so the stream has a frame to carry. */
 const BACKUP_DIRECTORY = '/srv/zoomies-admin-backups';
 
@@ -685,12 +792,13 @@ async function apiAs(
   request: typeof import('@playwright/test').request,
   baseURL: string,
   username: string,
+  password = PASSWORD,
 ): Promise<ApiContext> {
   const api = await request.newContext({
     baseURL,
     extraHTTPHeaders: { Origin: baseURL },
   });
-  const login = await api.post('/api/v1/auth/login', { data: { username, password: PASSWORD } });
+  const login = await api.post('/api/v1/auth/login', { data: { username, password } });
   expect(login.status(), `signing ${username} in`).toBe(200);
   return api;
 }
@@ -733,18 +841,35 @@ function leaks(text: string, facts: PlatformFacts): string[] {
 }
 
 /** Every /api/ response a page receives, kept as text for the scan. */
-function recordResponses(page: Page): Array<{ url: string; body: string }> {
-  const seen: Array<{ url: string; body: string }> = [];
-  page.on('response', async (res) => {
+type RecordedResponses = Array<{ url: string; body: string }> & {
+  /** Waits for every body still being read. A body still being read when the
+   * page navigates is lost, so a test that needs one calls this first. */
+  settled(): Promise<void>;
+};
+
+function recordResponses(page: Page): RecordedResponses {
+  const pending = new Set<Promise<void>>();
+  const seen = Object.assign([] as Array<{ url: string; body: string }>, {
+    settled: async () => {
+      await page.waitForLoadState('networkidle');
+      await Promise.all(pending);
+    },
+  });
+  page.on('response', (res) => {
     const url = res.url();
     if (!url.includes('/api/')) return;
     // A stream never finishes, so its body never arrives; streamWhile reads it.
     if ((res.headers()['content-type'] ?? '').includes('text/event-stream')) return;
-    try {
-      seen.push({ url, body: await res.text() });
-    } catch {
-      /* a response the page navigated away from has no body left to read */
-    }
+    const read = res
+      .text()
+      .then((body) => {
+        seen.push({ url, body });
+      })
+      .catch(() => {
+        /* a response the page navigated away from has no body left to read */
+      });
+    pending.add(read);
+    void read.finally(() => pending.delete(read));
   });
   return seen;
 }
@@ -824,9 +949,19 @@ test.describe('what each role is shown', () => {
     facts = await platformFacts(platform);
     for (const role of FLEET_ROLES) {
       const made = await platform.post('/api/v1/users', {
-        data: { username: `fleet-${role}`, password: PASSWORD, role },
+        data: { username: `fleet-${role}`, password: TEMPORARY, role },
       });
       expect(made.status(), `creating the ${role}`).toBe(201);
+      // Theirs from here on: an account goes nowhere on a password it was given.
+      const own = await apiAs(
+        playwright.request,
+        info.project.use.baseURL!,
+        `fleet-${role}`,
+        TEMPORARY,
+      );
+      const changed = await own.post('/api/v1/auth/password', { data: { new_password: PASSWORD } });
+      expect(changed.status(), `the ${role} choosing a password`).toBe(204);
+      await own.dispose();
     }
     const token = await platform.post('/api/v1/tokens', {
       data: { name: 'the platform’s automation', role: 'platform' },
@@ -937,10 +1072,13 @@ test.describe('what each role is shown', () => {
 
     await page.goto('/settings/configuration');
     await expect(page.getByText(facts.databasePath).first()).toBeVisible();
+    // The bind address and the state directory arrive in this page's
+    // responses, and the next navigation drops any body still being read.
+    await responses.settled();
     await page.goto('/settings/backups');
     await expect(page.getByRole('heading', { name: 'Backups', level: 1 })).toBeVisible();
     await expect(page.getByText('Backups needs the platform role', { exact: true })).toHaveCount(0);
-    await page.waitForLoadState('networkidle');
+    await responses.settled();
     expect(leaks(responses.map((r) => r.body).join('\n'), facts)).toEqual(
       expect.arrayContaining([`the bind address ${facts.bind}`, `a path under ${facts.stateDir}`]),
     );

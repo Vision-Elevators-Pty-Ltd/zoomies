@@ -400,6 +400,20 @@ func TestUsersPasswdTakesTheSecretFromStandardInputNotAFlag(t *testing.T) {
 		t.Errorf("output = %q, want it to name the account", out)
 	}
 
+	if _, asked := body["revoke_api_tokens"]; asked {
+		t.Errorf("body = %v, and nobody asked for the account's tokens to be revoked", body)
+	}
+
+	// After a theft the account's tokens go with its password.
+	stolen, stolenOut, stolenErr := newTestEnv(t)
+	stolen.in = strings.NewReader("a-long-enough-password\n")
+	if code := dispatch(context.Background(), stolen, []string{"users", "passwd", "usr_7f3a", "--revoke-tokens", "--url", srv.URL}); code != exitOK {
+		t.Fatalf("exit code = %d\n%s", code, stolenErr)
+	}
+	if body["revoke_api_tokens"] != true || !strings.Contains(stolenOut.String(), "API tokens") {
+		t.Errorf("body = %v, output = %q, want the tokens revoked and said so", body, stolenOut)
+	}
+
 	// Nothing piped in and no terminal to prompt on is a usage error, not an
 	// empty password sent to the server.
 	e2, _, _ := newTestEnv(t)
@@ -498,6 +512,28 @@ func TestJobsGetPrintsTheControllersExplanation(t *testing.T) {
 				t.Errorf("output still carries the CLI's own reasoning %q:\n%s", tc.notWant, out)
 			}
 		})
+	}
+}
+
+// GitHub gives a job cancelled in the queue a start, which stood here beside the whole
+// of its time as queue wait.
+func TestJobsGetDoesNotSayAJobCancelledInTheQueueStarted(t *testing.T) {
+	for runner, want := range map[string]string{"": "-", "r1": "2026-04-01"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":"job_1","state":"completed","conclusion":"cancelled","runner_name":%q,
+				"queued_at":"2026-04-01T11:00:00Z","started_at":"2026-04-01T11:00:00Z","completed_at":"2026-04-01T11:09:00Z"}`, runner)
+		}))
+		defer srv.Close()
+		e, out, errOut := newTestEnv(t)
+		if code := dispatch(context.Background(), e, []string{"jobs", "get", "job_1", "--url", srv.URL}); code != exitOK {
+			t.Fatalf("exit code = %d\n%s", code, errOut)
+		}
+		for _, line := range strings.Split(out.String(), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "started") && !strings.HasSuffix(strings.TrimSpace(line), want) {
+				t.Errorf("runner %q: %q, want it to end in %q", runner, line, want)
+			}
+		}
 	}
 }
 
